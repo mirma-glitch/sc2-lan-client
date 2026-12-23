@@ -46,19 +46,47 @@ function buildHelperArgs({ pid, profile, dryRun = false }) {
   return args;
 }
 
-function ensureHelperExe({ exePath = EXE_PATH, csPath = CS_PATH, cscPath = CSC_PATH } = {}) {
-  return new Promise((resolve, reject) => {
-    // Always preserve a pre-built (e.g. Authenticode code-signed) GuestInputUnlock.exe
-    // without overwriting or recompiling it.
-    if (fs.existsSync(exePath)) {
-      return resolve(exePath);
+async function ensureHelperExe({
+  exePath = EXE_PATH,
+  csPath = CS_PATH,
+  cscPath = CSC_PATH,
+  getSig = getHelperSignatureStatus,
+  forceRebuild = false,
+} = {}) {
+  if (fs.existsSync(exePath)) {
+    // Always preserve a valid Authenticode-signed GuestInputUnlock.exe without overwriting it.
+    let sig = { signed: false };
+    try {
+      sig = await getSig(exePath);
+    } catch {
+      sig = { signed: false };
     }
-    if (!fs.existsSync(csPath)) {
-      return reject(new Error(`Missing GuestInputUnlock.cs at ${csPath}`));
+    if (sig && sig.signed) {
+      return exePath;
     }
-    if (!fs.existsSync(cscPath)) {
-      return reject(new Error(`Windows .NET csc.exe not found at ${cscPath}`));
+
+    // For an unsigned binary, auto-rebuild if forced or if GuestInputUnlock.cs is newer.
+    let csNewer = false;
+    if (fs.existsSync(csPath)) {
+      try {
+        csNewer = fs.statSync(csPath).mtimeMs > fs.statSync(exePath).mtimeMs;
+      } catch {
+        csNewer = false;
+      }
     }
+    if (!forceRebuild && !csNewer) {
+      return exePath;
+    }
+  }
+
+  if (!fs.existsSync(csPath)) {
+    throw new Error(`Missing GuestInputUnlock.cs at ${csPath}`);
+  }
+  if (!fs.existsSync(cscPath)) {
+    throw new Error(`Windows .NET csc.exe not found at ${cscPath}`);
+  }
+
+  await new Promise((resolve, reject) => {
     execFile(
       cscPath,
       ['/nologo', '/platform:x64', '/optimize+', `/out:${exePath}`, csPath],
@@ -71,6 +99,7 @@ function ensureHelperExe({ exePath = EXE_PATH, csPath = CS_PATH, cscPath = CSC_P
       }
     );
   });
+  return exePath;
 }
 
 /**
@@ -259,11 +288,26 @@ async function probeGuestInputHelper({
   const sacState = await querySac().catch(() => 'unknown');
 
   try {
-    const exePath = await ensureExe();
-    const [res, signature] = await Promise.all([
+    let exePath = await ensureExe({ getSig });
+    let [res, signature] = await Promise.all([
       runProbe(exePath, ['--probe']),
       getSig(exePath),
     ]);
+
+    // If an older unsigned binary doesn't recognize --probe (non-policy Usage exit), rebuild once and re-probe
+    const legacyFlagMismatch =
+      res &&
+      res.exitCode === 1 &&
+      !isSacBlockError(res) &&
+      typeof res.error === 'string' &&
+      /Usage:/i.test(res.error);
+    if (legacyFlagMismatch && !signature?.signed && sacState !== 'on') {
+      exePath = await ensureExe({ getSig, forceRebuild: true });
+      [res, signature] = await Promise.all([
+        runProbe(exePath, ['--probe']),
+        getSig(exePath),
+      ]);
+    }
 
     const unsignedUnderSac = sacState === 'on' && !signature?.signed;
     const probeSucceeded = Boolean(res && res.exitCode === 0 && res.ok === true);

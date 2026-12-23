@@ -259,6 +259,22 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
     wsP2.send(JSON.stringify({ type: 'unlock_status', guestUnlockBlocked: true }));
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(host.slots[1].guestUnlockBlocked, true);
+
+    // Swapped match (remote peer is SC2 HOST, Lobby Host is SC2 GUEST):
+    // sc2_game_created must still notify Spectators with observer_match_started and serve /live-replay
+    const swappedLp = host.prepareLaunch();
+    assert.equal(swappedLp.swapSc2Host, true);
+    const obsSwapStartP = waitForMsg(wsObs, (m) => m.type === 'observer_match_started');
+    wsP2.send(JSON.stringify({ type: 'sc2_game_created' }));
+    const obsSwapStart = await obsSwapStartP;
+    assert.equal(obsSwapStart.map.name, 'Acropolis LE');
+
+    const readySwapP = waitForMsg(wsObs, (m) => m.type === 'live_replay_ready' && m.seq === 1);
+    host.publishLiveReplay(Buffer.from('SWAPPED_GUEST_SNAPSHOT_V1'), { matchEnded: false });
+    await readySwapP;
+    const swapRep = await fetch(`http://127.0.0.1:${port}/live-replay`);
+    assert.equal(swapRep.status, 200);
+    assert.equal(await swapRep.text(), 'SWAPPED_GUEST_SNAPSHOT_V1');
   } finally {
     try { wsP2?.close(); } catch {}
     try { wsObs?.close(); } catch {}

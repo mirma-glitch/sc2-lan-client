@@ -50,15 +50,50 @@ test('unlockGuestNativeInput cleanly skips unsupported builds without throwing',
   assert.match(res.reason, /Unsupported SC2 baseBuild 11111/);
 });
 
-test('ensureHelperExe preserves an existing pre-built/signed exe without overwriting it', async () => {
+test('ensureHelperExe preserves a valid Authenticode-signed exe even when .cs is newer', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-helper-test-'));
   const fakeExe = path.join(tmpDir, 'GuestInputUnlock.exe');
+  const fakeCs = path.join(tmpDir, 'GuestInputUnlock.cs');
   const sentinel = Buffer.from('SIGNED_EXE_SENTINEL_BYTES');
   fs.writeFileSync(fakeExe, sentinel);
+  fs.writeFileSync(fakeCs, 'class Dummy { static void Main() {} }');
+  // Make .cs newer than .exe
+  const future = new Date(Date.now() + 60000);
+  fs.utimesSync(fakeCs, future, future);
   try {
-    const resolved = await ensureHelperExe({ exePath: fakeExe, cscPath: 'Z:\\nonexistent\\csc.exe' });
+    const resolved = await ensureHelperExe({
+      exePath: fakeExe,
+      csPath: fakeCs,
+      cscPath: 'Z:\\nonexistent\\csc.exe',
+      getSig: async () => ({ exists: true, signed: true, status: 'Valid', subject: 'CN=SignPath', thumbprint: 'ABC', timestamped: true }),
+    });
     assert.equal(resolved, fakeExe);
     assert.deepEqual(fs.readFileSync(fakeExe), sentinel);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ensureHelperExe auto-rebuilds an unsigned exe when .cs is newer', async () => {
+  if (process.platform !== 'win32') return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-rebuild-test-'));
+  const fakeExe = path.join(tmpDir, 'GuestInputUnlock.exe');
+  const fakeCs = path.join(tmpDir, 'GuestInputUnlock.cs');
+  fs.writeFileSync(fakeExe, Buffer.from('STALE_UNSIGNED_EXE'));
+  const past = new Date(Date.now() - 60000);
+  fs.utimesSync(fakeExe, past, past);
+  fs.writeFileSync(fakeCs, 'using System; class P { static int Main() { Console.WriteLine("{\\"ok\\":true}"); return 0; } }');
+  try {
+    const resolved = await ensureHelperExe({
+      exePath: fakeExe,
+      csPath: fakeCs,
+      getSig: async () => ({ exists: true, signed: false, status: 'NotSigned', subject: null, thumbprint: null, timestamped: false }),
+    });
+    assert.equal(resolved, fakeExe);
+    const bytes = fs.readFileSync(fakeExe);
+    // Recompiled PE starts with MZ header (0x4D 0x5A)
+    assert.equal(bytes[0], 0x4d);
+    assert.equal(bytes[1], 0x5a);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -147,6 +182,17 @@ test('probeGuestInputHelper fails closed on Win32 4551, EPERM, non-JSON output, 
   assert.equal(rSacUnsigned.canRunHelper, false);
   assert.equal(rSacUnsigned.blockedBySac, true);
   assert.equal(rSacUnsigned.helperState, 'blocked_sac');
+
+  // 5. SAC ON with no pre-bundled exe (compile/ensure throws) still fails closed cleanly
+  const rSacMissing = await probeGuestInputHelper({
+    querySac: async () => 'on',
+    ensureExe: async () => { throw new Error('Failed to compile GuestInputUnlock.exe: access denied'); },
+    getSig: unsignedSig,
+    runProbe: async () => ({ ok: false, exitCode: 1 }),
+  });
+  assert.equal(rSacMissing.canRunHelper, false);
+  assert.equal(rSacMissing.blockedBySac, true);
+  assert.equal(rSacMissing.helperState, 'blocked_sac');
 });
 
 test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap combinations', async () => {

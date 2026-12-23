@@ -29,7 +29,7 @@ All design decisions are backed by live multi-instance tests on `SC2_x64.exe` `5
      `InvalidPlayerSetup: "Only 1v1 is supported when using multiple agents"`.
    - Adding extra `clientPorts` still caps live lockstep at 1 remote peer (a 3rd peer steals Player ID 2 and hangs P2).
 2. **Why GOTV Mid-Game Replay Streaming (`RequestSaveReplay` → `RequestStartReplay`) Is the Winner:**
-   - Calling `RequestSaveReplay()` on Host while `Status.in_game` succeeds in **31–41 ms** with **zero errors**, producing a valid, growing MPQ `.SC2Replay` while both P1 and P2 remain smoothly `Status.in_game`.
+   - Calling `RequestSaveReplay()` while `Status.in_game` succeeds in **31–41 ms** on SC2 Host **and** **32–37 ms** on SC2 Guest (live-verified on `Base98745`), producing valid growing MPQ `.SC2Replay` snapshots while both P1 and P2 remain smoothly `Status.in_game`. This guarantees Lobby Host continues capturing `/live-replay` snapshots cleanly even when swapped to **`SC2 GUEST`** during SAC Auto-Swap or Player 1 slot swaps.
    - `TempWriteReplayP1/P2` stay 0 bytes on disk during play, so `RequestSaveReplay()` is the reliable live producer.
    - `RequestStartReplay(observedPlayerId = 0)` opens snapshots in full all-vision Observer mode with **no `GuestInputUnlock.exe` required** (100% SAC-safe).
 3. **Engine Quirks Handled Automatically:**
@@ -130,7 +130,7 @@ The current single-SC2 GOTV implementation is live-verified and safe for short-t
 ### Working Today (Milestone 1 + 1.5)
 - **Full Roster Admin:** Referees share Host-level role assignment controls (`assign_role`): move any peer into `Player 1`, `Player 2`, `Caster`, `Observer`, `Referee`, or `Kick`.
 - **Live Match Oversight:** Referees see live pre-game & in-game ping pills for every participant, use lobby chat, and watch the match live in-engine via GOTV + Pro Caster HUD.
-- **Smart App Control Auto-Swap Awareness:** Startup `probeGuestInputHelper()` is awaited before hosting/joining and synced live via `unlock_status`, so Referees/Hosts immediately see if Auto-Swap is active or if both players have SAC blocking `GuestInputUnlock.exe`.
+- **Smart App Control Auto-Swap & Pre-Launch Visibility:** Two-signal fail-closed SAC detection (`GuestInputUnlock.exe --probe` + `VerifiedAndReputablePolicyState` registry check) is awaited before hosting/joining and synced via `unlock_status`. `LobbyHost.computeSc2MatchHost()` cleanly decouples `sc2MatchHostPeerId` from Lobby Host ownership, displaying pre-launch **`UNLOCK OK` / `SAC BLOCKED` / `PROBING...`** and **`SC2 HOST` / `SC2 GUEST`** badges on every player row plus an **Auto-Swap Active** banner when SAC Auto-Swap is engaged.
 
 ### Planned Specification — How Referee Admin Should Work Next (Milestone 2)
 1. **Series Tracker (`Bo1` / `Bo3` / `Bo5` / `Bo7`):**
