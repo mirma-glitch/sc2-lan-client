@@ -185,6 +185,7 @@ class LobbyHost extends EventEmitter {
           pingMs: 0,
           helperState: this.hostHelperState,
           guestUnlockBlocked: this.hostUnlockBlocked,
+          lastUnlockResult: null,
         });
       } else {
         slots.push({
@@ -200,6 +201,7 @@ class LobbyHost extends EventEmitter {
           pingMs: null,
           helperState: 'probing',
           guestUnlockBlocked: false,
+          lastUnlockResult: null,
         });
       }
     }
@@ -337,6 +339,7 @@ class LobbyHost extends EventEmitter {
           openSlot.mapSynced = Boolean(msg.hasMap);
           openSlot.helperState = hState;
           openSlot.guestUnlockBlocked = blocked;
+          openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
           this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null });
@@ -372,6 +375,7 @@ class LobbyHost extends EventEmitter {
           pingMs: null,
           helperState: specHelperState,
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
+          followingPeerId: null,
         };
         this.spectators.push(spec);
         this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role });
@@ -409,13 +413,35 @@ class LobbyHost extends EventEmitter {
       if (!found) return;
 
       if (msg.type === 'set_race' && found.kind === 'slot' && ['Terran', 'Zerg', 'Protoss', 'Random'].includes(msg.race)) {
-        found.entry.race = msg.race;
-        this._broadcastState();
-      } else if (msg.type === 'set_ready' && found.kind === 'slot') {
-        found.entry.ready = Boolean(msg.ready);
+        if (found.entry.race !== msg.race) {
+          found.entry.race = msg.race;
+          this._resetAllHumanReady();
+          this._broadcastState();
+        }
+      } else if ((msg.type === 'set_ready' || msg.type === 'player_ready' || msg.type === 'toggle_ready') && found.kind === 'slot') {
+        if (msg.type === 'toggle_ready' || msg.ready === undefined) {
+          found.entry.ready = !found.entry.ready;
+        } else {
+          found.entry.ready = Boolean(msg.ready);
+        }
         this._broadcastState();
       } else if (msg.type === 'map_synced') {
         found.entry.mapSynced = true;
+        this._broadcastState();
+      } else if (msg.type === 'unlock_result' && found.kind === 'slot') {
+        found.entry.lastUnlockResult = {
+          ok: msg.ok === true ? true : msg.ok === false ? false : null,
+          status: String(msg.status || (msg.ok ? 'unlocked' : 'failed')).slice(0, 40),
+          exitCode: typeof msg.exitCode === 'number' ? msg.exitCode : null,
+          slot: typeof msg.slot === 'number' ? msg.slot : null,
+          bytesWritten: typeof msg.bytesWritten === 'number' ? msg.bytesWritten : 0,
+          error: msg.error ? String(msg.error).slice(0, 200) : null,
+          ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+        };
+        this._broadcastState();
+      } else if (msg.type === 'observer_follow' && found.kind === 'spectator') {
+        const targetId = typeof msg.targetPeerId === 'string' && msg.targetPeerId.trim() ? msg.targetPeerId.trim() : null;
+        found.entry.followingPeerId = targetId && targetId !== peerId ? targetId : null;
         this._broadcastState();
       } else if (msg.type === 'unlock_status') {
         const nextState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
@@ -522,6 +548,8 @@ class LobbyHost extends EventEmitter {
         slot.pingMs = null;
         slot.helperState = 'probing';
         slot.guestUnlockBlocked = false;
+        slot.lastUnlockResult = null;
+        this._resetAllHumanReady();
         this._broadcastState();
         return;
       }
@@ -529,6 +557,9 @@ class LobbyHost extends EventEmitter {
       const specIdx = this.spectators.findIndex((s) => s.peerId === peerId);
       if (specIdx !== -1) {
         const removed = this.spectators.splice(specIdx, 1)[0];
+        for (const sp of this.spectators) {
+          if (sp.followingPeerId === peerId) sp.followingPeerId = null;
+        }
         this._addSystemChat(`${removed.name} (${removed.role}) left the lobby.`);
         this._broadcastState();
       }
@@ -547,6 +578,72 @@ class LobbyHost extends EventEmitter {
     }
     this._logPlayerHelperStates('host_probe');
     this._broadcastState();
+  }
+
+  setHostUnlockResult(result) {
+    const found = this._findPeerEntry('host');
+    if (!found || found.kind !== 'slot') return;
+    found.entry.lastUnlockResult = result
+      ? {
+          ok: result.ok === true ? true : result.ok === false ? false : null,
+          status: String(result.status || (result.ok ? 'unlocked' : 'failed')).slice(0, 40),
+          exitCode: typeof result.exitCode === 'number' ? result.exitCode : null,
+          slot: typeof result.slot === 'number' ? result.slot : null,
+          bytesWritten: typeof result.bytesWritten === 'number' ? result.bytesWritten : 0,
+          error: result.error ? String(result.error).slice(0, 200) : null,
+          ts: typeof result.ts === 'number' ? result.ts : Date.now(),
+        }
+      : null;
+    this._broadcastState();
+  }
+
+  _resetAllHumanReady() {
+    for (const s of this.slots) {
+      if (s.type === 'human') {
+        s.ready = false;
+      }
+    }
+  }
+
+  /**
+   * Authoritative launch gating rule:
+   * - Map must be selected and lobby must be in 'waiting' state.
+   * - At least 2 active players (Human or AI) and at most 2 human players.
+   * - EVERY occupied human Player slot must have ready === true AND mapSynced === true.
+   * - Every spectator must have mapSynced === true (and modSynced === true if an obs mod is set).
+   */
+  getLaunchReadiness() {
+    if (this.status !== 'waiting') {
+      return { canLaunch: false, blocker: `Match is currently ${this.status}.` };
+    }
+    if (!this.map) {
+      return { canLaunch: false, blocker: 'Select a map before launching.' };
+    }
+    const activePlayerSlots = this.slots.filter((s) => s.type === 'human' || s.type === 'ai');
+    if (activePlayerSlots.length < 2) {
+      return { canLaunch: false, blocker: 'At least 2 players (Human or AI) are required.' };
+    }
+    const humanPlayerSlots = this.slots.filter((s) => s.type === 'human' && s.peerId);
+    if (humanPlayerSlots.length > 2) {
+      return { canLaunch: false, blocker: '1v1 max (2 human players) — move extra peers to Spectators.' };
+    }
+    for (const s of humanPlayerSlots) {
+      if (!s.isHost && !s.mapSynced) {
+        return { canLaunch: false, blocker: `Waiting for ${s.name} to sync map` };
+      }
+      if (!s.ready) {
+        return { canLaunch: false, blocker: `Waiting for ${s.name} to click Ready` };
+      }
+    }
+    for (const sp of this.spectators) {
+      if (!sp.isHost && !sp.mapSynced) {
+        return { canLaunch: false, blocker: `Waiting for ${sp.name} to sync map` };
+      }
+      if (!sp.isHost && this.observerInterface && !sp.modSynced) {
+        return { canLaunch: false, blocker: `Waiting for ${sp.name} to sync observer mod` };
+      }
+    }
+    return { canLaunch: true, blocker: null };
   }
 
   /**
@@ -648,8 +745,13 @@ class LobbyHost extends EventEmitter {
   updateHostSlot({ race, ready }) {
     const slot = this.slots.find((s) => s.peerId === 'host');
     if (!slot) return;
-    if (race) slot.race = race;
-    if (ready !== undefined) slot.ready = Boolean(ready);
+    if (race && race !== slot.race) {
+      slot.race = race;
+      this._resetAllHumanReady();
+    }
+    if (ready !== undefined) {
+      slot.ready = Boolean(ready);
+    }
     this._broadcastState();
   }
 
@@ -657,7 +759,10 @@ class LobbyHost extends EventEmitter {
     if (index < 0 || index >= this.slots.length) return;
     const slot = this.slots[index];
     if (slot.isHost) {
-      if (race) slot.race = race;
+      if (race && race !== slot.race) {
+        slot.race = race;
+        this._resetAllHumanReady();
+      }
       this._broadcastState();
       return;
     }
@@ -764,7 +869,10 @@ class LobbyHost extends EventEmitter {
         s.pingMs = null;
         s.helperState = 'probing';
         s.guestUnlockBlocked = false;
+        s.lastUnlockResult = null;
+        spec.followingPeerId = null;
         this.spectators.push(spec);
+        this._resetAllHumanReady();
       }
       const peer = this.peers.get(targetPeerId);
       if (peer) {
@@ -851,12 +959,16 @@ class LobbyHost extends EventEmitter {
       dest.peerId = targetPeerId;
       dest.name = srcName;
       dest.race = srcRace;
-      dest.ready = srcReady;
+      dest.ready = false;
       dest.isHost = srcIsHost;
       dest.mapSynced = srcMapSynced;
       dest.pingMs = srcPing;
       dest.helperState = srcHelperState;
       dest.guestUnlockBlocked = srcBlocked;
+      dest.lastUnlockResult = null;
+
+      // Reset all human player ready states whenever player slot assignments change
+      this._resetAllHumanReady();
 
       const tp = this.peers.get(targetPeerId);
       if (tp) {
@@ -905,8 +1017,11 @@ class LobbyHost extends EventEmitter {
   setMap(mapObj) {
     this.map = this._buildMapMeta(mapObj);
     for (const slot of this.slots) {
-      if (!slot.isHost && slot.type === 'human') {
-        slot.mapSynced = false;
+      if (slot.type === 'human') {
+        slot.ready = false;
+        if (!slot.isHost) {
+          slot.mapSynced = false;
+        }
       }
     }
     for (const spec of this.spectators) {
@@ -1047,17 +1162,11 @@ class LobbyHost extends EventEmitter {
   }
 
   prepareLaunch() {
-    if (!this.map) {
-      throw new Error('Select a map before launching.');
-    }
-    const activePlayerSlots = this.slots.filter((s) => s.type === 'human' || s.type === 'ai');
-    if (activePlayerSlots.length < 2) {
-      throw new Error('At least 2 players (Human or AI) are required to start a match.');
+    const readiness = this.getLaunchReadiness();
+    if (!readiness.canLaunch) {
+      throw new Error(readiness.blocker || 'Lobby is not ready to launch.');
     }
     const humanPlayerSlots = this.slots.filter((s) => s.type === 'human');
-    if (humanPlayerSlots.length > 2) {
-      throw new Error('SC2 s2clientprotocol multiplayer supports 1v1 (max 2 human players in-game). Move extra peers to Spectators.');
-    }
 
     // Verified live on Base98745: SC2_x64.exe s2clientprotocol hard-caps multiplayer at 2 live agents
     // ("Only 1v1 is supported when using multiple agents"). Spectators (Casters/Observers/Referees)
@@ -1082,6 +1191,22 @@ class LobbyHost extends EventEmitter {
     // Decoupled SC2 Match-Host assignment (respects SAC blocks AND Player 1 slot placement)
     this._logPlayerHelperStates('prepareLaunch');
     const assignment = this.computeSc2MatchHost();
+    for (const s of this.slots) {
+      if (s.type === 'human' && s.peerId && s.peerId === assignment.sc2MatchGuestPeerId && humanPlayerSlots.length >= 2) {
+        s.lastUnlockResult = {
+          ok: null,
+          status: 'pending',
+          exitCode: null,
+          slot: null,
+          bytesWritten: 0,
+          error: null,
+          ts: Date.now(),
+        };
+      } else {
+        s.lastUnlockResult = null;
+      }
+    }
+    this._broadcastState();
     const swapSc2Host = Boolean(
       humanPlayerSlots.length === 2 &&
       assignment.sc2MatchHostPeerId &&
@@ -1234,6 +1359,9 @@ class LobbyHost extends EventEmitter {
       this._relayLiveReplayUrlCache.clear();
     }
     this.status = 'waiting';
+    for (const s of this.slots) {
+      s.lastUnlockResult = null;
+    }
     if (reason) this._addSystemChat(reason);
     this._broadcastState();
   }
@@ -1297,6 +1425,7 @@ class LobbyHost extends EventEmitter {
         : null,
       slots: this.slots,
       spectators: this.spectators,
+      launchReadiness: this.getLaunchReadiness(),
       liveObserver: this.liveReplay
         ? {
             active: true,

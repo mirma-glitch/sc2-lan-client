@@ -285,6 +285,59 @@ if ($pOld -and $pNew -and $pOld.MainWindowHandle -ne [IntPtr]::Zero -and $pNew.M
   });
 }
 
+/**
+ * Applies DX11-safe borderless full-monitor styling (WS_POPUP + monitor rect)
+ * via Win32 SetWindowLongPtr to a Windowed (displayMode=0) SC2_x64.exe instance.
+ * Prevents DX11 "Graphics device is not available" contention when dual-buffering.
+ */
+function applyBorderlessPopupWindow(pid) {
+  if (process.platform !== 'win32' || !pid) return Promise.resolve(false);
+  const ps = `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public class WinBorderless {
+  public const int GWL_STYLE = -16;
+  public const long WS_CAPTION = 0x00C00000L;
+  public const long WS_THICKFRAME = 0x00040000L;
+  public const long WS_MINIMIZEBOX = 0x00020000L;
+  public const long WS_MAXIMIZEBOX = 0x00010000L;
+  public const long WS_SYSMENU = 0x00080000L;
+  public const long WS_POPUP = 0x80000000L;
+  public const uint MONITOR_DEFAULTTONEAREST = 2;
+  public const uint SWP_FRAMECHANGED = 0x0020;
+  public const uint SWP_SHOWWINDOW = 0x0040;
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+}
+"@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue
+if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+  $h = $p.MainWindowHandle
+  $style = [WinBorderless]::GetWindowLongPtr($h, [WinBorderless]::GWL_STYLE).ToInt64()
+  $newStyle = ($style -band (-bnot ([WinBorderless]::WS_CAPTION -bor [WinBorderless]::WS_THICKFRAME -bor [WinBorderless]::WS_MINIMIZEBOX -bor [WinBorderless]::WS_MAXIMIZEBOX -bor [WinBorderless]::WS_SYSMENU))) -bor [WinBorderless]::WS_POPUP
+  [WinBorderless]::SetWindowLongPtr($h, [WinBorderless]::GWL_STYLE, [IntPtr]$newStyle) | Out-Null
+  $mon = [WinBorderless]::MonitorFromWindow($h, [WinBorderless]::MONITOR_DEFAULTTONEAREST)
+  $mi = New-Object WinBorderless+MONITORINFO
+  $mi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($mi)
+  if ([WinBorderless]::GetMonitorInfo($mon, [ref]$mi)) {
+    $w = [Math]::Max(320, $mi.rcMonitor.Right - $mi.rcMonitor.Left)
+    $ht = [Math]::Max(240, $mi.rcMonitor.Bottom - $mi.rcMonitor.Top)
+    [WinBorderless]::SetWindowPos($h, [IntPtr]::Zero, $mi.rcMonitor.Left, $mi.rcMonitor.Top, $w, $ht, [WinBorderless]::SWP_FRAMECHANGED -bor [WinBorderless]::SWP_SHOWWINDOW) | Out-Null
+  }
+}
+`;
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 6000 }, () => resolve(true));
+  });
+}
+
 function minimizeWindow(pid) {
   if (process.platform !== 'win32' || !pid) return Promise.resolve(false);
   const ps = `
@@ -303,6 +356,7 @@ module.exports = {
   buildBroadcastTelemetry,
   sendObserverWindowHotkey,
   swapObserverWindows,
+  applyBorderlessPopupWindow,
   minimizeWindow,
   formatLoops,
 };

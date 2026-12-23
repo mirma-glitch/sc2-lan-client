@@ -1,6 +1,7 @@
-# Local user config, history, and replays
+# Local user config, history, logs, and replays
 data/config.json
 data/history.json
+data/guest-unlock.log
 replays/*.SC2Replay
 
 # Large Blizzard map files & release archives

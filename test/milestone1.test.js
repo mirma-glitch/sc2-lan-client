@@ -133,8 +133,13 @@ test('Milestone 1: Lobby password auth, /interface sync, spectators, Referee rol
     assert.equal(host.getState().slots[1].peerId, p2Welcome.peerId);
     assert.equal(host.getState().spectators.length, 1);
 
-    // 8. Launch allocates 1v1 PortSet (1 clientPort for P2) while Referee stays in lobby safely
+    // 8. Both human players ready up + spectator syncs observer mod -> launch allocates 1v1 PortSet
     //    (prevents SC2 Base98745 "InvalidPlayerSetup: Only 1v1 is supported when using multiple agents")
+    host.updateHostSlot({ ready: true });
+    wsP2.send(JSON.stringify({ type: 'set_ready', ready: true }));
+    wsSpec.send(JSON.stringify({ type: 'interface_synced' }));
+    await new Promise((r) => setTimeout(r, 50));
+
     const launchPayload = host.prepareLaunch();
     assert.equal(launchPayload.portConfig.clientPorts.length, 1);
     assert.equal(launchPayload.slots.filter((s) => s.type === 'human').length, 2);

@@ -7,13 +7,18 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   BUILD_PROFILES,
+  WATCHDOG_INITIAL_DELAYS_MS,
+  WATCHDOG_PERIODIC_INTERVAL_MS,
+  WATCHDOG_TOTAL_DURATION_MS,
   getBuildProfile,
+  verifySc2BinaryHash,
   buildHelperArgs,
   ensureHelperExe,
   getHelperSignatureStatus,
   parseSmartAppControlRegOutput,
   probeGuestInputHelper,
   unlockGuestNativeInput,
+  GuestUnlockWatchdog,
 } = require('../src/sc2/guestInputUnlock');
 const { LobbyHost } = require('../src/net/lobbyHost');
 
@@ -244,6 +249,9 @@ test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap
         assert.equal(st.swapReason, 'sac_auto_swap');
         assert.equal(st.bothUnlockBlocked, false);
 
+        g.ws.send(JSON.stringify({ type: 'set_ready', ready: true }));
+        await new Promise((r) => setTimeout(r, 40));
+
         const lp = host.prepareLaunch();
         assert.equal(lp.swapSc2Host, true);
         assert.equal(lp.sc2MatchHostPeerId, g.peerId);
@@ -267,6 +275,9 @@ test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap
         assert.equal(st.sc2MatchGuestPeerId, g.peerId);
         assert.equal(st.swapSc2Host, false);
         assert.equal(st.bothUnlockBlocked, false);
+
+        g.ws.send(JSON.stringify({ type: 'set_ready', ready: true }));
+        await new Promise((r) => setTimeout(r, 40));
 
         const lp = host.prepareLaunch();
         assert.equal(lp.swapSc2Host, false);
@@ -294,6 +305,13 @@ test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap
         assert.equal(st.swapSc2Host, true);
         assert.equal(st.swapReason, 'slot1_assignment');
 
+        // Slot swap resets ready states on both players; both must ready up before launch
+        assert.equal(st.slots[0].ready, false);
+        assert.equal(st.slots[1].ready, false);
+        host.updateHostSlot({ ready: true });
+        g.ws.send(JSON.stringify({ type: 'set_ready', ready: true }));
+        await new Promise((r) => setTimeout(r, 40));
+
         const lp = host.prepareLaunch();
         assert.equal(lp.swapSc2Host, true);
         await new Promise((r) => setTimeout(r, 60));
@@ -320,6 +338,254 @@ test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap
       }
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUILD_PROFILES[98745] pins SHA-256 and rejects hash_mismatch with expected and actual hashes', async () => {
+  const profile = getBuildProfile(98745);
+  assert.equal(profile.sha256, '2400f6a90e082320238c01c9f812649366b6597ea528cd4c79372eade5fd5aa8');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-hash-'));
+  const fakeSc2 = path.join(tmpDir, 'SC2_x64.exe');
+  const logPath = path.join(tmpDir, 'guest-unlock.log');
+  fs.writeFileSync(fakeSc2, Buffer.from('WRONG_BINARY_CONTENTS'));
+
+  try {
+    const check = verifySc2BinaryHash({ sc2ExePath: fakeSc2, profile });
+    assert.equal(check.ok, false);
+    assert.equal(check.status, 'hash_mismatch');
+    assert.equal(check.expectedSha256, profile.sha256);
+    assert.ok(check.actualSha256 && check.actualSha256 !== profile.sha256);
+
+    let helperCalled = false;
+    const res = await unlockGuestNativeInput({
+      pid: 1234,
+      baseBuild: 98745,
+      sc2ExePath: fakeSc2,
+      logPath,
+      ensureExe: async () => { helperCalled = true; return 'fake.exe'; },
+      runHelper: async () => { helperCalled = true; return { ok: true }; },
+    });
+    assert.equal(helperCalled, false, 'Must refuse to invoke helper on hash_mismatch');
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'hash_mismatch');
+    assert.equal(res.expectedSha256, profile.sha256);
+    assert.equal(res.actualSha256, check.actualSha256);
+
+    // Verify NDJSON log line was written
+    const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1);
+    const entry = JSON.parse(lines[0]);
+    assert.equal(entry.pid, 1234);
+    assert.equal(entry.baseBuild, 98745);
+    assert.equal(entry.parsedJson.status, 'hash_mismatch');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('unlockGuestNativeInput logs every helper invocation as NDJSON to guest-unlock.log', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-ndjson-'));
+  const logPath = path.join(tmpDir, 'data', 'guest-unlock.log');
+  try {
+    const res = await unlockGuestNativeInput({
+      pid: 5555,
+      baseBuild: 98745,
+      sc2ExePath: 'C:\\fake\\SC2_x64.exe',
+      logPath,
+      computeHash: () => BUILD_PROFILES[98745].sha256,
+      ensureExe: async () => 'C:\\fake\\GuestInputUnlock.exe',
+      runHelper: async () => ({
+        ok: true,
+        exitCode: 0,
+        status: 'unlocked',
+        slot: 6,
+        bytesWritten: 16,
+        stderr: '',
+        elapsedMs: 37,
+        parsedJson: { ok: true, status: 'unlocked', slot: 6, bytesWritten: 16 },
+      }),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.bytesWritten, 16);
+
+    const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1);
+    const rec = JSON.parse(lines[0]);
+    assert.equal(rec.pid, 5555);
+    assert.equal(rec.baseBuild, 98745);
+    assert.equal(rec.exitCode, 0);
+    assert.equal(rec.elapsedMs, 37);
+    assert.ok(Array.isArray(rec.args) && rec.args.includes('--pid'));
+    assert.equal(rec.parsedJson.status, 'unlocked');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GuestUnlockWatchdog schedules +1s/+3s/+10s/+30s and every 10s for 3m, heals verified_locked & init code 2/3', async () => {
+  assert.deepEqual(WATCHDOG_INITIAL_DELAYS_MS, [1000, 3000, 10000, 30000]);
+  assert.equal(WATCHDOG_PERIODIC_INTERVAL_MS, 10000);
+  assert.equal(WATCHDOG_TOTAL_DURATION_MS, 180000);
+
+  const scheduled = [];
+  const cleared = [];
+  let nextId = 1;
+  const fakeSetTimeout = (fn, delay) => {
+    const id = nextId++;
+    scheduled.push({ id, delay, fn });
+    return id;
+  };
+  const fakeClearTimeout = (id) => cleared.push(id);
+
+  const calls = [];
+  const results = [];
+  let step = 0;
+  const fakeUnlock = async ({ dryRun }) => {
+    calls.push({ dryRun });
+    step += 1;
+    // Call 1 (initial): SC2 init not ready -> code 2 failure
+    if (step === 1) return { ok: false, exitCode: 2, status: 'failed', error: 'Slot mismatch' };
+    // Call 2 (+1s dry-run): verified_locked -> triggers real unlock (Call 3)
+    if (step === 2) return { ok: true, exitCode: 0, status: 'verified_locked', slot: 6, bytesWritten: 0 };
+    if (step === 3) return { ok: true, exitCode: 0, status: 'unlocked', slot: 6, bytesWritten: 16 };
+    // Call 4 (+3s dry-run): already_unlocked -> no extra real unlock
+    if (step === 4) return { ok: true, exitCode: 0, status: 'already_unlocked', slot: 6, bytesWritten: 0 };
+    // Call 5 (+10s dry-run): SC2 re-locked Bit 10! -> verified_locked -> triggers real unlock (Call 6)
+    if (step === 5) return { ok: true, exitCode: 0, status: 'verified_locked', slot: 6, bytesWritten: 0 };
+    return { ok: true, exitCode: 0, status: 'unlocked', slot: 6, bytesWritten: 16 };
+  };
+
+  const wd = new GuestUnlockWatchdog({
+    pid: 9001,
+    baseBuild: 98745,
+    unlockFn: fakeUnlock,
+    onResult: (payload) => results.push(payload),
+    setTimeoutFn: fakeSetTimeout,
+    clearTimeoutFn: fakeClearTimeout,
+  });
+
+  await wd.start();
+  // Verify exact schedule: [1000, 3000, 10000, 30000, 40000, 50000, ..., 180000] (4 + 15 = 19 timers)
+  assert.equal(scheduled.length, 19);
+  assert.deepEqual(scheduled.slice(0, 6).map((s) => s.delay), [1000, 3000, 10000, 30000, 40000, 50000]);
+  assert.equal(scheduled[scheduled.length - 1].delay, 180000);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].ok, false);
+  assert.equal(results[0].exitCode, 2);
+
+  // Fire +1s -> dry-run sees verified_locked -> real unlock succeeds
+  await scheduled[0].fn();
+  assert.equal(results.length, 2);
+  assert.equal(results[1].ok, true);
+  assert.equal(results[1].status, 'unlocked');
+
+  // Fire +3s -> dry-run sees already_unlocked -> no real unlock triggered
+  await scheduled[1].fn();
+  assert.equal(results.length, 2);
+
+  // Fire +10s -> dry-run sees verified_locked (re-locked!) -> real unlock heals it
+  await scheduled[2].fn();
+  assert.equal(results.length, 3);
+  assert.equal(results[2].ok, true);
+
+  // Stopping watchdog cancels remaining timers cleanly
+  wd.stop();
+  assert.equal(cleared.length, 16);
+});
+
+test('LobbyHost tracks unlock_result state transitions (pending -> failed -> applied) and enforces Ready launch gating', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-ready-gate-'));
+  const fakeMap = path.join(tmpDir, 'GateMap.SC2Map');
+  fs.writeFileSync(fakeMap, Buffer.from('MAPDATA'));
+
+  const host = new LobbyHost({
+    name: 'Ready Gate Test',
+    hostName: 'HostA',
+    hostIp: '127.0.0.1',
+    lobbyPort: 7895,
+    baseGamePort: 5890,
+    map: { name: 'GateMap', fileName: 'GateMap.SC2Map', relativePath: 'GateMap.SC2Map', fullPath: fakeMap, size: 7 },
+    maxPlayers: 2,
+    hostHelperStatus: { canRunHelper: true, helperState: 'ok', checked: true },
+  });
+
+  const port = await host.start();
+  let wsGuest = null;
+  try {
+    wsGuest = new WebSocket(`ws://127.0.0.1:${port}`);
+    const welcome = await new Promise((resolve, reject) => {
+      wsGuest.addEventListener('open', () => {
+        wsGuest.send(JSON.stringify({
+          type: 'hello',
+          name: 'Family',
+          race: 'Protoss',
+          hasMap: false,
+          guestHelperStatus: { canRunHelper: true, helperState: 'ok', checked: true },
+        }));
+      });
+      wsGuest.addEventListener('message', (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.type === 'welcome') resolve(m);
+      });
+      wsGuest.addEventListener('error', reject);
+    });
+
+    // 1. Blocked while map not synced
+    assert.throws(() => host.prepareLaunch(), /Waiting for Family to sync map/);
+    wsGuest.send(JSON.stringify({ type: 'map_synced' }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 2. Blocked while Family not Ready
+    assert.equal(host.getState().launchReadiness.canLaunch, false);
+    assert.equal(host.getState().launchReadiness.blocker, 'Waiting for Family to click Ready');
+    assert.throws(() => host.prepareLaunch(), /Waiting for Family to click Ready/);
+
+    // 3. Family toggles ready via toggle_ready
+    wsGuest.send(JSON.stringify({ type: 'toggle_ready' }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.slots[1].ready, true);
+    assert.equal(host.getState().launchReadiness.canLaunch, true);
+
+    // 4. Changing race resets ready = false
+    wsGuest.send(JSON.stringify({ type: 'set_race', race: 'Terran' }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.slots[1].ready, false);
+    assert.equal(host.slots[0].ready, false);
+
+    // 5. Swapping P1 <-> P2 resets ready = false and still resolves Ready cleanly via peerId
+    host.assignPeerRole('host', welcome.peerId, 'player:0');
+    assert.equal(host.slots[0].peerId, welcome.peerId);
+    assert.equal(host.slots[1].peerId, 'host');
+    wsGuest.send(JSON.stringify({ type: 'player_ready', ready: true }));
+    host.updateHostSlot({ ready: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.slots[0].ready, true);
+    assert.equal(host.slots[1].ready, true);
+    assert.equal(host.getState().launchReadiness.canLaunch, true);
+
+    // 6. Swap back so Family is SC2 Guest, ready both, launch -> pending -> failed -> applied
+    host.assignPeerRole('host', 'host', 'player:0');
+    host.updateHostSlot({ ready: true });
+    wsGuest.send(JSON.stringify({ type: 'set_ready', ready: true }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    host.prepareLaunch();
+    assert.equal(host.slots[1].lastUnlockResult.status, 'pending');
+
+    wsGuest.send(JSON.stringify({ type: 'unlock_result', ok: false, status: 'failed', exitCode: 3, error: 'Bit mismatch' }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.slots[1].lastUnlockResult.ok, false);
+    assert.equal(host.slots[1].lastUnlockResult.exitCode, 3);
+
+    wsGuest.send(JSON.stringify({ type: 'unlock_result', ok: true, status: 'unlocked', exitCode: 0, slot: 6, bytesWritten: 16 }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.slots[1].lastUnlockResult.ok, true);
+    assert.equal(host.slots[1].lastUnlockResult.bytesWritten, 16);
+  } finally {
+    try { wsGuest?.close(); } catch {}
+    host.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

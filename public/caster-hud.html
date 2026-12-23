@@ -390,6 +390,9 @@
 
     function connect() {
       const ws = new WebSocket(`ws://${location.host}/ws`);
+      ws.addEventListener('open', () => {
+        try { ws.send(JSON.stringify({ type: 'register_caster_hud' })); } catch {}
+      });
       ws.addEventListener('message', (ev) => {
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }

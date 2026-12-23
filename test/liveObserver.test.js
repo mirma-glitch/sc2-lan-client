@@ -15,6 +15,10 @@ const {
 } = require('../src/proto/sc2proto');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { buildBroadcastTelemetry } = require('../src/sc2/casterTelemetry');
+const {
+  evaluateGotvBufferPolicy,
+  shouldPollObserverRaw,
+} = require('../src/sc2/launcher');
 
 test('sc2proto encodes ActionObserverCameraMove (field 21) and buildBroadcastTelemetry summarizes P1/P2', () => {
   const buf = encodeRequest({ obsAction: { actions: [{ cameraMove: { x: 64.5, y: 42.25 } }] } }, 77);
@@ -202,6 +206,10 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
       try { p2Msgs.push(JSON.parse(ev.data)); } catch {}
     });
 
+    // Ready P2 before launch
+    wsP2.send(JSON.stringify({ type: 'set_ready', ready: true }));
+    await new Promise((r) => setTimeout(r, 40));
+
     // Launch match -> Observer receives observer_match_started
     const obsStartP = waitForMsg(wsObs, (m) => m.type === 'observer_match_started');
     const launchPayload = host.prepareLaunch();
@@ -281,4 +289,101 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
     host.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('GOTV buffer policy does NOT reload on new 10s snapshots while Active has buffer remaining', () => {
+  // Active is at loop 1300 (~58s), snapshot has 2000 loops (~89s) -> ~31.25s remaining buffer!
+  // New snapshot #9 arrives -> must NOT trigger reload or preload while remainingBufferMs >= max(12s, 1.5 * lastCatchupMs).
+  const pPlenty = evaluateGotvBufferPolicy({
+    currentLoop: 1300,
+    snapshotLoops: 2000,
+    loadedSeq: 8,
+    latestKnownSeq: 9,
+    lastCatchupMs: 1500,
+    pendingJumpLive: false,
+  });
+  assert.equal(pPlenty.hasNewer, true);
+  assert.equal(pPlenty.reloadThresholdMs, 12000);
+  assert.ok(pPlenty.remainingBufferMs > 30000);
+  assert.equal(pPlenty.shouldReloadOrPreload, false);
+
+  // Buffer drops to ~10s remaining (224 loops) with newer snapshot -> MUST trigger preload/reload
+  const pLow = evaluateGotvBufferPolicy({
+    currentLoop: 1776,
+    snapshotLoops: 2000,
+    loadedSeq: 8,
+    latestKnownSeq: 9,
+    lastCatchupMs: 1500,
+    pendingJumpLive: false,
+  });
+  assert.equal(pLow.shouldReloadOrPreload, true);
+
+  // Adaptive threshold: slow catchup (12s) -> threshold becomes 18s (1.5 * 12000)
+  const pSlowCatchup = evaluateGotvBufferPolicy({
+    currentLoop: 1650, // 350 loops remaining = ~15.6s < 18s
+    snapshotLoops: 2000,
+    loadedSeq: 8,
+    latestKnownSeq: 9,
+    lastCatchupMs: 12000,
+    pendingJumpLive: false,
+  });
+  assert.equal(pSlowCatchup.reloadThresholdMs, 18000);
+  assert.equal(pSlowCatchup.shouldReloadOrPreload, true);
+
+  // Manual Sync Live always triggers reload immediately
+  const pSync = evaluateGotvBufferPolicy({
+    currentLoop: 1300,
+    snapshotLoops: 2000,
+    loadedSeq: 8,
+    latestKnownSeq: 8,
+    lastCatchupMs: 1000,
+    pendingJumpLive: true,
+  });
+  assert.equal(pSync.shouldReloadOrPreload, true);
+});
+
+test('Observer raw telemetry polling is strictly 0 Hz when no /caster-hud or camera follower is active', () => {
+  const now = 10000;
+  // Normal playback: neither HUD nor follower active -> 0 Hz (shouldPoll === false)
+  const idle = shouldPollObserverRaw({
+    casterHudActive: false,
+    cameraFollowersActive: false,
+    followPeerId: null,
+    lastTelemetryAt: 0,
+    lastCameraPollAt: 0,
+  }, now);
+  assert.equal(idle.shouldPoll, false);
+  assert.equal(idle.needTelemetry, false);
+  assert.equal(idle.needCameraPoll, false);
+
+  // /caster-hud connected -> polls at 1-2 Hz (every 600ms)
+  const hudReady = shouldPollObserverRaw({
+    casterHudActive: true,
+    cameraFollowersActive: false,
+    lastTelemetryAt: now - 600,
+    lastCameraPollAt: 0,
+  }, now);
+  assert.equal(hudReady.shouldPoll, true);
+  assert.equal(hudReady.needTelemetry, true);
+  assert.equal(hudReady.needCameraPoll, false);
+
+  const hudThrottled = shouldPollObserverRaw({
+    casterHudActive: true,
+    cameraFollowersActive: false,
+    lastTelemetryAt: now - 300,
+    lastCameraPollAt: 0,
+  }, now);
+  assert.equal(hudThrottled.shouldPoll, false);
+
+  // Another spectator following -> polls camera at 3-4 Hz (every 280ms)
+  const camReady = shouldPollObserverRaw({
+    casterHudActive: false,
+    cameraFollowersActive: true,
+    followPeerId: null,
+    lastTelemetryAt: 0,
+    lastCameraPollAt: now - 280,
+  }, now);
+  assert.equal(camReady.shouldPoll, true);
+  assert.equal(camReady.needCameraPoll, true);
+  assert.equal(camReady.needTelemetry, false);
 });

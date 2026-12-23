@@ -319,4 +319,27 @@ A full-duplex localhost MITM proxy was placed between two live `SC2_x64.exe` (`B
    - **Microsoft Azure Trusted Signing:** `.\scripts\build-and-sign-helper.ps1 -TrustedSigningMetadataJson .\metadata.json -DlibPath .\Azure.CodeSigning.Dlib.dll`
    - **Certum OSS / EV / OV Token or PFX:** `.\scripts\build-and-sign-helper.ps1 -CertThumbprint <THUMBPRINT>` or `-PfxPath <PATH> -PfxPassword <PASS>`
 3. **Verify Signature:** `.\scripts\build-and-sign-helper.ps1 -VerifyOnly` (checks SHA-256, VersionInfo, `Get-AuthenticodeSignature`, and `signtool verify /pa`).
-4. **Runtime Preservation & Telemetry:** `ensureHelperExe()` in `src/sc2/guestInputUnlock.js` **never** overwrites an existing `GuestInputUnlock.exe`, preserving the shipped Authenticode signature. `probeGuestInputHelper()` now reports `signature` (`signed`, `status`, `subject`, `thumbprint`, `timestamped`) via CLM-safe `Get-AuthenticodeSignature`.
+4. **Runtime Preservation & Telemetry:** `ensureHelperExe()` in `src/sc2/guestInputUnlock.js` **never** overwrites an existing Authenticode-signed `GuestInputUnlock.exe`, preserving the shipped signature. `probeGuestInputHelper()` reports `signature` (`signed`, `status`, `subject`, `thumbprint`, `timestamped`) via CLM-safe `Get-AuthenticodeSignature`.
+
+---
+
+## 10. Live WAN Diagnostic Findings & Runtime Hardening (`Base98745`)
+
+During a live cross-network test (Host `ksk04` ↔ Guest `Family`, `Base98745`, SAC OFF `0x0`, Firewall OFF, `GuestInputUnlock.exe --probe` exited `0`), the Guest lobby showed `UNLOCK OK` yet 3D clicking/drag-box remained locked in-game (while playing as SC2 Host worked cleanly). Root-cause analysis showed that `UNLOCK OK` only reflected the pre-game `--probe`, while `launcher.js` ran unlock once right after `RequestJoinGame` without logging, SHA-256 verification, or re-checking if SC2 initialized/re-locked Bit 10 or cleared Bit 6 after map load.
+
+### Implemented Hardening (`src/sc2/guestInputUnlock.js`, `src/sc2/launcher.js`, `src/net/lobbyHost.js`, `src/server.js`, `public/app.js`, `scripts/unlock-diag.js`)
+1. **Split Pre-Game vs. Live In-Game Badges:**
+   - Pre-game lobby probe badge renamed from `UNLOCK OK` → **`HELPER OK`** (reflects `--probe` only).
+   - Separate live in-game badge on both Host and Guest UIs: **`UNLOCK APPLIED`** / **`UNLOCK FAILED (code N)`** / **`UNLOCK PENDING`**, driven by real `unlockGuestNativeInput()` results relayed via `{ type: 'unlock_result', ok, status, exitCode, slot, bytesWritten, error, ts }`.
+2. **SHA-256 Binary Pinning (`BUILD_PROFILES[98745]`):**
+   - `BUILD_PROFILES[98745].sha256` is pinned to `2400f6a90e082320238c01c9f812649366b6597ea528cd4c79372eade5fd5aa8`.
+   - `computeFileSha256Cached()` caches the hash of the launched `SC2_x64.exe` (keyed by path + size + mtime). On mismatch, `unlockGuestNativeInput()` refuses to patch and emits a `hash_mismatch` error containing both expected and actual SHA-256 hashes.
+3. **Persistent NDJSON Invocation Logging (`data/guest-unlock.log`):**
+   - Every helper invocation appends `{ ts, pid, baseBuild, args, exitCode, parsedJson, stderr, elapsedMs }` to `data/guest-unlock.log` (gitignored, auto-creates `data/`).
+4. **Post-`JoinGame` Watchdog (`GuestUnlockWatchdog`):**
+   - Runs initial unlock after `RequestJoinGame`, then **always** schedules `--dry-run` checks at **`+1s`, `+3s`, `+10s`, `+30s`**, and **every `10s` thereafter for 3 minutes** (never gated on `already_unlocked`; also retries if an earlier attempt returned code `2`/`3` during SC2 init).
+   - Whenever `--dry-run` reports `verified_locked` (or unlock has not yet succeeded), immediately runs the real unlock and broadcasts the updated `unlock_result`. Cancels cleanly on match end or PID exit/change.
+5. **Manual In-Game Re-Apply (`POST /api/match/reapply-unlock`):**
+   - Adds a **`Re-apply Unlock`** button in the Guest's in-game status bar that re-runs `unlockGuestNativeInput()` on the active `SC2_x64.exe` PID, logs to `data/guest-unlock.log`, and broadcasts the result.
+6. **Standalone Diagnostic CLI (`scripts/unlock-diag.js`):**
+   - Run `node scripts/unlock-diag.js` while an offline `-listen` `SC2_x64.exe` is running to verify `Base98745` SHA-256, run `--dry-run`, and print decoded Bit 10 (world-input lock, want `0`) and Bit 6 (human-command auth, want `1`) values cleanly.

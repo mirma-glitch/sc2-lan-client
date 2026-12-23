@@ -7,9 +7,9 @@ A standalone, zero-dependency LAN multiplayer client for **StarCraft II** (inspi
 - **True Local LAN & Zero-Port-Forward WAN Multiplayer (No Battle.net Required)**: Coordinates multiple `SC2_x64.exe` instances using Blizzard's official `s2clientprotocol` (`RequestCreateGame` / `RequestJoinGame` + `PortSet`), with STUN bidirectional UDP hole-punching, 3x FEC (`SC2R`), Reliable TCP-over-UDP (`SC2T`/`SC2K`), and automatic relay fallback for NAT-bound hosts.
 - **Zero External Dependencies**: Pure Node.js (v22+) — works completely offline on air-gapped LANs with no `npm install` needed.
 - **Zero-Config SC2 Auto-Detection**: Automatically locates StarCraft II across any Windows drive (Registry → Battle.net config → `C:`–`Z:`) and selects the preferred supported build (`Base98745`).
-- **Native 3D Guest Input & Smart App Control Resilience**: Restores full Host-identical 3D unit clicking, green drag-box selection, and building placement on Guest peers (`src/sc2/native/GuestInputUnlock.cs`), with automatic SC2 Match-Host swap when one peer has Windows 11 Smart App Control enabled.
-- **Auto LAN Lobby Discovery & Automatic Map Sync**: Broadcasts & discovers lobbies on your subnet via UDP port `41234`, plus Direct IP Connect and automatic `.SC2Map` sync into `StarCraft II\Maps\SC2LAN\`.
-- **Full Lobby Experience**: ShieldBattery-inspired dark desktop UI with player slots (Human / AI / Open / Closed), race selection, ready states, live lobby chat, match history, and automatic `.SC2Replay` saving.
+- **Native 3D Guest Input & Smart App Control Resilience**: Restores full Host-identical 3D unit clicking, green drag-box selection, and building placement on Guest peers (`src/sc2/native/GuestInputUnlock.cs`) with SHA-256 binary pinning (`Base98745`), post-`JoinGame` watchdog, NDJSON logging (`data/guest-unlock.log`), manual in-game `Re-apply Unlock`, diagnostic CLI (`scripts/unlock-diag.js`), and automatic SC2 Match-Host swap when one peer has Windows 11 Smart App Control enabled.
+- **Auto LAN & Global Lobby Discovery + Automatic Map Sync**: Broadcasts & discovers lobbies on your subnet via UDP port `41234` and via the built-in Global Lobby Relay (`30s` heartbeat / `90s` TTL, HTTP `429` rate-limit surfacing, private-IP guard, and public-IP privacy notice), plus Direct IP Connect and automatic `.SC2Map` sync into `StarCraft II\Maps\SC2LAN\`.
+- **Full Lobby Experience & Live GOTV Observing**: ShieldBattery-inspired dark desktop UI with player slots, enforced Ready launch gating, Spectators (`Caster` / `Observer` / `Referee`), DX11-safe dual-buffer GOTV live observing (configurable `15s`/`30s`/`45s` buffer, 0 Hz default raw telemetry, Pro Caster HUD at `/caster-hud`), live lobby chat, match history, and automatic `.SC2Replay` saving.
 
 ## Documentation
 
@@ -46,11 +46,21 @@ netsh advfirewall firewall add rule name="SC2 LAN Client" dir=in action=allow pr
 netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow protocol=UDP localport=41234
 ```
 
-## Testing
+## Testing & Troubleshooting
+
+Run the full unit test suite:
 
 ```powershell
-node --test test/sc2proto.test.js test/guestInputUnlock.test.js
+node --test test\*.test.js
 ```
+
+Diagnose live Guest 3D input unlock state (verifies `SC2_x64.exe` `Base98745` SHA-256 and runs `--dry-run` against running `-listen` processes):
+
+```powershell
+node scripts\unlock-diag.js
+```
+
+Every `GuestInputUnlock.exe` invocation is also logged as NDJSON to `data/guest-unlock.log` (gitignored). Note that hosting in **Global Internet (Public IP)** mode broadcasts your public IP address on the public lobby relay so friends can see your game; if the relay is temporarily rate-limited (`HTTP 429`), the Host lobby shows a warning pill so you can share your `IP:Port` directly.
 
 ## Code Signing Policy
 

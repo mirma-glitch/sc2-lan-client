@@ -7,14 +7,76 @@ const { spawn, execFile } = require('child_process');
 const { EventEmitter } = require('events');
 const { SC2Client } = require('./sc2Client');
 const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile, applyObserverInterface } = require('./detector');
-const { unlockGuestNativeInput } = require('./guestInputUnlock');
+const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload } = require('./guestInputUnlock');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 const {
   buildBroadcastTelemetry,
   sendObserverWindowHotkey,
   swapObserverWindows,
+  applyBorderlessPopupWindow,
   minimizeWindow,
 } = require('./casterTelemetry');
+
+const LOOPS_PER_SEC = 22.4; // SC2 Faster speed
+const DEFAULT_GOTV_BUFFER_SECONDS = 30;
+const TELEMETRY_POLL_INTERVAL_MS = 600; // ~1.67 Hz (1-2 Hz) ONLY when /caster-hud is connected
+const CAMERA_POLL_INTERVAL_MS = 280; // ~3.57 Hz (3-4 Hz) ONLY when another Spectator is following
+
+/**
+ * Pure GOTV buffer policy deciding when to preload/reload a newer snapshot.
+ * Never triggers a reload just because a new 10s snapshot arrived while Active
+ * still has >= max(12s, 1.5 * lastCatchupMs) of buffered loops remaining.
+ */
+function evaluateGotvBufferPolicy({
+  currentLoop = 0,
+  snapshotLoops = 0,
+  loadedSeq = 0,
+  latestKnownSeq = 0,
+  lastCatchupMs = 0,
+  pendingJumpLive = false,
+  matchEnded = false,
+} = {}) {
+  const hasNewer = latestKnownSeq > loadedSeq;
+  const remainingLoops = snapshotLoops > 0 ? Math.max(0, snapshotLoops - currentLoop) : 0;
+  const remainingBufferMs = (remainingLoops / LOOPS_PER_SEC) * 1000;
+  const reloadThresholdMs = Math.max(12000, Math.round(1.5 * Math.max(0, lastCatchupMs || 0)));
+  const atSnapshotEnd = snapshotLoops > 0 && currentLoop >= snapshotLoops - 6;
+  const shouldReloadOrPreload = Boolean(
+    pendingJumpLive ||
+    (hasNewer && (atSnapshotEnd || remainingBufferMs < reloadThresholdMs))
+  );
+  return {
+    hasNewer,
+    remainingLoops,
+    remainingBufferMs,
+    reloadThresholdMs,
+    atSnapshotEnd,
+    shouldReloadOrPreload,
+    shouldWaitForUpdate: Boolean(atSnapshotEnd && !hasNewer && !matchEnded),
+  };
+}
+
+/**
+ * Pure telemetry gating predicate:
+ * - 1-2 Hz ObservationRaw ONLY when /caster-hud has an active client
+ * - 3-4 Hz camera poll ONLY when another Spectator is actively following this Observer
+ * - 0 Hz otherwise
+ */
+function shouldPollObserverRaw({
+  casterHudActive = false,
+  cameraFollowersActive = false,
+  followPeerId = null,
+  lastTelemetryAt = 0,
+  lastCameraPollAt = 0,
+} = {}, nowMs = Date.now()) {
+  const needTelemetry = Boolean(casterHudActive) && (nowMs - lastTelemetryAt >= TELEMETRY_POLL_INTERVAL_MS);
+  const needCameraPoll = Boolean(cameraFollowersActive) && !followPeerId && (nowMs - lastCameraPollAt >= CAMERA_POLL_INTERVAL_MS);
+  return {
+    shouldPoll: needTelemetry || needCameraPoll,
+    needTelemetry,
+    needCameraPoll,
+  };
+}
 
 function findFreePort(startPort = 5000, host = '0.0.0.0') {
   return new Promise((resolve) => {
@@ -96,9 +158,15 @@ class SC2MatchRunner extends EventEmitter {
     this._standbyClient = null;
     this.pollTimer = null;
     this.unlockRetryTimer = null;
+    this.unlockWatchdog = null;
     this.observerTimer = null;
     this._savingSnapshot = false;
     this._observerState = null;
+    this._pidHotkeyState = new Map(); // pid -> { replayBarHidden: boolean, pure3dActive: boolean }
+    this._activeExePath = null;
+    this._activeBaseBuild = null;
+    this._activeIsGuest = false;
+    this.lastUnlockResult = null;
     this.running = false;
     this._endedEmitted = false;
   }
@@ -206,6 +274,8 @@ class SC2MatchRunner extends EventEmitter {
 
     const pingResp = await this.client.ping();
     const baseBuild = pingResp.ping?.baseBuild || null;
+    this._activeExePath = exePath;
+    this._activeBaseBuild = baseBuild;
     this.emit('status', {
       phase: 'connected',
       message: `Connected to SC2 ${pingResp.ping?.gameVersion || ''} (Base ${baseBuild || '?'})`,
@@ -317,27 +387,29 @@ class SC2MatchRunner extends EventEmitter {
     }
 
     const myPlayerId = joinResp.joinGame?.playerId || 1;
+    this._activeIsGuest = Boolean(!isHost && isMultiplayer);
 
     // Unlock native 3D world-space mouse input on Guest multiplayer peers (players & observers)
-    // (pure `.data` dual-copy bit-10 clear; non-fatal if build is unsupported).
+    // using SHA-256 verification, NDJSON logging, and the post-JoinGame watchdog (+1s/+3s/+10s/+30s/10s for 3m).
     if (!isHost && isMultiplayer && this.config.guestNativeInput !== false && this.proc?.pid) {
       const guestPid = this.proc.pid;
-      const unlockRes = await unlockGuestNativeInput({ pid: guestPid, baseBuild });
-      if (unlockRes.ok) {
-        if (unlockRes.status === 'already_unlocked') {
-          // Schedule one idempotent re-check in case SC2 applies the lock a frame after JoinGame
-          this.unlockRetryTimer = setTimeout(() => {
-            this.unlockRetryTimer = null;
-            if (!this.running || this._endedEmitted || this.proc?.pid !== guestPid) return;
-            unlockGuestNativeInput({ pid: guestPid, baseBuild }).catch(() => {});
-          }, 500);
-        }
-      } else if (!unlockRes.skipped) {
-        this.emit('status', {
-          phase: 'warning',
-          message: `Guest native input unlock skipped: ${unlockRes.error || 'unknown error'}`,
-        });
-      }
+      this.unlockWatchdog = new GuestUnlockWatchdog({
+        pid: guestPid,
+        baseBuild,
+        sc2ExePath: exePath,
+        isAlive: () => Boolean(this.running && !this._endedEmitted && this.proc?.pid === guestPid),
+        onResult: (payload, raw) => {
+          this.lastUnlockResult = payload;
+          this.emit('unlock_result', payload);
+          if (!payload.ok && !raw?.skipped) {
+            this.emit('status', {
+              phase: 'warning',
+              message: `Guest native input unlock failed (code ${payload.exitCode}): ${payload.error || 'unknown error'}`,
+            });
+          }
+        },
+      });
+      await this.unlockWatchdog.start();
     }
 
     this.emit('status', {
@@ -349,6 +421,26 @@ class SC2MatchRunner extends EventEmitter {
     // Step 3: Monitor match state in background (human controls SC2 window directly in realtime!)
     this._startMatchMonitor({ mapName, autoSaveReplay, myPlayerId });
     return { playerId: myPlayerId };
+  }
+
+  /**
+   * Manual Guest unlock re-application triggered from the in-game status bar
+   * (`POST /api/match/reapply-unlock`). Logs to data/guest-unlock.log and emits `unlock_result`.
+   */
+  async reapplyGuestUnlock() {
+    if (!this.running || this._endedEmitted || !this.proc?.pid) {
+      throw new Error('No active SC2_x64.exe match process is running.');
+    }
+    const raw = await unlockGuestNativeInput({
+      pid: this.proc.pid,
+      baseBuild: this._activeBaseBuild || 98745,
+      sc2ExePath: this._activeExePath || null,
+      dryRun: false,
+    });
+    const payload = formatUnlockResultPayload(raw);
+    this.lastUnlockResult = payload;
+    this.emit('unlock_result', payload);
+    return payload;
   }
 
   /**
@@ -390,9 +482,12 @@ class SC2MatchRunner extends EventEmitter {
     initialMatchEnded = false,
     fetchLatestReplay,
     initialSpeed = 1,
-    seamlessDualBuffer = false,
+    seamlessDualBuffer = true,
+    bufferSeconds = DEFAULT_GOTV_BUFFER_SECONDS,
     hideReplayControls = 'timeline', // 'timeline' (Ctrl+Shift+T) | 'full' (Ctrl+W) | 'none'
     playerMeta = [],
+    casterHudActive = false,
+    cameraFollowersActive = false,
   }) {
     if (this.running) {
       throw new Error('A StarCraft II session is already running.');
@@ -422,17 +517,17 @@ class SC2MatchRunner extends EventEmitter {
       // non-fatal
     }
 
+    // Always launch Observer SC2 in displayMode 0 (Windowed) to prevent DX11
+    // "Graphics device is not available" contention during dual-buffering;
+    // borderless full-monitor styling (WS_POPUP + monitor rect) is applied after in_replay.
+    const wantBorderlessPopup = (this.config.displayMode ?? 2) !== 0;
     const args = [
       '-listen', '127.0.0.1',
       '-port', String(wsPort),
-      '-displayMode', String(this.config.displayMode ?? 0),
+      '-displayMode', '0',
+      '-windowwidth', String(this.config.windowWidth || 1280),
+      '-windowheight', String(this.config.windowHeight || 720),
     ];
-    if ((this.config.displayMode ?? 0) === 0) {
-      args.push(
-        '-windowwidth', String(this.config.windowWidth || 1280),
-        '-windowheight', String(this.config.windowHeight || 720)
-      );
-    }
 
     this.emit('status', { phase: 'spawning', message: `Launching SC2 Live Observer...` });
 
@@ -474,6 +569,10 @@ class SC2MatchRunner extends EventEmitter {
       message: `Loading live stream on ${mapName} (Base ${pingResp.ping?.baseBuild || '?'})...`,
     });
 
+    const safeBufferSec = [15, 30, 45].includes(Number(bufferSeconds))
+      ? Number(bufferSeconds)
+      : DEFAULT_GOTV_BUFFER_SECONDS;
+
     this._observerState = {
       mapName,
       loadedSeq: initialSeq,
@@ -482,13 +581,21 @@ class SC2MatchRunner extends EventEmitter {
       currentLoop: 0,
       snapshotLoops: 0,
       speed: initialSpeed,
+      bufferSeconds: safeBufferSec,
+      lastCatchupMs: 0,
       reloading: false,
       waitingForUpdate: false,
       pendingJumpLive: false,
       fetchLatestReplay,
       seamlessDualBuffer: Boolean(seamlessDualBuffer),
+      standbyFailed: false,
+      wantBorderlessPopup,
       hideReplayControls: hideReplayControls || 'timeline',
+      desiredReplayBarHidden: hideReplayControls === 'timeline' || hideReplayControls === 'full',
+      desiredPure3dActive: hideReplayControls === 'full',
       playerMeta: Array.isArray(playerMeta) ? playerMeta : [],
+      casterHudActive: Boolean(casterHudActive),
+      cameraFollowersActive: Boolean(cameraFollowersActive),
       lastCamera: null,
       lastEmittedCamera: null,
       followPeerId: null,
@@ -496,14 +603,25 @@ class SC2MatchRunner extends EventEmitter {
       lastAppliedFollowCamera: null,
       standbyPreloading: false,
       standbyReady: null, // { seq, snapshotLoops, handoffLoop, matchEnded }
-      lastTickAt: Date.now(),
+      lastTickNs: process.hrtime.bigint(),
       loopAccumulator: 0,
       lastEmitAt: 0,
       lastTelemetryAt: 0,
       lastCameraPollAt: 0,
     };
 
-    await this._loadObserverSnapshot(this.client, initialReplayData, initialSeq, 0, Boolean(initialMatchEnded), true);
+    // If joining mid-match, start at target buffer behind live rather than loop 0
+    let initialTargetLoop = 0;
+    try {
+      const info = await this.client.replayInfo({ replayData: initialReplayData });
+      const totalLoops = info.replayInfo?.gameDurationLoops || 0;
+      const bufLoops = Math.round(safeBufferSec * LOOPS_PER_SEC);
+      if (totalLoops > bufLoops) {
+        initialTargetLoop = totalLoops - bufLoops;
+      }
+    } catch { /* non-fatal */ }
+
+    await this._loadObserverSnapshot(this.client, initialReplayData, initialSeq, initialTargetLoop, Boolean(initialMatchEnded), true);
 
     // Fetch GameInfo player metadata if not provided by lobby
     try {
@@ -516,27 +634,53 @@ class SC2MatchRunner extends EventEmitter {
       }
     } catch { /* non-fatal */ }
 
-    // Automatically collapse/hide SC2 replay bar on launch if requested
-    if (this._observerState.hideReplayControls !== 'none' && this.proc?.pid) {
+    // Apply borderless WS_POPUP styling and per-PID hotkey state once Active is in_replay
+    if (this.proc?.pid) {
+      const activePid = this.proc.pid;
       setTimeout(() => {
-        if (this.running && !this._endedEmitted && this.proc?.pid) {
-          sendObserverWindowHotkey(this.proc.pid, this._observerState.hideReplayControls).catch(() => {});
-        }
+        if (!this.running || this._endedEmitted || this.proc?.pid !== activePid) return;
+        const prep = wantBorderlessPopup
+          ? applyBorderlessPopupWindow(activePid).catch(() => {})
+          : Promise.resolve();
+        prep.then(() => this._syncHotkeysForPid(activePid)).catch(() => {});
       }, 900);
     }
 
-    // Spawn Standby SC2 in background for zero-loading-screen seamless swaps!
+    // Strictly serialize spawning: ONLY spawn Standby Instance B AFTER Active Instance A
+    // has passed RequestPing AND entered in_replay!
     if (this._observerState.seamlessDualBuffer) {
-      this._spawnStandbyObserver(exePath, supportDir).catch(() => {});
+      this._spawnStandbyObserver(exePath, supportDir).catch(() => {
+        if (this._observerState) {
+          this._observerState.standbyFailed = true;
+        }
+      });
     }
 
     this.emit('status', {
       phase: 'observing',
-      message: `Observing live on ${mapName} (${this._observerState.seamlessDualBuffer ? 'Seamless Dual-Buffer' : 'GOTV'} #${initialSeq})`,
+      message: `Observing live on ${mapName} (${this._observerState.seamlessDualBuffer ? 'Seamless Dual-Buffer' : 'GOTV'} • ${safeBufferSec}s buffer • #${initialSeq})`,
     });
     this._emitObserverProgress(true);
     this._startObserverLoop();
     return { mode: 'live_observer', seq: initialSeq };
+  }
+
+  async _syncHotkeysForPid(pid) {
+    const st = this._observerState;
+    if (!st || !pid) return;
+    let tracked = this._pidHotkeyState.get(pid);
+    if (!tracked) {
+      tracked = { replayBarHidden: false, pure3dActive: false };
+      this._pidHotkeyState.set(pid, tracked);
+    }
+    if (tracked.replayBarHidden !== st.desiredReplayBarHidden) {
+      await sendObserverWindowHotkey(pid, 'timeline').catch(() => {});
+      tracked.replayBarHidden = st.desiredReplayBarHidden;
+    }
+    if (tracked.pure3dActive !== st.desiredPure3dActive) {
+      await sendObserverWindowHotkey(pid, 'full').catch(() => {});
+      tracked.pure3dActive = st.desiredPure3dActive;
+    }
   }
 
   async _spawnStandbyObserver(exePath, supportDir) {
@@ -562,17 +706,29 @@ class SC2MatchRunner extends EventEmitter {
       }
       this._standbyProc = proc;
       this._standbyClient = client;
-      if (proc.pid) minimizeWindow(proc.pid).catch(() => {});
+      if (proc.pid) {
+        if (this._observerState?.wantBorderlessPopup) {
+          await applyBorderlessPopupWindow(proc.pid).catch(() => {});
+        }
+        minimizeWindow(proc.pid).catch(() => {});
+      }
+      this._emitObserverProgress(true);
     } catch {
       client.close();
       this._forceKillProc(proc);
+      if (this._observerState) {
+        // Fall back cleanly to single-SC2 mode while still obeying the 25-30s buffer rule
+        this._observerState.standbyFailed = true;
+        this._emitObserverProgress(true);
+      }
     }
   }
 
   async _loadObserverSnapshot(targetClient, replayData, seq, targetLoop = 0, matchEnded = false, isActive = true) {
     const st = this._observerState;
-    if (!st || !targetClient || targetClient.closed) return { totalLoops: 0, reachedLoop: 0 };
+    if (!st || !targetClient || targetClient.closed) return { totalLoops: 0, reachedLoop: 0, catchupMs: 0 };
 
+    const t0 = Date.now();
     let totalLoops = 0;
     try {
       const info = await targetClient.replayInfo({ replayData });
@@ -597,26 +753,31 @@ class SC2MatchRunner extends EventEmitter {
       throw new Error(`StartReplay error: ${startResp.errors.join('; ')}`);
     }
 
-    // Fast-forward in 500-loop chunks (~39x speed on Base98745) to resume seamlessly
+    // Fast-forward with large RequestStep(2000) chunks, stepping down cleanly near targetLoop
     const safeTarget = totalLoops > 0 ? Math.min(targetLoop, Math.max(0, totalLoops - 2)) : targetLoop;
     let remaining = Math.max(0, Math.floor(safeTarget));
     let reachedLoop = 0;
     while (remaining > 0 && this.running && !this._endedEmitted && !targetClient.closed) {
-      const chunk = Math.min(remaining, 500);
-      await targetClient.step(chunk);
-      reachedLoop += chunk;
+      const chunk = remaining > 2000 ? 2000 : (remaining > 500 ? 500 : remaining);
+      const stepResp = await targetClient.step(chunk);
+      const simLoop = stepResp.step?.simulationLoop;
+      reachedLoop = typeof simLoop === 'number' && simLoop > reachedLoop ? simLoop : reachedLoop + chunk;
       remaining -= chunk;
+      if (stepResp.status === Status.ended) break;
     }
+
+    const catchupMs = Date.now() - t0;
+    st.lastCatchupMs = catchupMs;
 
     if (isActive) {
       st.loadedSeq = seq;
       st.snapshotLoops = totalLoops;
       st.matchEnded = st.matchEnded || Boolean(matchEnded);
       st.currentLoop = reachedLoop;
-      st.lastTickAt = Date.now();
+      st.lastTickNs = process.hrtime.bigint();
       st.loopAccumulator = 0;
     }
-    return { totalLoops, reachedLoop };
+    return { totalLoops, reachedLoop, catchupMs };
   }
 
   async _preloadStandbySnapshot() {
@@ -627,13 +788,15 @@ class SC2MatchRunner extends EventEmitter {
     try {
       const latest = await st.fetchLatestReplay();
       if (!latest?.data?.length || latest.seq <= st.loadedSeq) return;
-      // Fast-forward Standby to ~2.5s (56 loops) ahead of Active so handoff is zero-latency!
-      const handoffLoop = Math.max(st.currentLoop + 56, 20);
+      // Estimate catch-up lead loops so Standby lands slightly ahead of Active for zero-latency handoff
+      const leadSec = Math.max(3, Math.min(12, Math.ceil(((st.lastCatchupMs || 2000) * 1.3) / 1000)));
+      const swapLeadLoops = Math.round(leadSec * LOOPS_PER_SEC * Math.max(1, st.speed || 1));
+      const targetSwapLoop = Math.max(st.currentLoop + swapLeadLoops, 20);
       const { totalLoops, reachedLoop } = await this._loadObserverSnapshot(
         this._standbyClient,
         latest.data,
         latest.seq,
-        handoffLoop,
+        targetSwapLoop,
         Boolean(latest.matchEnded),
         false
       );
@@ -658,10 +821,20 @@ class SC2MatchRunner extends EventEmitter {
     const ready = st.standbyReady;
     st.standbyReady = null;
 
-    // Sync Standby camera to Active's exact camera (x, y) before foreground swap!
-    if (st.lastCamera && typeof st.lastCamera.x === 'number' && typeof st.lastCamera.y === 'number') {
+    // Fetch Active's latest camera once if we haven't been polling raw observations (0 Hz mode)
+    let cam = st.lastCamera;
+    if (!cam && this.client && !this.client.closed) {
       try {
-        await this._standbyClient.obsAction([{ cameraMove: { x: st.lastCamera.x, y: st.lastCamera.y } }]);
+        const obs = await this.client.observation({});
+        if (obs.observation?.rawData?.camera) {
+          cam = obs.observation.rawData.camera;
+          st.lastCamera = cam;
+        }
+      } catch { /* non-fatal */ }
+    }
+    if (cam && typeof cam.x === 'number' && typeof cam.y === 'number') {
+      try {
+        await this._standbyClient.obsAction([{ cameraMove: { x: cam.x, y: cam.y } }]);
       } catch { /* non-fatal */ }
     }
 
@@ -672,8 +845,8 @@ class SC2MatchRunner extends EventEmitter {
     const newClient = this._standbyClient;
 
     await swapObserverWindows(oldProc?.pid, newProc?.pid);
-    if (st.hideReplayControls !== 'none' && newProc?.pid) {
-      sendObserverWindowHotkey(newProc.pid, st.hideReplayControls).catch(() => {});
+    if (newProc?.pid) {
+      this._syncHotkeysForPid(newProc.pid).catch(() => {});
     }
 
     this.proc = newProc;
@@ -686,7 +859,7 @@ class SC2MatchRunner extends EventEmitter {
     st.currentLoop = ready.handoffLoop;
     st.matchEnded = st.matchEnded || ready.matchEnded;
     st.waitingForUpdate = false;
-    st.lastTickAt = Date.now();
+    st.lastTickNs = process.hrtime.bigint();
     st.loopAccumulator = 0;
     this._emitObserverProgress(true);
     return true;
@@ -695,11 +868,43 @@ class SC2MatchRunner extends EventEmitter {
   setReplayControlsMode(mode = 'timeline') {
     const st = this._observerState;
     if (!st) return;
-    st.hideReplayControls = mode;
-    if (mode !== 'none' && this.proc?.pid) {
-      sendObserverWindowHotkey(this.proc.pid, mode).catch(() => {});
+    if (mode === 'timeline') {
+      st.desiredReplayBarHidden = !st.desiredReplayBarHidden;
+      st.hideReplayControls = st.desiredPure3dActive ? 'full' : (st.desiredReplayBarHidden ? 'timeline' : 'none');
+    } else if (mode === 'full') {
+      st.desiredPure3dActive = !st.desiredPure3dActive;
+      st.hideReplayControls = st.desiredPure3dActive ? 'full' : (st.desiredReplayBarHidden ? 'timeline' : 'none');
+    } else {
+      st.desiredReplayBarHidden = false;
+      st.desiredPure3dActive = false;
+      st.hideReplayControls = 'none';
+    }
+    if (this.proc?.pid) {
+      this._syncHotkeysForPid(this.proc.pid).catch(() => {});
     }
     this._emitObserverProgress(true);
+  }
+
+  setBufferSeconds(seconds) {
+    const st = this._observerState;
+    if (!st) return;
+    const val = Number(seconds);
+    if ([15, 30, 45].includes(val)) {
+      st.bufferSeconds = val;
+      this._emitObserverProgress(true);
+    }
+  }
+
+  setCasterHudActive(active) {
+    const st = this._observerState;
+    if (!st) return;
+    st.casterHudActive = Boolean(active);
+  }
+
+  setCameraFollowersActive(active) {
+    const st = this._observerState;
+    if (!st) return;
+    st.cameraFollowersActive = Boolean(active);
   }
 
   setFollowCameraTarget(peerId) {
@@ -736,7 +941,7 @@ class SC2MatchRunner extends EventEmitter {
     if (!st) return;
     const allowed = [0, 1, 2, 4];
     st.speed = allowed.includes(Number(speed)) ? Number(speed) : 1;
-    st.lastTickAt = Date.now();
+    st.lastTickNs = process.hrtime.bigint();
     st.loopAccumulator = 0;
     this._emitObserverProgress(true);
   }
@@ -754,10 +959,13 @@ class SC2MatchRunner extends EventEmitter {
     const now = Date.now();
     if (!force && now - st.lastEmitAt < 800) return;
     st.lastEmitAt = now;
+    const remainingLoops = st.snapshotLoops > 0 ? Math.max(0, st.snapshotLoops - st.currentLoop) : 0;
     this.emit('observer_progress', {
       mapName: st.mapName,
       currentLoop: st.currentLoop,
       snapshotLoops: st.snapshotLoops,
+      remainingBufferSec: Math.round(remainingLoops / LOOPS_PER_SEC),
+      bufferSeconds: st.bufferSeconds,
       seq: st.loadedSeq,
       latestKnownSeq: st.latestKnownSeq,
       speed: st.speed,
@@ -765,15 +973,15 @@ class SC2MatchRunner extends EventEmitter {
       reloading: st.reloading,
       waitingForUpdate: st.waitingForUpdate,
       matchEnded: st.matchEnded,
-      seamlessDualBuffer: Boolean(st.seamlessDualBuffer && this._standbyClient),
+      seamlessDualBuffer: Boolean(st.seamlessDualBuffer && this._standbyClient && !st.standbyFailed),
       hideReplayControls: st.hideReplayControls,
+      replayBarHidden: st.desiredReplayBarHidden,
+      pure3dActive: st.desiredPure3dActive,
       followPeerId: st.followPeerId || null,
     });
   }
 
   _startObserverLoop() {
-    const LOOPS_PER_SEC = 22.4; // SC2 Faster speed
-
     const tick = async () => {
       const st = this._observerState;
       if (!st || !this.running || this._endedEmitted || !this.client || this.client.closed) {
@@ -781,20 +989,29 @@ class SC2MatchRunner extends EventEmitter {
       }
 
       try {
-        const nearEnd =
-          (st.snapshotLoops > 0 && st.currentLoop >= st.snapshotLoops - 6) ||
-          (st.snapshotLoops === 0 && st.latestKnownSeq > st.loadedSeq);
-        const hasNewer = st.latestKnownSeq > st.loadedSeq;
+        const policy = evaluateGotvBufferPolicy({
+          currentLoop: st.currentLoop,
+          snapshotLoops: st.snapshotLoops,
+          loadedSeq: st.loadedSeq,
+          latestKnownSeq: st.latestKnownSeq,
+          lastCatchupMs: st.lastCatchupMs,
+          pendingJumpLive: st.pendingJumpLive,
+          matchEnded: st.matchEnded,
+        });
 
-        // Proactively preload newer snapshot in Standby SC2 so handoff has ZERO loading screen!
-        if (st.seamlessDualBuffer && hasNewer && this._standbyClient && !st.standbyPreloading && !st.standbyReady) {
+        // Dual-buffer preload ONLY when remaining buffered loops drop below max(12s, 1.5*lastCatchupMs)
+        const canDualBuffer = Boolean(st.seamlessDualBuffer && this._standbyClient && !st.standbyFailed);
+        if (canDualBuffer && policy.shouldReloadOrPreload && policy.hasNewer && !st.standbyPreloading && !st.standbyReady && !st.pendingJumpLive) {
           this._preloadStandbySnapshot().catch(() => {});
         }
 
-        // Seamless instant swap when Standby has reached our upcoming handoff loop!
-        if (st.standbyReady && (st.currentLoop >= st.standbyReady.handoffLoop || nearEnd) && !st.pendingJumpLive) {
+        // Seamless instant swap when Standby has reached our upcoming handoff loop (or Active hit end)!
+        if (st.standbyReady && (st.currentLoop >= st.standbyReady.handoffLoop || policy.atSnapshotEnd) && !st.pendingJumpLive) {
           await this._executeStandbySwap();
-        } else if ((st.pendingJumpLive || (nearEnd && hasNewer)) && typeof st.fetchLatestReplay === 'function') {
+        } else if (
+          (st.pendingJumpLive || (!canDualBuffer && policy.shouldReloadOrPreload) || (policy.atSnapshotEnd && policy.hasNewer && !st.standbyPreloading)) &&
+          typeof st.fetchLatestReplay === 'function'
+        ) {
           const jumpingLive = st.pendingJumpLive;
           st.pendingJumpLive = false;
           st.reloading = true;
@@ -809,7 +1026,8 @@ class SC2MatchRunner extends EventEmitter {
                 try {
                   const info = await this.client.replayInfo({ replayData: latest.data });
                   const loops = info.replayInfo?.gameDurationLoops || 0;
-                  targetLoop = Math.max(0, loops - 45);
+                  const bufLoops = Math.round(st.bufferSeconds * LOOPS_PER_SEC);
+                  targetLoop = loops > bufLoops ? loops - bufLoops : Math.max(0, loops - 45);
                 } catch {
                   targetLoop = st.currentLoop;
                 }
@@ -822,29 +1040,29 @@ class SC2MatchRunner extends EventEmitter {
                 Boolean(latest.matchEnded),
                 true
               );
-              if (st.hideReplayControls !== 'none' && this.proc?.pid) {
-                sendObserverWindowHotkey(this.proc.pid, st.hideReplayControls).catch(() => {});
+              // Per-PID hotkey tracking ensures same-PID reloads never invert UI state!
+              if (this.proc?.pid) {
+                this._syncHotkeysForPid(this.proc.pid).catch(() => {});
               }
             }
           } finally {
             st.reloading = false;
             this._emitObserverProgress(true);
           }
-        } else if (nearEnd && !hasNewer) {
-          if (st.matchEnded) {
-            st.waitingForUpdate = false;
-            st.speed = 0;
-            this._emitObserverProgress(true);
-          } else {
-            st.waitingForUpdate = true;
-            st.lastTickAt = Date.now();
-            this._emitObserverProgress();
-          }
+        } else if (policy.shouldWaitForUpdate) {
+          st.waitingForUpdate = true;
+          st.lastTickNs = process.hrtime.bigint();
+          this._emitObserverProgress();
+        } else if (policy.atSnapshotEnd && !policy.hasNewer && st.matchEnded) {
+          st.waitingForUpdate = false;
+          st.speed = 0;
+          this._emitObserverProgress(true);
         } else if (st.speed > 0) {
           st.waitingForUpdate = false;
-          const now = Date.now();
-          const dtSec = Math.min(0.25, Math.max(0, (now - st.lastTickAt) / 1000));
-          st.lastTickAt = now;
+          // Drift-compensated monotonic hrtime pacing for smooth 1x Faster playback
+          const nowNs = process.hrtime.bigint();
+          const dtSec = Math.min(0.25, Math.max(0, Number(nowNs - st.lastTickNs) / 1e9));
+          st.lastTickNs = nowNs;
           st.loopAccumulator += dtSec * LOOPS_PER_SEC * st.speed;
 
           const steps = Math.floor(st.loopAccumulator);
@@ -857,7 +1075,6 @@ class SC2MatchRunner extends EventEmitter {
               const stepResp = await this.client.step(toStep);
               const simLoop = stepResp.step?.simulationLoop;
               if (stepResp.status === Status.ended || (typeof simLoop === 'number' && simLoop <= st.currentLoop)) {
-                // Reached actual end of this replay snapshot (even if replayInfo reported 0 loops)
                 st.snapshotLoops = Math.max(st.snapshotLoops, st.currentLoop, 1);
                 st.loopAccumulator = 0;
               } else {
@@ -881,19 +1098,22 @@ class SC2MatchRunner extends EventEmitter {
             }
           }
 
-          // Sample live Observer raw telemetry (~2 Hz) & broadcast camera (~6 Hz when not following)
-          const needTelemetry = now - st.lastTelemetryAt >= 500;
-          const needCameraPoll = !st.followPeerId && (now - st.lastCameraPollAt >= 160);
-          if (needTelemetry || needCameraPoll) {
-            if (needCameraPoll) st.lastCameraPollAt = now;
-            if (needTelemetry) st.lastTelemetryAt = now;
+          // Strictly gated ObservationRaw polling (0 Hz by default!):
+          // - 1-2 Hz ONLY when /caster-hud has an active client
+          // - 3-4 Hz ONLY when another Spectator is actively following this Observer
+          // Never overlaps RequestStep because this loop awaits sequentially.
+          const now = Date.now();
+          const poll = shouldPollObserverRaw(st, now);
+          if (poll.shouldPoll) {
+            if (poll.needCameraPoll) st.lastCameraPollAt = now;
+            if (poll.needTelemetry) st.lastTelemetryAt = now;
             try {
               const obs = await this.client.observation({});
               if (obs.observation?.rawData) {
                 const cam = obs.observation.rawData.camera;
                 if (cam && typeof cam.x === 'number' && typeof cam.y === 'number') {
                   st.lastCamera = cam;
-                  if (!st.followPeerId) {
+                  if (poll.needCameraPoll && !st.followPeerId) {
                     const prevCam = st.lastEmittedCamera;
                     if (!prevCam || Math.hypot(cam.x - prevCam.x, cam.y - prevCam.y) >= 0.25) {
                       st.lastEmittedCamera = { x: cam.x, y: cam.y };
@@ -905,7 +1125,7 @@ class SC2MatchRunner extends EventEmitter {
                     }
                   }
                 }
-                if (needTelemetry) {
+                if (poll.needTelemetry) {
                   const telem = buildBroadcastTelemetry({
                     gameLoop: obs.observation.gameLoop || st.currentLoop,
                     mapName: st.mapName,
@@ -920,7 +1140,7 @@ class SC2MatchRunner extends EventEmitter {
 
           this._emitObserverProgress();
         } else {
-          st.lastTickAt = Date.now();
+          st.lastTickNs = process.hrtime.bigint();
           this._emitObserverProgress();
         }
       } catch {
@@ -928,11 +1148,11 @@ class SC2MatchRunner extends EventEmitter {
       }
 
       if (this.running && !this._endedEmitted) {
-        this.observerTimer = setTimeout(tick, 45);
+        this.observerTimer = setTimeout(tick, 40);
       }
     };
 
-    this.observerTimer = setTimeout(tick, 45);
+    this.observerTimer = setTimeout(tick, 40);
   }
 
   _startMatchMonitor({ mapName, autoSaveReplay, myPlayerId }) {
@@ -1060,12 +1280,18 @@ class SC2MatchRunner extends EventEmitter {
       clearTimeout(this.unlockRetryTimer);
       this.unlockRetryTimer = null;
     }
+    if (this.unlockWatchdog) {
+      this.unlockWatchdog.stop();
+      this.unlockWatchdog = null;
+    }
     if (this.observerTimer) {
       clearTimeout(this.observerTimer);
       this.observerTimer = null;
     }
     this._observerState = null;
+    this._pidHotkeyState.clear();
     this._savingSnapshot = false;
+    this._activeIsGuest = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -1092,6 +1318,12 @@ class SC2MatchRunner extends EventEmitter {
 
 module.exports = {
   SC2MatchRunner,
+  LOOPS_PER_SEC,
+  DEFAULT_GOTV_BUFFER_SECONDS,
+  TELEMETRY_POLL_INTERVAL_MS,
+  CAMERA_POLL_INTERVAL_MS,
+  evaluateGotvBufferPolicy,
+  shouldPollObserverRaw,
   buildPortConfig,
   findFreePort,
   mapRaceString,

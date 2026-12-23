@@ -79,10 +79,15 @@ class LocalAppDaemon {
     this.observerProgress = null;
     this.observerTelemetry = null;
     this.followObserverPeerId = null;
+    this.observerBufferSeconds = 30;
+    this.casterHudClients = new Set();
 
     // Active SC2 match runner
     this.matchRunner = null;
     this.matchStatus = { phase: 'idle', message: 'Ready' };
+    this.lastUnlockResult = null;
+    this.activeIsSc2Guest = false;
+    this.globalPublishStatus = null;
     this.publicIp = null;
     this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
     this._guestHelperProbePromise = null;
@@ -116,6 +121,10 @@ class LocalAppDaemon {
         lobbies: this._getMergedLobbies(),
         directoryConnected: this.directory.connected || this.globalRelay.connected,
       });
+    });
+    this.globalRelay.on('publish_status', (st) => {
+      this.globalPublishStatus = st;
+      this._broadcastUi({ type: 'global_publish_status', status: st });
     });
     this.globalRelay.start();
 
@@ -158,6 +167,22 @@ class LocalAppDaemon {
     this.uiWs.attach(this.httpServer, '/ws');
     this.uiWs.on('connection', (ws) => {
       ws.send(this._getFullSnapshot());
+      ws.on('message', (raw) => {
+        if (Buffer.isBuffer(raw)) return;
+        let msg;
+        try { msg = JSON.parse(raw); } catch { return; }
+        if (msg.type === 'register_caster_hud') {
+          this.casterHudClients.add(ws);
+          if (this.matchRunner?._observerState) {
+            this.matchRunner.setCasterHudActive(true);
+          }
+        }
+      });
+      ws.on('close', () => {
+        if (this.casterHudClients.delete(ws) && this.matchRunner?._observerState) {
+          this.matchRunner.setCasterHudActive(this.casterHudClients.size > 0);
+        }
+      });
     });
 
     await new Promise((resolve, reject) => {
@@ -209,6 +234,9 @@ class LocalAppDaemon {
       lanLobbies: this._getMergedLobbies(),
       room: this._getRoomView(),
       matchStatus: this.matchStatus,
+      lastUnlockResult: this.lastUnlockResult,
+      activeIsSc2Guest: this.activeIsSc2Guest,
+      globalPublishStatus: this.globalPublishStatus,
       observerProgress: this.observerProgress,
       observerTelemetry: this.observerTelemetry,
     };
@@ -476,13 +504,24 @@ class LocalAppDaemon {
           await this.matchRunner.stop();
           this.matchRunner = null;
         }
+        this.lastUnlockResult = null;
+        this.activeIsSc2Guest = false;
         this.observerProgress = null;
+        this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
         this._broadcastUi({ type: 'observer_progress', observerProgress: null });
         this._setMatchStatus('idle', 'Match stopped');
         if (this.role === 'host' && this.lobbyHost) {
           this.lobbyHost.resetToWaiting('Match ended by host.');
         }
         return this._sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/match/reapply-unlock') {
+        if (!this.matchRunner || !this.matchRunner.running) {
+          return this._sendJson(res, 400, { error: 'No active SC2 match process is running.' });
+        }
+        const result = await this.matchRunner.reapplyGuestUnlock();
+        return this._sendJson(res, 200, { ok: true, result });
       }
 
       if (req.method === 'POST' && pathname === '/api/observer/watch') {
@@ -499,11 +538,23 @@ class LocalAppDaemon {
           this.matchRunner.setObserverSpeed(body.speed);
         } else if (body.action === 'jump_live') {
           this.matchRunner.jumpToLive();
+        } else if (body.action === 'buffer') {
+          const sec = [15, 30, 45].includes(Number(body.bufferSeconds)) ? Number(body.bufferSeconds) : 30;
+          this.observerBufferSeconds = sec;
+          this.matchRunner.setBufferSeconds(sec);
         } else if (body.action === 'hide_controls') {
           this.matchRunner.setReplayControlsMode(body.mode || 'timeline');
         } else if (body.action === 'follow') {
           this.followObserverPeerId = body.peerId || null;
           this.matchRunner.setFollowCameraTarget(this.followObserverPeerId);
+          if (this.guestWs && this.guestWs.readyState === 1) {
+            try {
+              this.guestWs.send(JSON.stringify({
+                type: 'observer_follow',
+                targetPeerId: this.followObserverPeerId,
+              }));
+            } catch { /* ignore */ }
+          }
         }
         return this._sendJson(res, 200, { ok: true });
       }
@@ -584,7 +635,12 @@ class LocalAppDaemon {
 
     this.discovery.advertise(() => ({ ...host.getSummary(), hostIp: localIp }));
     this.directory.advertise(() => ({ ...host.getSummary(), region: config.region || 'Global' }));
-    this.globalRelay.advertise(() => ({ ...host.getSummary(), region: config.region || 'Global' }));
+    this.globalRelay.advertise(() => ({
+      ...host.getSummary(),
+      hostMode: mode,
+      relayMode: host.upnpOk === false,
+      region: config.region || 'Global',
+    }));
     this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
 
     // Automatically forward ports on the host's router via UPnP when hosting globally
@@ -785,6 +841,10 @@ class LocalAppDaemon {
                 this.matchRunner.setFollowCameraTarget(null);
               }
             }
+          }
+          if (this.matchRunner?._observerState) {
+            const hasFollowers = (msg.state.spectators || []).some((s) => s.followingPeerId === this.guestPeerId);
+            this.matchRunner.setCameraFollowersActive(hasFollowers);
           }
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           if (msg.state.map && msg.state.map.sha256 !== prevSha) {
@@ -1071,6 +1131,11 @@ class LocalAppDaemon {
     this.observerProgress = null;
     this.observerTelemetry = null;
     this.followObserverPeerId = null;
+    this.globalPublishStatus = null;
+    this.lastUnlockResult = null;
+    this.activeIsSc2Guest = false;
+    this._broadcastUi({ type: 'global_publish_status', status: null });
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
     this._broadcastUi({ type: 'observer_progress', observerProgress: null });
     this._broadcastUi({ type: 'room_update', room: null });
   }
@@ -1080,8 +1145,10 @@ class LocalAppDaemon {
       const { action } = body;
       if (action === 'set_race') {
         this.lobbyHost.updateHostSlot({ race: body.race });
-      } else if (action === 'set_ready') {
-        this.lobbyHost.updateHostSlot({ ready: body.ready });
+      } else if (action === 'set_ready' || action === 'player_ready' || action === 'toggle_ready') {
+        const hostSlot = this.lobbyHost.slots.find((s) => s.peerId === 'host');
+        const nextReady = action === 'toggle_ready' || body.ready === undefined ? !hostSlot?.ready : Boolean(body.ready);
+        this.lobbyHost.updateHostSlot({ ready: nextReady });
       } else if (action === 'configure_slot') {
         this.lobbyHost.configureSlot(body.index, body);
       } else if (action === 'assign_role') {
@@ -1118,8 +1185,12 @@ class LocalAppDaemon {
       const { action } = body;
       if (action === 'set_race') {
         this.guestWs.send(JSON.stringify({ type: 'set_race', race: body.race }));
-      } else if (action === 'set_ready') {
-        this.guestWs.send(JSON.stringify({ type: 'set_ready', ready: body.ready }));
+      } else if (action === 'set_ready' || action === 'player_ready' || action === 'toggle_ready') {
+        if (action === 'toggle_ready' || body.ready === undefined) {
+          this.guestWs.send(JSON.stringify({ type: 'toggle_ready' }));
+        } else {
+          this.guestWs.send(JSON.stringify({ type: 'set_ready', ready: Boolean(body.ready) }));
+        }
       } else if (action === 'assign_role') {
         this.guestWs.send(JSON.stringify({
           type: 'assign_role',
@@ -1148,7 +1219,15 @@ class LocalAppDaemon {
     const launchPayload = this.lobbyHost.prepareLaunch();
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
+    this.activeIsSc2Guest = Boolean(launchPayload.swapSc2Host);
+    this.lastUnlockResult = this.activeIsSc2Guest ? { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() } : null;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: this.activeIsSc2Guest });
 
+    runner.on('unlock_result', (res) => {
+      this.lastUnlockResult = res;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
+      this.lobbyHost?.setHostUnlockResult(res);
+    });
     runner.on('status', (st) => {
       this._setMatchStatus(st.phase, st.message, st);
       if (st.phase === 'in_game') {
@@ -1307,7 +1386,19 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
+    this.activeIsSc2Guest = true;
+    this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };
+    this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: true });
 
+    runner.on('unlock_result', (res) => {
+      this.lastUnlockResult = res;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
+      if (this.guestWs && this.guestWs.readyState === 1) {
+        try {
+          this.guestWs.send(JSON.stringify({ type: 'unlock_result', ...res }));
+        } catch { /* ignore */ }
+      }
+    });
     runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
     runner.on('created', () => {
       if (this.guestWs && this.guestWs.readyState === 1) {
@@ -1361,7 +1452,19 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
+    this.activeIsSc2Guest = true;
+    this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };
+    this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: true });
 
+    runner.on('unlock_result', (res) => {
+      this.lastUnlockResult = res;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
+      if (this.guestWs && this.guestWs.readyState === 1) {
+        try {
+          this.guestWs.send(JSON.stringify({ type: 'unlock_result', ...res }));
+        } catch { /* ignore */ }
+      }
+    });
     runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
     runner.on('ended', (info) => {
       if (this.guestTunnel) {
@@ -1489,7 +1592,19 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
+    this.activeIsSc2Guest = true;
+    this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };
+    this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: true });
 
+    runner.on('unlock_result', (res) => {
+      this.lastUnlockResult = res;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
+      if (this.guestWs && this.guestWs.readyState === 1) {
+        try {
+          this.guestWs.send(JSON.stringify({ type: 'unlock_result', ...res }));
+        } catch { /* ignore */ }
+      }
+    });
     runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
     runner.on('observer_progress', (prog) => {
       this.observerProgress = prog;
@@ -1530,6 +1645,8 @@ class LocalAppDaemon {
       .filter((s) => s.type === 'human' || s.type === 'ai')
       .map((s, idx) => ({ playerId: idx + 1, playerName: s.name, raceRequested: s.race }));
 
+    const hasFollowers = (this.guestLobbyState.spectators || []).some((s) => s.followingPeerId === this.guestPeerId);
+
     await runner.launchLiveObserver({
       mapName: mapMeta?.name || 'Live Match',
       observerInterfaceName: this.guestLobbyState.observerInterface?.name || '',
@@ -1537,14 +1654,20 @@ class LocalAppDaemon {
       initialSeq: initial.seq,
       initialMatchEnded: initial.matchEnded,
       fetchLatestReplay: () => this._fetchLiveReplayFromHost(),
-      seamlessDualBuffer: false,
+      seamlessDualBuffer: true,
+      bufferSeconds: this.observerBufferSeconds,
       hideReplayControls: 'timeline',
       playerMeta: activePlayers,
+      casterHudActive: this.casterHudClients.size > 0,
+      cameraFollowersActive: hasFollowers,
     });
   }
 
   _onMatchEnded(mapName, slots, info) {
     this.matchRunner = null;
+    this.lastUnlockResult = null;
+    this.activeIsSc2Guest = false;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
     const myResult = (info.results || []).find((r) => r.playerId === info.myPlayerId);
     const outcome = myResult?.resultName || (info.reason === 'process_exit' ? 'Closed' : 'Completed');
 

@@ -6,6 +6,9 @@ const state = {
   lanLobbies: [],
   room: null,
   matchStatus: { phase: 'idle', message: 'Ready' },
+  lastUnlockResult: null,
+  activeIsSc2Guest: false,
+  globalPublishStatus: null,
   observerProgress: null,
   activeView: 'lobbies',
   mapFilter: '',
@@ -92,6 +95,9 @@ function connectWs() {
       state.lanLobbies = msg.lanLobbies || [];
       state.room = msg.room;
       state.matchStatus = msg.matchStatus || { phase: 'idle', message: 'Ready' };
+      state.lastUnlockResult = msg.lastUnlockResult || null;
+      state.activeIsSc2Guest = Boolean(msg.activeIsSc2Guest);
+      state.globalPublishStatus = msg.globalPublishStatus || null;
       state.observerProgress = msg.observerProgress || null;
       renderAll();
     } else if (msg.type === 'lan_lobbies') {
@@ -100,6 +106,16 @@ function connectWs() {
         state.env.directoryConnected = msg.directoryConnected;
       }
       renderLobbies();
+    } else if (msg.type === 'global_publish_status') {
+      state.globalPublishStatus = msg.status || null;
+      renderGlobalPublishStatus();
+    } else if (msg.type === 'unlock_result') {
+      state.lastUnlockResult = msg.unlockResult || null;
+      if (msg.activeIsSc2Guest !== undefined) {
+        state.activeIsSc2Guest = Boolean(msg.activeIsSc2Guest);
+      }
+      renderMatchStatus();
+      renderRoom();
     } else if (msg.type === 'room_update') {
       const wasInRoom = Boolean(state.room);
       state.room = msg.room;
@@ -174,15 +190,87 @@ function renderSidebarAndHeader() {
   }
 }
 
+function formatUnlockLiveBadgeHtml(res, inMatch) {
+  if (!res && !inMatch) return '';
+  if (!res || res.ok === null || res.status === 'pending') {
+    return '<span class="mini-tag syncing" title="Waiting for GuestInputUnlock.exe after JoinGame">UNLOCK PENDING</span>';
+  }
+  if (res.ok === true) {
+    const title = `Guest native 3D input unlocked (${res.status || 'ok'}, ${res.bytesWritten || 0}B written)`;
+    return `<span class="mini-tag ready" title="${escapeHtml(title)}">UNLOCK APPLIED</span>`;
+  }
+  const codeTxt = res.exitCode !== null && res.exitCode !== undefined ? `code ${res.exitCode}` : 'error';
+  const title = res.error ? `Unlock failed: ${res.error}` : `Unlock failed (${codeTxt})`;
+  return `<span class="mini-tag sac-blocked" title="${escapeHtml(title)}">UNLOCK FAILED (${escapeHtml(codeTxt)})</span>`;
+}
+
 function renderMatchStatus() {
   const banner = document.getElementById('match-status-banner');
   const text = document.getElementById('match-status-text');
+  const unlockBadge = document.getElementById('match-unlock-badge');
+  const reapplyBtn = document.getElementById('btn-reapply-unlock');
   const phase = state.matchStatus?.phase || 'idle';
   if (phase === 'idle') {
     banner.classList.add('hidden');
+    unlockBadge?.classList.add('hidden');
+    reapplyBtn?.classList.add('hidden');
   } else {
     banner.classList.remove('hidden');
     text.textContent = state.matchStatus.message || phase;
+    const showGuestUnlock = Boolean(state.activeIsSc2Guest && (phase === 'in_game' || phase === 'joining' || phase === 'warning'));
+    if (unlockBadge) {
+      unlockBadge.classList.toggle('hidden', !showGuestUnlock);
+      if (showGuestUnlock) {
+        const res = state.lastUnlockResult;
+        if (!res || res.ok === null || res.status === 'pending') {
+          unlockBadge.textContent = 'UNLOCK PENDING';
+          unlockBadge.className = 'mini-tag syncing';
+          unlockBadge.title = 'Waiting for Guest native 3D input unlock';
+        } else if (res.ok === true) {
+          unlockBadge.textContent = 'UNLOCK APPLIED';
+          unlockBadge.className = 'mini-tag ready';
+          unlockBadge.title = `Unlocked (${res.status || 'ok'}, ${res.bytesWritten || 0}B written)`;
+        } else {
+          const codeTxt = res.exitCode !== null && res.exitCode !== undefined ? `code ${res.exitCode}` : 'err';
+          unlockBadge.textContent = `UNLOCK FAILED (${codeTxt})`;
+          unlockBadge.className = 'mini-tag sac-blocked';
+          unlockBadge.title = res.error || 'Guest native 3D input unlock failed';
+        }
+      }
+    }
+    if (reapplyBtn) {
+      reapplyBtn.classList.toggle('hidden', !showGuestUnlock);
+    }
+  }
+}
+
+function renderGlobalPublishStatus() {
+  const pill = document.getElementById('room-global-publish-pill');
+  if (!pill) return;
+  const isHost = state.room?.role === 'host';
+  const st = state.globalPublishStatus;
+  if (!isHost || !st) {
+    pill.classList.add('hidden');
+    return;
+  }
+  pill.classList.remove('hidden');
+  if (st.publishOk) {
+    pill.textContent = 'Listed on Global Browser ✓';
+    pill.className = 'pill pill-ok';
+    pill.title = 'Your lobby beacon is live on the Global Lobby Browser';
+  } else if (st.privateIpBlocked) {
+    pill.textContent = 'NOT listed on Global Browser (Private IP) — refresh Public IP or use LAN mode';
+    pill.className = 'pill pill-warn';
+    pill.title = st.error || 'Private IP cannot be broadcast publicly';
+  } else if (st.statusCode === 429) {
+    const retryNote = st.retryAfterSec ? ` (retrying in ${st.retryAfterSec}s)` : '';
+    pill.textContent = `NOT visible on Global list (HTTP 429) — share your IP:Port${retryNote}`;
+    pill.className = 'pill pill-danger';
+    pill.title = st.error || 'ntfy.sh rate limit (HTTP 429)';
+  } else {
+    pill.textContent = `NOT visible on Global list (${st.statusCode ? `HTTP ${st.statusCode}` : 'offline'}) — share your IP:Port`;
+    pill.className = 'pill pill-warn';
+    pill.title = st.error || 'Failed to publish to Global Lobby Browser';
   }
 }
 
@@ -399,6 +487,7 @@ function renderRoom() {
   const modNote = lobby.observerInterface ? ` • Obs Mod: ${lobby.observerInterface.name}` : '';
   document.getElementById('room-meta').textContent =
     `${lobby.hostIp}:${lobby.lobbyPort} • Map: ${lobby.map?.name || 'None'}${modNote} • ${lobby.sc2Version || 'SC2'}`;
+  renderGlobalPublishStatus();
 
   // Host controls
   const hostBar = document.getElementById('room-host-controls');
@@ -475,10 +564,17 @@ function renderRoom() {
       }
       if (slot.type === 'human' && slot.peerId) {
         const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
-        if (hs === 'ok') badges.push('<span class="mini-tag ready">UNLOCK OK</span>');
+        if (hs === 'ok') badges.push('<span class="mini-tag ready" title="Pre-game helper probe passed (--probe)">HELPER OK</span>');
         else if (hs === 'blocked_sac') badges.push('<span class="mini-tag sac-blocked">SAC BLOCKED</span>');
-        else if (hs === 'blocked_other') badges.push('<span class="mini-tag sac-blocked">UNLOCK BLOCKED</span>');
+        else if (hs === 'blocked_other') badges.push('<span class="mini-tag sac-blocked">HELPER BLOCKED</span>');
         else badges.push('<span class="mini-tag syncing">PROBING...</span>');
+
+        // Live in-game unlock badge for the SC2 Guest slot (visible to BOTH Host and Guest)
+        const isSc2GuestSlot = humanCount >= 2 && slot.peerId === lobby.sc2MatchGuestPeerId;
+        const inMatch = lobby.status === 'in_game' || lobby.status === 'launching';
+        if (slot.lastUnlockResult || (isSc2GuestSlot && inMatch)) {
+          badges.push(formatUnlockLiveBadgeHtml(slot.lastUnlockResult, inMatch));
+        }
       }
       if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
       if (slot.type === 'human' && !slot.isHost) {
@@ -617,26 +713,38 @@ function renderRoom() {
     });
   });
 
-  // Footer readiness & buttons
-  const mySlot = mySlotIndex !== null ? lobby.slots[mySlotIndex] : null;
+  // Footer readiness & buttons (resolve mySlot by peerId so P1 <-> P2 swaps never break Ready)
+  const mySlot = lobby.slots.find((s) => s.type === 'human' && s.peerId === myPeerId) || null;
   const readyBtn = document.getElementById('btn-toggle-ready');
   readyBtn.classList.toggle('hidden', !mySlot);
   readyBtn.textContent = mySlot?.ready ? 'Unready' : 'Ready Up';
 
   const launchBtn = document.getElementById('btn-launch-match');
+  const blockerEl = document.getElementById('room-launch-blocker');
   launchBtn.classList.toggle('hidden', !isHost);
-  const allMapsSynced =
-    lobby.slots.every((s) => s.type !== 'human' || s.isHost || s.mapSynced) &&
-    spectators.every((sp) => sp.isHost || (sp.mapSynced && (!lobby.observerInterface || sp.modSynced)));
-  launchBtn.disabled = lobby.status !== 'waiting' || !allMapsSynced;
+
+  const readiness = lobby.launchReadiness || (() => {
+    const allMapsSynced =
+      lobby.slots.every((s) => s.type !== 'human' || s.isHost || s.mapSynced) &&
+      spectators.every((sp) => sp.isHost || (sp.mapSynced && (!lobby.observerInterface || sp.modSynced)));
+    const unready = lobby.slots.find((s) => s.type === 'human' && s.peerId && !s.ready);
+    if (lobby.status !== 'waiting') return { canLaunch: false, blocker: `Match is ${lobby.status}` };
+    if (!allMapsSynced) return { canLaunch: false, blocker: 'Waiting for map/mod sync' };
+    if (unready) return { canLaunch: false, blocker: `Waiting for ${unready.name} to click Ready` };
+    return { canLaunch: true, blocker: null };
+  })();
+
+  launchBtn.disabled = !readiness.canLaunch;
+  if (blockerEl) {
+    blockerEl.textContent = isHost && !readiness.canLaunch && readiness.blocker ? readiness.blocker : '';
+  }
 
   const humans = lobby.slots.filter((s) => s.type === 'human');
   const readyHumans = humans.filter((s) => s.ready).length;
   const activeCount = lobby.slots.filter((s) => s.type === 'human' || s.type === 'ai').length;
   const specTxt = spectators.length ? ` • ${spectators.length} spectator(s)` : '';
-  const syncTxt = allMapsSynced ? '' : ' • Syncing map/mod...';
   document.getElementById('room-readiness').textContent =
-    `${activeCount} player(s) • ${readyHumans}/${humans.length} ready${specTxt}${syncTxt}`;
+    `${activeCount} player(s) • ${readyHumans}/${humans.length} human players ready${specTxt}`;
 
   const roomHk = document.getElementById('room-hotkey-select');
   if (roomHk && state.env) {
@@ -904,11 +1012,29 @@ document.getElementById('btn-remove-slot').addEventListener('click', () => {
 });
 
 document.getElementById('btn-toggle-ready').addEventListener('click', async () => {
-  const mySlot = state.room?.state?.slots?.[state.room.mySlotIndex];
+  const myPeerId = state.room?.myPeerId;
+  const mySlot = state.room?.state?.slots?.find((s) => s.type === 'human' && s.peerId === myPeerId);
   try {
     await api('/api/lobby/action', { action: 'set_ready', ready: !mySlot?.ready });
   } catch (err) {
     toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-reapply-unlock')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-reapply-unlock');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/match/reapply-unlock', {});
+    if (res.result?.ok) {
+      toast(`Guest native input unlock applied (${res.result.status || 'ok'})`);
+    } else {
+      toast(`Unlock failed (code ${res.result?.exitCode ?? '?'}): ${res.result?.error || 'unknown'}`, 'error');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -1085,6 +1211,7 @@ function renderGotvBar() {
   const controlsEl = document.getElementById('gotv-controls');
   const watchBtn = document.getElementById('btn-gotv-watch');
   const syncBtn = document.getElementById('btn-gotv-sync');
+  const bufSel = document.getElementById('gotv-buffer-select');
   const hideBarBtn = document.getElementById('btn-gotv-hide-bar');
   const pure3dBtn = document.getElementById('btn-gotv-pure-3d');
   const casterHudBtn = document.getElementById('btn-gotv-caster-hud');
@@ -1105,6 +1232,10 @@ function renderGotvBar() {
   if (prog) {
     if (watchBtn) watchBtn.classList.add('hidden');
     if (syncBtn) syncBtn.classList.remove('hidden');
+    if (bufSel) {
+      bufSel.classList.remove('hidden');
+      if (prog.bufferSeconds) bufSel.value = String(prog.bufferSeconds);
+    }
     if (hideBarBtn) hideBarBtn.classList.remove('hidden');
     if (pure3dBtn) pure3dBtn.classList.remove('hidden');
     if (followSel) {
@@ -1148,6 +1279,7 @@ function renderGotvBar() {
   } else {
     speedBtns.forEach((b) => b.classList.add('hidden'));
     if (syncBtn) syncBtn.classList.add('hidden');
+    if (bufSel) bufSel.classList.add('hidden');
     if (hideBarBtn) hideBarBtn.classList.add('hidden');
     if (pure3dBtn) pure3dBtn.classList.add('hidden');
     if (followSel) followSel.classList.add('hidden');
@@ -1180,6 +1312,16 @@ document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => 
   try {
     await api('/api/observer/control', { action: 'jump_live' });
     toast('Syncing to live snapshot...');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('gotv-buffer-select')?.addEventListener('change', async (e) => {
+  const sec = Number(e.target.value) || 30;
+  try {
+    await api('/api/observer/control', { action: 'buffer', bufferSeconds: sec });
+    toast(`GOTV buffer set to ${sec}s`);
   } catch (err) {
     toast(err.message, 'error');
   }
