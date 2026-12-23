@@ -798,6 +798,52 @@ input:focus, select:focus {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
+/* GOTV Live Observer Bar */
+.gotv-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 8px;
+}
+
+.gotv-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gotv-status-text {
+  font-size: 12px;
+  font-family: Consolas, monospace;
+  color: var(--text-main);
+}
+
+.mini-tag.gotv-live {
+  background: rgba(239, 68, 68, 0.22);
+  color: #f87171;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.gotv-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gotv-speed-btn.active {
+  background: rgba(56, 189, 248, 0.25);
+  border-color: var(--accent);
+  color: #fff;
+}
+
 .toast.error { border-color: var(--danger); color: #fecaca; }
 .toast.warn { border-color: var(--gold); color: #fde68a; }
 

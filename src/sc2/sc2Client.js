@@ -132,6 +132,18 @@ class SC2Client extends EventEmitter {
     return this.request({ joinGame: opts }, 180000);
   }
 
+  startReplay(opts) {
+    return this.request({ startReplay: opts }, 90000);
+  }
+
+  step(count = 1) {
+    return this.request({ step: { count } }, 30000);
+  }
+
+  replayInfo(opts) {
+    return this.request({ replayInfo: opts }, 30000);
+  }
+
   observation(opts = {}) {
     return this.request({ observation: opts }, 15000);
   }

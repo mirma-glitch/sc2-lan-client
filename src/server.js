@@ -72,6 +72,11 @@ class LocalAppDaemon {
     this.guestPingMs = null;
     this._pendingRelayMapResolver = null;
     this._pendingRelayInterfaceResolver = null;
+    this._pendingRelayLiveReplayResolver = null;
+    this._liveReplayInitialTimer = null;
+    this._liveReplayTimer = null;
+    this._observerAutoLaunchPending = false;
+    this.observerProgress = null;
 
     // Active SC2 match runner
     this.matchRunner = null;
@@ -183,6 +188,7 @@ class LocalAppDaemon {
       lanLobbies: this._getMergedLobbies(),
       room: this._getRoomView(),
       matchStatus: this.matchStatus,
+      observerProgress: this.observerProgress,
     };
   }
 
@@ -436,13 +442,34 @@ class LocalAppDaemon {
       }
 
       if (req.method === 'POST' && pathname === '/api/match/stop') {
+        this._stopHostLiveReplayProducer();
         if (this.matchRunner) {
           await this.matchRunner.stop();
           this.matchRunner = null;
         }
+        this.observerProgress = null;
+        this._broadcastUi({ type: 'observer_progress', observerProgress: null });
         this._setMatchStatus('idle', 'Match stopped');
         if (this.role === 'host' && this.lobbyHost) {
           this.lobbyHost.resetToWaiting('Match ended by host.');
+        }
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/observer/watch') {
+        await this._guestStartLiveObserver();
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/observer/control') {
+        const body = await this._readJsonBody(req);
+        if (!this.matchRunner || !this.matchRunner._observerState) {
+          return this._sendJson(res, 400, { error: 'No active GOTV observer session.' });
+        }
+        if (body.action === 'speed') {
+          this.matchRunner.setObserverSpeed(body.speed);
+        } else if (body.action === 'jump_live') {
+          this.matchRunner.jumpToLive();
         }
         return this._sendJson(res, 200, { ok: true });
       }
@@ -660,6 +687,15 @@ class LocalAppDaemon {
           return;
         }
 
+        if (msg.type === 'live_replay_relay_url') {
+          if (this._pendingRelayLiveReplayResolver) {
+            const fn = this._pendingRelayLiveReplayResolver;
+            this._pendingRelayLiveReplayResolver = null;
+            fn(msg);
+          }
+          return;
+        }
+
         if (msg.type === 'lobby_pong' && typeof msg.ts === 'number') {
           const rtt = Math.max(1, Date.now() - msg.ts);
           this.guestPingMs = this.guestPingMs === null ? rtt : Math.round(this.guestPingMs * 0.6 + rtt * 0.4);
@@ -729,6 +765,24 @@ class LocalAppDaemon {
           this._guestLaunchMatch(msg).catch((err) => {
             this._setMatchStatus('error', err.message || 'Failed to join match');
           });
+        } else if (msg.type === 'observer_match_started') {
+          if (this.guestSpectatorRole) {
+            this._observerAutoLaunchPending = true;
+            this._setMatchStatus('preparing', `Match started on ${msg.map?.name || 'map'} — waiting for first GOTV live snapshot (~5s)...`);
+            this._syncGuestMap(msg.map).catch(() => {});
+            if (msg.observerInterface) {
+              this._syncGuestInterface(msg.observerInterface).catch(() => {});
+            }
+          }
+        } else if (msg.type === 'live_replay_ready') {
+          if (this.matchRunner && this.matchRunner._observerState) {
+            this.matchRunner.notifyLiveReplayAvailable(msg);
+          } else if (this._observerAutoLaunchPending && this.guestSpectatorRole) {
+            this._observerAutoLaunchPending = false;
+            this._guestStartLiveObserver().catch((err) => {
+              this._setMatchStatus('error', err.message || 'Failed to launch GOTV Live Observer');
+            });
+          }
         } else if (msg.type === 'kicked' || msg.type === 'lobby_closed') {
           this._broadcastUi({ type: 'toast', level: 'warn', message: msg.message || 'Disconnected from lobby.' });
           this._leaveLobby();
@@ -908,6 +962,7 @@ class LocalAppDaemon {
   }
 
   _leaveLobby() {
+    this._stopHostLiveReplayProducer();
     if (this.guestPingTimer) {
       clearInterval(this.guestPingTimer);
       this.guestPingTimer = null;
@@ -944,6 +999,10 @@ class LocalAppDaemon {
     this.guestPingMs = null;
     this._pendingRelayMapResolver = null;
     this._pendingRelayInterfaceResolver = null;
+    this._pendingRelayLiveReplayResolver = null;
+    this._observerAutoLaunchPending = false;
+    this.observerProgress = null;
+    this._broadcastUi({ type: 'observer_progress', observerProgress: null });
     this._broadcastUi({ type: 'room_update', room: null });
   }
 
@@ -1020,12 +1079,25 @@ class LocalAppDaemon {
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
 
-    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    runner.on('status', (st) => {
+      this._setMatchStatus(st.phase, st.message, st);
+      if (st.phase === 'in_game') {
+        this._startHostLiveReplayProducer(runner);
+      }
+    });
     runner.on('ended', (info) => {
+      this._stopHostLiveReplayProducer();
+      if (info.replayPath && fs.existsSync(info.replayPath) && this.lobbyHost?.spectators?.length) {
+        try {
+          const finalBuf = fs.readFileSync(info.replayPath);
+          this.lobbyHost.publishLiveReplay(finalBuf, { matchEnded: true });
+        } catch { /* ignore */ }
+      }
       this._onMatchEnded(launchPayload.map.name, launchPayload.slots, info);
       this.lobbyHost?.resetToWaiting('Match finished. Returned to lobby.');
     });
     runner.on('error', (err) => {
+      this._stopHostLiveReplayProducer();
       this._setMatchStatus('error', err.message || 'SC2 launch error');
       this.lobbyHost?.resetToWaiting(`Launch error: ${err.message}`);
     });
@@ -1231,6 +1303,131 @@ class LocalAppDaemon {
       realtime: launchMsg.realtime,
       autoSaveReplay: config.autoSaveReplay,
       observerInterfaceName: launchMsg.observerInterface?.name || '',
+    });
+  }
+
+  _startHostLiveReplayProducer(runner) {
+    this._stopHostLiveReplayProducer();
+    const captureOnce = async () => {
+      if (this.role !== 'host' || !this.lobbyHost || this.matchRunner !== runner) return;
+      if (!this.lobbyHost.spectators.length) return;
+      const snap = await runner.saveReplaySnapshot();
+      if (snap?.data?.length && this.lobbyHost) {
+        this.lobbyHost.publishLiveReplay(snap.data, { matchEnded: false });
+      }
+    };
+    // First snapshot 5s into match so observers enter quickly, then every 12s
+    this._liveReplayInitialTimer = setTimeout(() => {
+      this._liveReplayInitialTimer = null;
+      captureOnce().catch(() => {});
+      this._liveReplayTimer = setInterval(() => {
+        captureOnce().catch(() => {});
+      }, 12000);
+    }, 5000);
+  }
+
+  _stopHostLiveReplayProducer() {
+    if (this._liveReplayInitialTimer) {
+      clearTimeout(this._liveReplayInitialTimer);
+      this._liveReplayInitialTimer = null;
+    }
+    if (this._liveReplayTimer) {
+      clearInterval(this._liveReplayTimer);
+      this._liveReplayTimer = null;
+    }
+  }
+
+  async _fetchLiveReplayFromHost() {
+    if (!this.guestWs) throw new Error('Not connected to lobby host.');
+
+    if (this.guestWs.isRelay) {
+      const relayInfo = await new Promise((resolve) => {
+        const t = setTimeout(() => {
+          this._pendingRelayLiveReplayResolver = null;
+          resolve({ error: 'Timed out waiting for host live replay upload' });
+        }, 25000);
+        this._pendingRelayLiveReplayResolver = (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        };
+        this.guestWs.send(JSON.stringify({ type: 'request_live_replay_relay' }));
+      });
+      if (!relayInfo?.url) {
+        throw new Error(relayInfo?.error || 'Live replay snapshot not available yet.');
+      }
+      const resp = await fetch(relayInfo.url);
+      if (!resp.ok) throw new Error(`Failed to fetch relay live replay (${resp.status})`);
+      const data = Buffer.from(await resp.arrayBuffer());
+      return {
+        data,
+        seq: relayInfo.seq || 1,
+        matchEnded: Boolean(relayInfo.matchEnded),
+      };
+    }
+
+    if (!this.guestRemoteBaseUrl) {
+      throw new Error('Host HTTP URL is unavailable.');
+    }
+    const resp = await fetch(`${this.guestRemoteBaseUrl}/live-replay`);
+    if (!resp.ok) {
+      throw new Error(resp.status === 404 ? 'Waiting for host to publish first live snapshot...' : `Live replay fetch failed (${resp.status})`);
+    }
+    const data = Buffer.from(await resp.arrayBuffer());
+    const seq = parseInt(resp.headers.get('x-replay-seq') || '1', 10) || 1;
+    const matchEnded = resp.headers.get('x-match-ended') === '1';
+    return { data, seq, matchEnded };
+  }
+
+  async _guestStartLiveObserver() {
+    if (this.role !== 'guest' || !this.guestLobbyState) {
+      throw new Error('Join a lobby as a Spectator to watch live.');
+    }
+    if (this.matchRunner?.running) {
+      return;
+    }
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root();
+    if (!sc2Root) throw new Error('StarCraft II installation not found.');
+
+    const mapMeta = this.guestLobbyState.map;
+    if (mapMeta) {
+      await this._syncGuestMap(mapMeta).catch(() => {});
+    }
+    if (this.guestLobbyState.observerInterface) {
+      await this._syncGuestInterface(this.guestLobbyState.observerInterface).catch(() => {});
+    }
+
+    this._setMatchStatus('syncing', 'Downloading live GOTV replay snapshot...');
+    const initial = await this._fetchLiveReplayFromHost();
+
+    const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    this.matchRunner = runner;
+
+    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    runner.on('observer_progress', (prog) => {
+      this.observerProgress = prog;
+      this._broadcastUi({ type: 'observer_progress', observerProgress: prog });
+    });
+    runner.on('ended', () => {
+      if (this.matchRunner === runner) this.matchRunner = null;
+      this.observerProgress = null;
+      this._broadcastUi({ type: 'observer_progress', observerProgress: null });
+      this._setMatchStatus('idle', 'Observer session closed');
+    });
+    runner.on('error', (err) => {
+      if (this.matchRunner === runner) this.matchRunner = null;
+      this.observerProgress = null;
+      this._broadcastUi({ type: 'observer_progress', observerProgress: null });
+      this._setMatchStatus('error', err.message || 'SC2 Observer error');
+    });
+
+    await runner.launchLiveObserver({
+      mapName: mapMeta?.name || 'Live Match',
+      observerInterfaceName: this.guestLobbyState.observerInterface?.name || '',
+      initialReplayData: initial.data,
+      initialSeq: initial.seq,
+      initialMatchEnded: initial.matchEnded,
+      fetchLatestReplay: () => this._fetchLiveReplayFromHost(),
     });
   }
 

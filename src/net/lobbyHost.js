@@ -70,6 +70,9 @@ class LobbyHost extends EventEmitter {
     this.wsServer = new SimpleWSServer();
     this.relayHost = new RelayLobbyHost(this.id);
     this._relayMapUrlCache = new Map(); // sha256 -> url
+    this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded }
+    this._liveReplaySeq = 0;
+    this._relayLiveReplayUrlCache = new Map(); // seq -> url
   }
 
   setPassword(rawPassword) {
@@ -231,6 +234,21 @@ class LobbyHost extends EventEmitter {
       fs.createReadStream(this.observerInterface.fullPath).pipe(res);
       return;
     }
+    if (req.url === '/live-replay') {
+      if (!this.liveReplay?.data?.length) {
+        res.writeHead(404);
+        res.end('No live replay snapshot available yet');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': this.liveReplay.data.length,
+        'X-Replay-Seq': String(this.liveReplay.seq),
+        'X-Match-Ended': this.liveReplay.matchEnded ? '1' : '0',
+      });
+      res.end(this.liveReplay.data);
+      return;
+    }
     res.writeHead(404);
     res.end('Not found');
   }
@@ -374,11 +392,29 @@ class LobbyHost extends EventEmitter {
         this._handleInterfaceRelayRequest(ws).catch(() => {
           ws.send({ type: 'interface_relay_url', error: 'Failed to upload observer mod to relay' });
         });
+      } else if (msg.type === 'request_live_replay_relay') {
+        this._handleLiveReplayRelayRequest(ws).catch(() => {
+          ws.send({ type: 'live_replay_relay_url', error: 'Failed to upload live replay snapshot to relay' });
+        });
       } else if (msg.type === 'assign_role' && this._isAdmin(peerId)) {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {
         this.status = 'in_game';
         this._broadcastState();
+        for (const spec of this.spectators) {
+          const sp = this.peers.get(spec.peerId);
+          if (sp?.ws) {
+            try {
+              sp.ws.send({
+                type: 'observer_match_started',
+                map: this.map ? { name: this.map.name, fileName: this.map.fileName, sha256: this.map.sha256, size: this.map.size } : null,
+                observerInterface: this.observerInterface ? { name: this.observerInterface.name, fileName: this.observerInterface.fileName, sha256: this.observerInterface.sha256, size: this.observerInterface.size } : null,
+                hostIp: this.hostIp,
+                lobbyPort: this.port,
+              });
+            } catch { /* ignore */ }
+          }
+        }
         this.emit('sc2_host_created', { peerId, name: peer.name });
       } else if (msg.type === 'chat' && typeof msg.text === 'string' && msg.text.trim()) {
         this.addChat(found.entry.name, msg.text.trim().slice(0, 300));
@@ -741,6 +777,61 @@ class LobbyHost extends EventEmitter {
     }
   }
 
+  /**
+   * Publishes a fresh mid-game .SC2Replay snapshot for GOTV-style delayed Observers/Casters/Referees.
+   * Zero impact on P1 <-> P2 lockstep.
+   */
+  publishLiveReplay(buffer, { matchEnded = false } = {}) {
+    if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
+    const seq = ++this._liveReplaySeq;
+    const updatedAt = Date.now();
+    this.liveReplay = {
+      seq,
+      data: buffer,
+      size: buffer.length,
+      updatedAt,
+      matchEnded: Boolean(matchEnded),
+    };
+    // Trim relay URL cache to last 2 snapshots
+    for (const k of this._relayLiveReplayUrlCache.keys()) {
+      if (k < seq - 1) this._relayLiveReplayUrlCache.delete(k);
+    }
+
+    const notifyMsg = {
+      type: 'live_replay_ready',
+      seq,
+      size: buffer.length,
+      updatedAt,
+      matchEnded: Boolean(matchEnded),
+    };
+    for (const spec of this.spectators) {
+      const peer = this.peers.get(spec.peerId);
+      if (peer?.ws) {
+        try { peer.ws.send(notifyMsg); } catch { /* ignore */ }
+      }
+    }
+    this._broadcastState();
+    return { seq, size: buffer.length, updatedAt, matchEnded: Boolean(matchEnded) };
+  }
+
+  async _handleLiveReplayRelayRequest(ws) {
+    if (!this.liveReplay?.data?.length) {
+      ws.send({ type: 'live_replay_relay_url', error: 'No live replay snapshot available yet' });
+      return;
+    }
+    const { seq, data, size, matchEnded } = this.liveReplay;
+    let url = this._relayLiveReplayUrlCache.get(seq);
+    if (!url) {
+      url = await uploadMapToRelay(this.id, `live_${seq}.SC2Replay`, data);
+      if (url) this._relayLiveReplayUrlCache.set(seq, url);
+    }
+    if (url) {
+      ws.send({ type: 'live_replay_relay_url', url, seq, size, matchEnded });
+    } else {
+      ws.send({ type: 'live_replay_relay_url', error: 'Relay live replay upload failed' });
+    }
+  }
+
   addChat(sender, text, isSystem = false) {
     const entry = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
@@ -780,9 +871,12 @@ class LobbyHost extends EventEmitter {
     const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
 
     this.status = 'launching';
+    this.liveReplay = null;
+    this._liveReplaySeq = 0;
+    this._relayLiveReplayUrlCache.clear();
     this._addSystemChat(`Launching match on ${this.map.name}...`);
     if (this.spectators.length > 0) {
-      this._addSystemChat(`Note: SC2 API limits live engine slots to 1v1 — ${this.spectators.length} spectator(s) will stay in the lobby with live ping & match telemetry.`);
+      this._addSystemChat(`GOTV Live Observer Stream enabled for ${this.spectators.length} spectator(s) (~10–15s delay, SAC-safe, zero impact on P1 ↔ P2 lockstep).`);
     }
     this._broadcastState();
 
@@ -899,6 +993,22 @@ class LobbyHost extends EventEmitter {
         relayMode: isRelay,
       });
     });
+
+    // Notify connected Spectators (Casters/Observers/Referees) that GOTV Live Stream is starting
+    for (const spec of this.spectators) {
+      const peer = this.peers.get(spec.peerId);
+      if (peer?.ws) {
+        try {
+          peer.ws.send({
+            type: 'observer_match_started',
+            map: launchPayload.map,
+            observerInterface: launchPayload.observerInterface,
+            hostIp: launchPayload.hostIp,
+            lobbyPort: this.port,
+          });
+        } catch { /* ignore */ }
+      }
+    }
   }
 
   stopTunnels() {
@@ -910,6 +1020,11 @@ class LobbyHost extends EventEmitter {
 
   resetToWaiting(reason) {
     this.stopTunnels();
+    if (!this.liveReplay?.matchEnded) {
+      this.liveReplay = null;
+      this._liveReplaySeq = 0;
+      this._relayLiveReplayUrlCache.clear();
+    }
     this.status = 'waiting';
     if (reason) this._addSystemChat(reason);
     this._broadcastState();
@@ -970,6 +1085,21 @@ class LobbyHost extends EventEmitter {
         : null,
       slots: this.slots,
       spectators: this.spectators,
+      liveObserver: this.liveReplay
+        ? {
+            active: true,
+            seq: this.liveReplay.seq,
+            size: this.liveReplay.size,
+            updatedAt: this.liveReplay.updatedAt,
+            matchEnded: this.liveReplay.matchEnded,
+          }
+        : {
+            active: false,
+            seq: 0,
+            size: 0,
+            updatedAt: null,
+            matchEnded: false,
+          },
       chat: this.chat,
     };
   }

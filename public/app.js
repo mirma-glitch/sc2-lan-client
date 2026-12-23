@@ -6,6 +6,7 @@ const state = {
   lanLobbies: [],
   room: null,
   matchStatus: { phase: 'idle', message: 'Ready' },
+  observerProgress: null,
   activeView: 'lobbies',
   mapFilter: '',
 };
@@ -91,6 +92,7 @@ function connectWs() {
       state.lanLobbies = msg.lanLobbies || [];
       state.room = msg.room;
       state.matchStatus = msg.matchStatus || { phase: 'idle', message: 'Ready' };
+      state.observerProgress = msg.observerProgress || null;
       renderAll();
     } else if (msg.type === 'lan_lobbies') {
       state.lanLobbies = msg.lobbies || [];
@@ -111,6 +113,9 @@ function connectWs() {
     } else if (msg.type === 'match_status') {
       state.matchStatus = msg.matchStatus;
       renderMatchStatus();
+    } else if (msg.type === 'observer_progress') {
+      state.observerProgress = msg.observerProgress || null;
+      renderGotvBar();
     } else if (msg.type === 'toast') {
       toast(msg.message, msg.level || 'info');
     }
@@ -417,6 +422,8 @@ function renderRoom() {
   if (bothBlockedEl) {
     bothBlockedEl.classList.toggle('hidden', !lobby.bothUnlockBlocked);
   }
+
+  renderGotvBar();
 
   // Players Slots
   const slotsEl = document.getElementById('room-slots');
@@ -1017,6 +1024,121 @@ document.getElementById('btn-autodetect-sc2')?.addEventListener('click', async (
     btn.disabled = false;
     btn.textContent = 'Auto-Detect';
   }
+});
+
+function formatGameLoops(loops) {
+  const totalSec = Math.max(0, Math.floor((loops || 0) / 22.4));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function renderGotvBar() {
+  const bar = document.getElementById('room-gotv-bar');
+  if (!bar) return;
+  const lobby = state.room?.state;
+  if (!lobby) {
+    bar.classList.add('hidden');
+    return;
+  }
+
+  const isSpectator = Boolean(state.room?.mySpectatorRole);
+  const liveObs = lobby.liveObserver || { active: false, seq: 0, matchEnded: false };
+  const prog = state.observerProgress;
+  const showForSpectator = isSpectator && (lobby.status === 'in_game' || liveObs.active || Boolean(prog));
+  const showForHostOrPlayer = !isSpectator && liveObs.active && (lobby.spectators || []).length > 0;
+
+  if (!showForSpectator && !showForHostOrPlayer) {
+    bar.classList.add('hidden');
+    return;
+  }
+
+  bar.classList.remove('hidden');
+  const pill = document.getElementById('gotv-pill');
+  const statusEl = document.getElementById('gotv-status');
+  const controlsEl = document.getElementById('gotv-controls');
+  const watchBtn = document.getElementById('btn-gotv-watch');
+  const syncBtn = document.getElementById('btn-gotv-sync');
+  const speedBtns = bar.querySelectorAll('.gotv-speed-btn');
+
+  if (!isSpectator) {
+    if (pill) pill.textContent = liveObs.matchEnded ? 'GOTV ENDED' : 'GOTV STREAMING';
+    if (statusEl) {
+      statusEl.textContent = `Streaming live to ${(lobby.spectators || []).length} spectator(s) • Snapshot #${liveObs.seq} (${formatBytes(liveObs.size)})`;
+    }
+    if (controlsEl) controlsEl.classList.add('hidden');
+    return;
+  }
+
+  if (controlsEl) controlsEl.classList.remove('hidden');
+  if (prog) {
+    if (watchBtn) watchBtn.classList.add('hidden');
+    if (syncBtn) syncBtn.classList.remove('hidden');
+    speedBtns.forEach((b) => {
+      b.classList.remove('hidden');
+      const sp = Number(b.dataset.speed);
+      b.classList.toggle('active', sp === prog.speed);
+    });
+    if (pill) {
+      pill.textContent = prog.reloading
+        ? 'SYNCING...'
+        : prog.matchEnded
+          ? 'MATCH ENDED'
+          : prog.paused
+            ? 'PAUSED'
+            : 'GOTV LIVE';
+    }
+    if (statusEl) {
+      const cur = formatGameLoops(prog.currentLoop);
+      const tot = formatGameLoops(prog.snapshotLoops);
+      const waitNote = prog.waitingForUpdate ? ' • buffering next snapshot...' : '';
+      statusEl.textContent = `${cur} / ${tot} • Snapshot #${prog.seq}${waitNote}`;
+    }
+  } else {
+    speedBtns.forEach((b) => b.classList.add('hidden'));
+    if (syncBtn) syncBtn.classList.add('hidden');
+    if (liveObs.active) {
+      if (pill) pill.textContent = liveObs.matchEnded ? 'GOTV READY' : 'GOTV LIVE';
+      if (statusEl) statusEl.textContent = `Live stream ready (Snapshot #${liveObs.seq}) — click to open in SC2`;
+      if (watchBtn) watchBtn.classList.remove('hidden');
+    } else {
+      if (pill) pill.textContent = 'GOTV STARTING';
+      if (statusEl) statusEl.textContent = 'Match in progress — waiting for first live snapshot (~5s)...';
+      if (watchBtn) watchBtn.classList.add('hidden');
+    }
+  }
+}
+
+document.getElementById('btn-gotv-watch')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-gotv-watch');
+  btn.disabled = true;
+  try {
+    await api('/api/observer/watch', {});
+    toast('Launching SC2 GOTV Live Observer...');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => {
+  try {
+    await api('/api/observer/control', { action: 'jump_live' });
+    toast('Syncing to live snapshot...');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.querySelectorAll('.gotv-speed-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    try {
+      await api('/api/observer/control', { action: 'speed', speed: Number(btn.dataset.speed) });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
 });
 
 // Boot

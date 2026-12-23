@@ -1,0 +1,195 @@
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  Status,
+  encodeVarint,
+  parseFields,
+  encodeRequest,
+  decodeResponse,
+} = require('../src/proto/sc2proto');
+const { LobbyHost } = require('../src/net/lobbyHost');
+
+function connectWs(port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    ws.addEventListener('open', () => resolve(ws), { once: true });
+    ws.addEventListener('error', (e) => reject(e), { once: true });
+  });
+}
+
+function waitForMsg(ws, predicate, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for WS message')), timeoutMs);
+    const onMsg = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (predicate(msg)) {
+        clearTimeout(timer);
+        ws.removeEventListener('message', onMsg);
+        resolve(msg);
+      }
+    };
+    ws.addEventListener('message', onMsg);
+  });
+}
+
+test('sc2proto encodes RequestStartReplay (field 4), RequestStep (field 12), and RequestReplayInfo (field 16)', () => {
+  const dummyReplay = Buffer.from('MPQ_TEST_REPLAY');
+
+  const srBuf = encodeRequest(
+    {
+      startReplay: {
+        replayData: dummyReplay,
+        observedPlayerId: 0,
+        options: { raw: false, score: true },
+        disableFog: false,
+        realtime: false,
+      },
+    },
+    101
+  );
+  const srOuter = parseFields(srBuf);
+  assert.equal(srOuter.find((f) => f.fieldNumber === 97)?.value, 101);
+  const srInner = parseFields(srOuter.find((f) => f.fieldNumber === 4).value);
+  assert.equal(srInner.find((f) => f.fieldNumber === 5)?.value.toString('utf8'), 'MPQ_TEST_REPLAY');
+  assert.equal(srInner.find((f) => f.fieldNumber === 2)?.value, 0);
+  assert.equal(srInner.find((f) => f.fieldNumber === 7)?.value, 0);
+
+  const stepBuf = encodeRequest({ step: { count: 25 } }, 102);
+  const stepOuter = parseFields(stepBuf);
+  assert.equal(stepOuter.find((f) => f.fieldNumber === 97)?.value, 102);
+  const stepInner = parseFields(stepOuter.find((f) => f.fieldNumber === 12).value);
+  assert.equal(stepInner.find((f) => f.fieldNumber === 1)?.value, 25);
+
+  const riBuf = encodeRequest({ replayInfo: { replayData: dummyReplay } }, 103);
+  const riOuter = parseFields(riBuf);
+  const riInner = parseFields(riOuter.find((f) => f.fieldNumber === 16).value);
+  assert.equal(riInner.find((f) => f.fieldNumber === 2)?.value.toString('utf8'), 'MPQ_TEST_REPLAY');
+});
+
+test('sc2proto decodes ResponseStartReplay, ResponseStep, and ResponseReplayInfo', () => {
+  const fStr = (fn, s) => {
+    const b = Buffer.from(s, 'utf8');
+    return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(b.length), b]);
+  };
+  const fVar = (fn, v) => Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(v)]);
+  const fMsg = (fn, b) => Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(b.length), b]);
+
+  // ResponseReplayInfo (field 16)
+  const riPayload = Buffer.concat([
+    fStr(1, 'Acropolis LE'),
+    fStr(2, 'SC2LAN/AcropolisLE.SC2Map'),
+    fVar(4, 1344),
+    fStr(6, '5.0.17.98745'),
+    fVar(8, 98745),
+  ]);
+  const respRi = decodeResponse(Buffer.concat([fMsg(16, riPayload), fVar(97, 5), fVar(99, Status.launched)]));
+  assert.equal(respRi.replayInfo.mapName, 'Acropolis LE');
+  assert.equal(respRi.replayInfo.gameDurationLoops, 1344);
+  assert.equal(respRi.replayInfo.baseBuild, 98745);
+
+  // ResponseStep (field 12)
+  const respStep = decodeResponse(Buffer.concat([fMsg(12, fVar(1, 500)), fVar(99, Status.in_replay)]));
+  assert.equal(respStep.step.simulationLoop, 500);
+  assert.equal(respStep.status, Status.in_replay);
+
+  // ResponseStartReplay (field 4) error
+  const respSrErr = decodeResponse(Buffer.concat([fMsg(4, Buffer.concat([fVar(1, 3), fStr(2, 'bad mpq')])), fVar(99, Status.launched)]));
+  assert.equal(respSrErr.startReplay.error, 3);
+  assert.equal(respSrErr.startReplay.errorName, 'InvalidReplayData');
+  assert.equal(respSrErr.startReplay.errorDetails, 'bad mpq');
+});
+
+test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, and notifies spectators only', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-gotv-'));
+  const fakeMap = path.join(tmpDir, 'AcropolisLE.SC2Map');
+  fs.writeFileSync(fakeMap, Buffer.from('FAKE_MAP'));
+
+  const host = new LobbyHost({
+    name: 'GOTV Test Lobby',
+    hostName: 'HostP1',
+    hostIp: '127.0.0.1',
+    lobbyPort: 7870,
+    baseGamePort: 5830,
+    map: {
+      name: 'Acropolis LE',
+      fileName: 'AcropolisLE.SC2Map',
+      relativePath: 'AcropolisLE.SC2Map',
+      fullPath: fakeMap,
+      size: 8,
+    },
+    maxPlayers: 2,
+  });
+
+  const port = await host.start();
+  let wsP2 = null;
+  let wsObs = null;
+
+  try {
+    // Before match: /live-replay returns 404
+    const res404 = await fetch(`http://127.0.0.1:${port}/live-replay`);
+    assert.equal(res404.status, 404);
+
+    // Join P2 + Observer
+    wsP2 = await connectWs(port);
+    const p2WelcomeP = waitForMsg(wsP2, (m) => m.type === 'welcome');
+    wsP2.send(JSON.stringify({ type: 'hello', name: 'GuestP2', race: 'Terran', hasMap: true }));
+    await p2WelcomeP;
+
+    wsObs = await connectWs(port);
+    const obsWelcomeP = waitForMsg(wsObs, (m) => m.type === 'welcome');
+    wsObs.send(JSON.stringify({ type: 'hello', name: 'Caster1', preferRole: 'caster', hasMap: true }));
+    await obsWelcomeP;
+
+    const p2Msgs = [];
+    wsP2.addEventListener('message', (ev) => {
+      try { p2Msgs.push(JSON.parse(ev.data)); } catch {}
+    });
+
+    // Launch match -> Observer receives observer_match_started
+    const obsStartP = waitForMsg(wsObs, (m) => m.type === 'observer_match_started');
+    const launchPayload = host.prepareLaunch();
+    host.signalJoinGame(launchPayload);
+    const obsStart = await obsStartP;
+    assert.equal(obsStart.map.name, 'Acropolis LE');
+
+    // Publish snapshot #1 -> Observer receives live_replay_ready, P2 does NOT
+    const readyP1 = waitForMsg(wsObs, (m) => m.type === 'live_replay_ready' && m.seq === 1);
+    host.publishLiveReplay(Buffer.from('SNAPSHOT_V1_DATA'), { matchEnded: false });
+    const ready1 = await readyP1;
+    assert.equal(ready1.seq, 1);
+    assert.equal(ready1.matchEnded, false);
+    assert.equal(p2Msgs.some((m) => m.type === 'live_replay_ready'), false);
+
+    // Fetch /live-replay over HTTP
+    const snap1Resp = await fetch(`http://127.0.0.1:${port}/live-replay`);
+    assert.equal(snap1Resp.status, 200);
+    assert.equal(snap1Resp.headers.get('x-replay-seq'), '1');
+    assert.equal(snap1Resp.headers.get('x-match-ended'), '0');
+    assert.equal(await snap1Resp.text(), 'SNAPSHOT_V1_DATA');
+
+    // Publish final snapshot #2 with matchEnded=true -> preserved after resetToWaiting
+    const readyP2 = waitForMsg(wsObs, (m) => m.type === 'live_replay_ready' && m.seq === 2);
+    host.publishLiveReplay(Buffer.from('SNAPSHOT_V2_FINAL'), { matchEnded: true });
+    const ready2 = await readyP2;
+    assert.equal(ready2.matchEnded, true);
+
+    host.resetToWaiting('Match ended');
+    const snap2Resp = await fetch(`http://127.0.0.1:${port}/live-replay`);
+    assert.equal(snap2Resp.status, 200);
+    assert.equal(snap2Resp.headers.get('x-replay-seq'), '2');
+    assert.equal(snap2Resp.headers.get('x-match-ended'), '1');
+    assert.equal(await snap2Resp.text(), 'SNAPSHOT_V2_FINAL');
+  } finally {
+    try { wsP2?.close(); } catch {}
+    try { wsObs?.close(); } catch {}
+    host.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
