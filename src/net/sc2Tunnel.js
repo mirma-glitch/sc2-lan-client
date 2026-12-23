@@ -10,13 +10,18 @@ const MAGIC_REDUNDANT = Buffer.from('SC2R'); // 4B: Redundant FEC bundle: [4B ma
 const MAGIC_PING = Buffer.from('SC2P');  // 12B: [4B magic][8B uint64BE hrtime/ms]
 const MAGIC_PONG = Buffer.from('SC2Q');  // 12B: echo of ping timestamp
 const MAGIC_TCP = Buffer.from('SC2T');   // Reliable TCP-over-UDP: [4B magic][4B seq][1B op][1B idLen][connId][payload]
-const MAGIC_TACK = Buffer.from('SC2K');  // 8B: [4B magic][4B cumulativeAckSeq]
+const MAGIC_TCP_FEC = Buffer.from('SC2F'); // Redundant FEC bundle of SC2T frames: [4B magic][1B count][count x (2B len + SC2T frame)]
+const MAGIC_TACK = Buffer.from('SC2K');  // 12B: [4B magic][4B cumulativeAckSeq][4B sackMask]
 
 const RUDP_OP_OPEN = 1;
 const RUDP_OP_DATA = 2;
 const RUDP_OP_CLOSE = 3;
 const RUDP_MAX_CHUNK = 960;
-const RUDP_WINDOW = 32;
+const RUDP_WINDOW = 64;        // Pipelined sliding window: up to 64 unacked SC2T frames in flight simultaneously
+const RUDP_FEC_DEPTH = 3;      // 3x redundant FEC bundling on SC2T frames (eliminates 250-500ms HoL stalls on 1% loss)
+const RUDP_MIN_RTO_MS = 40;
+const RUDP_DEFAULT_RTO_MS = 350;
+const RUDP_FAST_RETX_OUT_OF_ORDER = 2; // Fast retransmit after 2 higher SACKed out-of-order packets
 
 const BIN_TCP_DATA = 0x01; // Binary WS frame prefix for zero-Base64 TCP tunnel chunks
 const MAX_UDP_BUNDLE_BYTES = 1200; // Safe under PPPoE/VPN MTU (avoids IP fragmentation)
@@ -100,11 +105,17 @@ class SC2Tunnel {
     this.pingTimer = null;
 
     // Reliable TCP-over-UDP state (used in relayMode so SC2 TCP never hits HTTP relay rate limits)
+    // Upgraded with 64-frame pipelined sliding window, SACK bitmask, fast retransmit, SRTT-based RTO, and 3x FEC bundling.
     this.rudpNextSeq = 1;
-    this.rudpUnacked = new Map(); // seq -> { pkt, lastSentAt }
+    this.rudpUnacked = new Map(); // seq -> { pkt, firstSentAt, lastSentAt, txCount, sacked }
+    this.rudpRecentFrames = [];   // [{ seq, pkt }] for 3x redundant SC2F FEC bundling
     this.rudpExpectedSeq = 1;
     this.rudpRecvBuf = new Map(); // seq -> { op, connId, data }
     this.rudpTimer = null;
+    this.rudpSrttMs = null;
+    this.rudpFecRecovered = 0;
+    this.rudpFastRetransmits = 0;
+    this.rudpTimeoutRetransmits = 0;
 
     // Redundant UDP FEC state
     this.nextSeq = 1;
@@ -221,6 +232,47 @@ class SC2Tunnel {
     }
   }
 
+  _getRudpRtoMs() {
+    const srtt = this.rudpSrttMs !== null ? this.rudpSrttMs : this.pingMs;
+    if (srtt === null || !Number.isFinite(srtt)) return RUDP_DEFAULT_RTO_MS;
+    return Math.max(RUDP_MIN_RTO_MS, Math.round(1.25 * srtt));
+  }
+
+  _sendRudpBundled(primarySeq, primaryPkt) {
+    if (this.closed || !this.wanUdp || !this.remoteUdpPeer) return;
+    // Pack primary SC2T frame + up to (RUDP_FEC_DEPTH - 1) recent SC2T frames under MAX_UDP_BUNDLE_BYTES
+    const frames = [primaryPkt];
+    let totalBytes = 5 + 2 + primaryPkt.length; // 4B 'SC2F' + 1B count + (2B len + frame)
+    for (const item of this.rudpRecentFrames) {
+      if (frames.length >= RUDP_FEC_DEPTH) break;
+      if (item.seq === primarySeq) continue;
+      const addSize = 2 + item.pkt.length;
+      if (totalBytes + addSize > MAX_UDP_BUNDLE_BYTES) continue;
+      frames.push(item.pkt);
+      totalBytes += addSize;
+    }
+
+    if (frames.length === 1) {
+      try {
+        this.wanUdp.send(primaryPkt, 0, primaryPkt.length, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
+      } catch { /* ignore */ }
+      return;
+    }
+
+    const out = Buffer.allocUnsafe(totalBytes);
+    MAGIC_TCP_FEC.copy(out, 0);
+    out[4] = frames.length;
+    let offset = 5;
+    for (const f of frames) {
+      out.writeUInt16BE(f.length, offset);
+      f.copy(out, offset + 2);
+      offset += 2 + f.length;
+    }
+    try {
+      this.wanUdp.send(out, 0, out.length, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
+    } catch { /* ignore */ }
+  }
+
   _sendRudpControl(op, connId, dataBuf) {
     const seq = this.rudpNextSeq++;
     const idBuf = Buffer.from(connId, 'utf8');
@@ -232,39 +284,63 @@ class SC2Tunnel {
     idBuf.copy(pkt, 10);
     if (dataBuf.length) dataBuf.copy(pkt, 10 + idBuf.length);
 
-    this.rudpUnacked.set(seq, { pkt, lastSentAt: 0 });
+    this.rudpUnacked.set(seq, {
+      pkt,
+      firstSentAt: 0,
+      lastSentAt: 0,
+      txCount: 0,
+      sacked: false,
+    });
+    this.rudpRecentFrames.unshift({ seq, pkt });
+    if (this.rudpRecentFrames.length > RUDP_FEC_DEPTH) {
+      this.rudpRecentFrames.length = RUDP_FEC_DEPTH;
+    }
     this._flushRudp();
   }
 
   _flushRudp() {
     if (this.closed || !this.directUdpReady || !this.wanUdp || !this.remoteUdpPeer) return;
     const now = Date.now();
+    const rtoMs = this._getRudpRtoMs();
     let inFlight = 0;
-    for (const entry of this.rudpUnacked.values()) {
+    for (const [seq, entry] of this.rudpUnacked.entries()) {
       if (inFlight >= RUDP_WINDOW) break;
       inFlight++;
-      if (entry.lastSentAt === 0 || now - entry.lastSentAt >= 80) {
+      if (entry.sacked) continue;
+      if (entry.lastSentAt === 0) {
+        entry.firstSentAt = now;
         entry.lastSentAt = now;
-        try {
-          this.wanUdp.send(entry.pkt, 0, entry.pkt.length, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
-        } catch { /* ignore */ }
+        entry.txCount = 1;
+        this._sendRudpBundled(seq, entry.pkt);
+      } else if (now - entry.lastSentAt >= rtoMs) {
+        entry.lastSentAt = now;
+        entry.txCount++;
+        this.rudpTimeoutRetransmits++;
+        this._sendRudpBundled(seq, entry.pkt);
       }
     }
   }
 
-  _handleRudpPacket(buf, rinfo) {
-    if (buf.length < 10) return;
+  _ingestRudpFrame(buf, fromFecSecondary = false) {
+    if (buf.length < 10) return false;
     const seq = buf.readUInt32BE(4);
     const op = buf[8];
     const idLen = buf[9];
-    if (buf.length < 10 + idLen) return;
+    if (buf.length < 10 + idLen) return false;
     const connId = buf.subarray(10, 10 + idLen).toString('utf8');
     const data = Buffer.from(buf.subarray(10 + idLen));
 
     if (seq >= this.rudpExpectedSeq && !this.rudpRecvBuf.has(seq)) {
+      if (fromFecSecondary) {
+        this.rudpFecRecovered++;
+      }
       this.rudpRecvBuf.set(seq, { op, connId, data });
+      return true;
     }
+    return false;
+  }
 
+  _deliverAndAckRudp(rinfo) {
     while (this.rudpRecvBuf.has(this.rudpExpectedSeq)) {
       const item = this.rudpRecvBuf.get(this.rudpExpectedSeq);
       this.rudpRecvBuf.delete(this.rudpExpectedSeq);
@@ -279,21 +355,92 @@ class SC2Tunnel {
       }
     }
 
-    // Send cumulative ACK
-    const ack = Buffer.allocUnsafe(8);
+    // Build 32-bit SACK bitmask for out-of-order packets already received beyond rudpExpectedSeq - 1
+    const cumAck = (this.rudpExpectedSeq - 1) >>> 0;
+    let sackMask = 0;
+    for (let i = 0; i < 32; i++) {
+      if (this.rudpRecvBuf.has(cumAck + 1 + i)) {
+        sackMask |= (1 << i);
+      }
+    }
+
+    // Send immediate 12-byte cumulative ACK + SACK bitmask
+    const ack = Buffer.allocUnsafe(12);
     MAGIC_TACK.copy(ack, 0);
-    ack.writeUInt32BE((this.rudpExpectedSeq - 1) >>> 0, 4);
+    ack.writeUInt32BE(cumAck, 4);
+    ack.writeUInt32BE(sackMask >>> 0, 8);
     try {
-      this.wanUdp.send(ack, 0, 8, rinfo.port, rinfo.address);
+      this.wanUdp.send(ack, 0, 12, rinfo.port, rinfo.address);
     } catch { /* ignore */ }
+  }
+
+  _handleRudpPacket(buf, rinfo) {
+    this._ingestRudpFrame(buf, false);
+    this._deliverAndAckRudp(rinfo);
+  }
+
+  _handleRudpFecBundle(buf, rinfo) {
+    if (buf.length < 5) return;
+    const count = buf[4];
+    let offset = 5;
+    for (let i = 0; i < count; i++) {
+      if (offset + 2 > buf.length) break;
+      const len = buf.readUInt16BE(offset);
+      offset += 2;
+      if (offset + len > buf.length) break;
+      const frame = buf.subarray(offset, offset + len);
+      offset += len;
+      if (frame.length >= 10 && frame.subarray(0, 4).equals(MAGIC_TCP)) {
+        this._ingestRudpFrame(frame, i > 0);
+      }
+    }
+    this._deliverAndAckRudp(rinfo);
   }
 
   _handleRudpAck(buf) {
     if (buf.length < 8) return;
     const ackSeq = buf.readUInt32BE(4);
-    for (const seq of this.rudpUnacked.keys()) {
-      if (seq <= ackSeq) this.rudpUnacked.delete(seq);
+    const sackMask = buf.length >= 12 ? buf.readUInt32BE(8) : 0;
+    const now = Date.now();
+
+    for (const [seq, entry] of this.rudpUnacked.entries()) {
+      if (seq <= ackSeq) {
+        // Karn's algorithm: update SRTT from first-transmission ACKs; if SRTT is still uninitialized
+        // on an ultra-high-RTT link (>350ms), seed it from firstSentAt so RTO adapts immediately.
+        if (entry.firstSentAt > 0 && (entry.txCount === 1 || this.rudpSrttMs === null)) {
+          const sample = Math.max(1, now - entry.firstSentAt);
+          this.rudpSrttMs = this.rudpSrttMs === null
+            ? sample
+            : Math.round(this.rudpSrttMs * 0.75 + sample * 0.25);
+        }
+        this.rudpUnacked.delete(seq);
+      } else if (sackMask !== 0) {
+        const bit = seq - (ackSeq + 1);
+        if (bit >= 0 && bit < 32 && ((sackMask >>> bit) & 1) === 1) {
+          entry.sacked = true;
+        }
+      }
     }
+
+    // Fast retransmit: if >= RUDP_FAST_RETX_OUT_OF_ORDER (2) higher packets are SACKed,
+    // immediately retransmit any unsacked lower gap without waiting for RTO!
+    if (sackMask !== 0 && this.directUdpReady && this.wanUdp && this.remoteUdpPeer) {
+      const minFastRetxGapMs = Math.max(RUDP_MIN_RTO_MS, Math.round((this.rudpSrttMs || RUDP_DEFAULT_RTO_MS) * 0.5));
+      for (const [seq, entry] of this.rudpUnacked.entries()) {
+        if (entry.sacked || entry.lastSentAt === 0) continue;
+        let higherSacked = 0;
+        for (const [otherSeq, otherEntry] of this.rudpUnacked.entries()) {
+          if (otherSeq > seq && otherEntry.sacked) higherSacked++;
+        }
+        if (higherSacked >= RUDP_FAST_RETX_OUT_OF_ORDER && (now - entry.lastSentAt) >= minFastRetxGapMs) {
+          entry.lastSentAt = now;
+          entry.txCount++;
+          this.rudpFastRetransmits++;
+          this._sendRudpBundled(seq, entry.pkt);
+        }
+      }
+    }
+
     this._flushRudp();
   }
 
@@ -430,6 +577,18 @@ class SC2Tunnel {
           return;
         }
 
+        if (tag.equals(MAGIC_TCP_FEC)) {
+          this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
+          const becameReady = !this.directUdpReady;
+          this.directUdpReady = true;
+          if (becameReady) {
+            this._emitStats();
+            this._flushRudp();
+          }
+          this._handleRudpFecBundle(msg, rinfo);
+          return;
+        }
+
         if (tag.equals(MAGIC_TACK)) {
           this._handleRudpAck(msg);
           return;
@@ -524,9 +683,9 @@ class SC2Tunnel {
         }
       }, 200);
 
-      // RUDP retransmit timer for reliable TCP-over-UDP in relayMode
+      // RUDP retransmit timer for reliable TCP-over-UDP in relayMode (20ms tick for low-jitter adaptive RTO)
       if (this.relayMode) {
-        this.rudpTimer = setInterval(() => this._flushRudp(), 80);
+        this.rudpTimer = setInterval(() => this._flushRudp(), 20);
       }
 
       // Live UDP RTT probe every 2s once punched
@@ -635,6 +794,7 @@ class SC2Tunnel {
       this.rudpTimer = null;
     }
     this.rudpUnacked.clear();
+    this.rudpRecentFrames = [];
     this.rudpRecvBuf.clear();
     if (this.punchTimer) {
       clearInterval(this.punchTimer);
@@ -663,4 +823,15 @@ class SC2Tunnel {
   }
 }
 
-module.exports = { SC2Tunnel, encodeBinaryTcpFrame, decodeBinaryTcpFrame };
+module.exports = {
+  SC2Tunnel,
+  encodeBinaryTcpFrame,
+  decodeBinaryTcpFrame,
+  RUDP_WINDOW,
+  RUDP_FEC_DEPTH,
+  RUDP_MIN_RTO_MS,
+  RUDP_FAST_RETX_OUT_OF_ORDER,
+  MAGIC_TCP,
+  MAGIC_TCP_FEC,
+  MAGIC_TACK,
+};

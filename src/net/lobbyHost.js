@@ -28,6 +28,16 @@ function normalizeHelperState(helperStatus, legacyBlocked) {
   return 'probing';
 }
 
+function normalizeSacState(helperStatus, legacyBlocked) {
+  if (helperStatus && typeof helperStatus === 'object') {
+    const raw = String(helperStatus.sacState || '').toLowerCase();
+    if (['off', 'on', 'eval', 'unknown'].includes(raw)) return raw;
+    if (helperStatus.blockedBySac === true) return 'on';
+  }
+  if (legacyBlocked === true) return 'on';
+  return 'unknown';
+}
+
 function isHelperStateBlocked(state) {
   return state === 'blocked_sac' || state === 'blocked_other';
 }
@@ -73,6 +83,11 @@ class LobbyHost extends EventEmitter {
       hostHelperStatus,
       hostHelperStatus ? undefined : hostUnlockBlocked
     );
+    this.hostSacState = normalizeSacState(
+      hostHelperStatus,
+      hostHelperStatus ? undefined : hostUnlockBlocked
+    );
+    this.hostHelperSigned = Boolean(hostHelperStatus?.signature?.signed);
     this.hostUnlockBlocked = isHelperStateBlocked(this.hostHelperState);
     this.status = 'waiting'; // waiting | launching | in_game
     this.port = 0;
@@ -96,8 +111,9 @@ class LobbyHost extends EventEmitter {
     this.relayUrl = String(relayUrl || '').trim();
     this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
     this._relayMapUrlCache = new Map(); // sha256 -> url
-    this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded }
+    this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded, durationSec }
     this._liveReplaySeq = 0;
+    this._matchStartedAt = null;
     this._relayLiveReplayUrlCache = new Map(); // seq -> url
   }
 
@@ -186,6 +202,8 @@ class LobbyHost extends EventEmitter {
           mapSynced: true,
           pingMs: 0,
           helperState: this.hostHelperState,
+          sacState: this.hostSacState,
+          helperSigned: this.hostHelperSigned,
           guestUnlockBlocked: this.hostUnlockBlocked,
           lastUnlockResult: null,
         });
@@ -202,6 +220,8 @@ class LobbyHost extends EventEmitter {
           mapSynced: false,
           pingMs: null,
           helperState: 'probing',
+          sacState: 'unknown',
+          helperSigned: false,
           guestUnlockBlocked: false,
           lastUnlockResult: null,
         });
@@ -277,6 +297,7 @@ class LobbyHost extends EventEmitter {
         'Content-Length': this.liveReplay.data.length,
         'X-Replay-Seq': String(this.liveReplay.seq),
         'X-Match-Ended': this.liveReplay.matchEnded ? '1' : '0',
+        'X-Replay-Duration-Sec': String(this.liveReplay.durationSec || 0),
       });
       res.end(this.liveReplay.data);
       return;
@@ -332,6 +353,7 @@ class LobbyHost extends EventEmitter {
 
         if (openSlot) {
           const hState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+          const sState = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
           const blocked = isHelperStateBlocked(hState);
           openSlot.type = 'human';
           openSlot.peerId = peerId;
@@ -340,6 +362,8 @@ class LobbyHost extends EventEmitter {
           openSlot.ready = false;
           openSlot.mapSynced = Boolean(msg.hasMap);
           openSlot.helperState = hState;
+          openSlot.sacState = sState;
+          openSlot.helperSigned = Boolean(msg.guestHelperStatus?.signature?.signed);
           openSlot.guestUnlockBlocked = blocked;
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
@@ -367,6 +391,7 @@ class LobbyHost extends EventEmitter {
         }
         const role = SPECTATOR_ROLES.has(msg.preferRole) ? msg.preferRole : 'observer';
         const specHelperState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+        const specSacState = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
         const spec = {
           peerId,
           name: playerName,
@@ -376,6 +401,8 @@ class LobbyHost extends EventEmitter {
           modSynced: !this.observerInterface,
           pingMs: null,
           helperState: specHelperState,
+          sacState: specSacState,
+          helperSigned: Boolean(msg.guestHelperStatus?.signature?.signed),
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
           followingPeerId: null,
         };
@@ -447,9 +474,18 @@ class LobbyHost extends EventEmitter {
         this._broadcastState();
       } else if (msg.type === 'unlock_status') {
         const nextState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+        const nextSac = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+        const nextSigned = Boolean(msg.guestHelperStatus?.signature?.signed);
         const blocked = isHelperStateBlocked(nextState);
-        if (found.entry.helperState !== nextState || found.entry.guestUnlockBlocked !== blocked) {
+        if (
+          found.entry.helperState !== nextState ||
+          found.entry.sacState !== nextSac ||
+          found.entry.helperSigned !== nextSigned ||
+          found.entry.guestUnlockBlocked !== blocked
+        ) {
           found.entry.helperState = nextState;
+          found.entry.sacState = nextSac;
+          found.entry.helperSigned = nextSigned;
           found.entry.guestUnlockBlocked = blocked;
           this._logPlayerHelperStates('unlock_status');
           if (blocked && found.kind === 'slot') {
@@ -506,6 +542,7 @@ class LobbyHost extends EventEmitter {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {
         this.status = 'in_game';
+        this._matchStartedAt = Date.now();
         this._broadcastState();
         for (const spec of this.spectators) {
           const sp = this.peers.get(spec.peerId);
@@ -517,6 +554,7 @@ class LobbyHost extends EventEmitter {
                 observerInterface: this.observerInterface ? { name: this.observerInterface.name, fileName: this.observerInterface.fileName, sha256: this.observerInterface.sha256, size: this.observerInterface.size } : null,
                 hostIp: this.hostIp,
                 lobbyPort: this.port,
+                matchStartedAt: this._matchStartedAt,
               });
             } catch { /* ignore */ }
           }
@@ -570,12 +608,18 @@ class LobbyHost extends EventEmitter {
 
   setHostHelperStatus(helperStatus) {
     const nextState = normalizeHelperState(helperStatus);
+    const nextSac = normalizeSacState(helperStatus);
+    const nextSigned = Boolean(helperStatus?.signature?.signed);
     const blocked = isHelperStateBlocked(nextState);
     this.hostHelperState = nextState;
+    this.hostSacState = nextSac;
+    this.hostHelperSigned = nextSigned;
     this.hostUnlockBlocked = blocked;
     const found = this._findPeerEntry('host');
     if (found) {
       found.entry.helperState = nextState;
+      found.entry.sacState = nextSac;
+      found.entry.helperSigned = nextSigned;
       found.entry.guestUnlockBlocked = blocked;
     }
     this._logPlayerHelperStates('host_probe');
@@ -860,6 +904,8 @@ class LobbyHost extends EventEmitter {
           modSynced: !this.observerInterface || Boolean(s.isHost),
           pingMs: s.pingMs ?? null,
           helperState: s.helperState || 'probing',
+          sacState: s.sacState || 'unknown',
+          helperSigned: Boolean(s.helperSigned),
           guestUnlockBlocked: Boolean(s.guestUnlockBlocked),
         };
         s.type = 'open';
@@ -870,6 +916,8 @@ class LobbyHost extends EventEmitter {
         s.mapSynced = false;
         s.pingMs = null;
         s.helperState = 'probing';
+        s.sacState = 'unknown';
+        s.helperSigned = false;
         s.guestUnlockBlocked = false;
         s.lastUnlockResult = null;
         spec.followingPeerId = null;
@@ -900,6 +948,8 @@ class LobbyHost extends EventEmitter {
       const srcMapSynced = Boolean(found.entry.mapSynced);
       const srcPing = found.entry.pingMs ?? null;
       const srcHelperState = found.entry.helperState || (found.entry.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+      const srcSacState = found.entry.sacState || 'unknown';
+      const srcHelperSigned = Boolean(found.entry.helperSigned);
       const srcBlocked = Boolean(found.entry.guestUnlockBlocked);
       const srcRace = found.kind === 'slot' ? found.entry.race : 'Random';
       const srcReady = found.kind === 'slot' ? found.entry.ready : srcIsHost;
@@ -920,6 +970,8 @@ class LobbyHost extends EventEmitter {
           s.mapSynced = displaced.mapSynced;
           s.pingMs = displaced.pingMs;
           s.helperState = displaced.helperState || 'probing';
+          s.sacState = displaced.sacState || 'unknown';
+          s.helperSigned = Boolean(displaced.helperSigned);
           s.guestUnlockBlocked = displaced.guestUnlockBlocked;
           const dp = this.peers.get(displaced.peerId);
           if (dp) dp.slotIndex = s.index;
@@ -966,6 +1018,8 @@ class LobbyHost extends EventEmitter {
       dest.mapSynced = srcMapSynced;
       dest.pingMs = srcPing;
       dest.helperState = srcHelperState;
+      dest.sacState = srcSacState;
+      dest.helperSigned = srcHelperSigned;
       dest.guestUnlockBlocked = srcBlocked;
       dest.lastUnlockResult = null;
 
@@ -1093,16 +1147,20 @@ class LobbyHost extends EventEmitter {
    * Publishes a fresh mid-game .SC2Replay snapshot for GOTV-style delayed Observers/Casters/Referees.
    * Zero impact on P1 <-> P2 lockstep.
    */
-  publishLiveReplay(buffer, { matchEnded = false } = {}) {
+  publishLiveReplay(buffer, { matchEnded = false, durationSec = null } = {}) {
     if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
     const seq = ++this._liveReplaySeq;
     const updatedAt = Date.now();
+    const computedDurationSec = typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec >= 0
+      ? Math.floor(durationSec)
+      : (this._matchStartedAt ? Math.max(0, Math.floor((updatedAt - this._matchStartedAt) / 1000)) : 0);
     this.liveReplay = {
       seq,
       data: buffer,
       size: buffer.length,
       updatedAt,
       matchEnded: Boolean(matchEnded),
+      durationSec: computedDurationSec,
     };
     // Trim relay URL cache to last 2 snapshots
     for (const k of this._relayLiveReplayUrlCache.keys()) {
@@ -1115,6 +1173,7 @@ class LobbyHost extends EventEmitter {
       size: buffer.length,
       updatedAt,
       matchEnded: Boolean(matchEnded),
+      durationSec: computedDurationSec,
     };
     for (const spec of this.spectators) {
       const peer = this.peers.get(spec.peerId);
@@ -1123,7 +1182,7 @@ class LobbyHost extends EventEmitter {
       }
     }
     this._broadcastState();
-    return { seq, size: buffer.length, updatedAt, matchEnded: Boolean(matchEnded) };
+    return { seq, size: buffer.length, updatedAt, matchEnded: Boolean(matchEnded), durationSec: computedDurationSec };
   }
 
   async _handleLiveReplayRelayRequest(ws) {
@@ -1131,14 +1190,14 @@ class LobbyHost extends EventEmitter {
       ws.send({ type: 'live_replay_relay_url', error: 'No live replay snapshot available yet' });
       return;
     }
-    const { seq, data, size, matchEnded } = this.liveReplay;
+    const { seq, data, size, matchEnded, durationSec } = this.liveReplay;
     let url = this._relayLiveReplayUrlCache.get(seq);
     if (!url) {
       url = await uploadMapToRelay(this.id, `live_${seq}.SC2Replay`, data, { relayUrl: this.relayUrl });
       if (url) this._relayLiveReplayUrlCache.set(seq, url);
     }
     if (url) {
-      ws.send({ type: 'live_replay_relay_url', url, seq, size, matchEnded });
+      ws.send({ type: 'live_replay_relay_url', url, seq, size, matchEnded, durationSec: durationSec || 0 });
     } else {
       ws.send({ type: 'live_replay_relay_url', error: 'Relay live replay upload failed' });
     }
@@ -1305,6 +1364,7 @@ class LobbyHost extends EventEmitter {
 
   signalJoinGame(launchPayload) {
     this.status = 'in_game';
+    this._matchStartedAt = Date.now();
     this._broadcastState();
     const playerPeerIds = new Set(
       this.slots.filter((s) => s.type === 'human' && s.peerId && s.peerId !== 'host').map((s) => s.peerId)
@@ -1340,6 +1400,7 @@ class LobbyHost extends EventEmitter {
             observerInterface: launchPayload.observerInterface,
             hostIp: launchPayload.hostIp,
             lobbyPort: this.port,
+            matchStartedAt: this._matchStartedAt,
           });
         } catch { /* ignore */ }
       }
@@ -1435,6 +1496,8 @@ class LobbyHost extends EventEmitter {
             size: this.liveReplay.size,
             updatedAt: this.liveReplay.updatedAt,
             matchEnded: this.liveReplay.matchEnded,
+            durationSec: this.liveReplay.durationSec || 0,
+            matchStartedAt: this._matchStartedAt,
           }
         : {
             active: false,
@@ -1442,6 +1505,10 @@ class LobbyHost extends EventEmitter {
             size: 0,
             updatedAt: null,
             matchEnded: false,
+            durationSec: this._matchStartedAt && this.status === 'in_game'
+              ? Math.max(0, Math.floor((Date.now() - this._matchStartedAt) / 1000))
+              : 0,
+            matchStartedAt: this._matchStartedAt,
           },
       chat: this.chat,
     };
@@ -1472,5 +1539,6 @@ module.exports = {
   MAX_SPECTATORS,
   SPECTATOR_ROLES,
   normalizeHelperState,
+  normalizeSacState,
   isHelperStateBlocked,
 };

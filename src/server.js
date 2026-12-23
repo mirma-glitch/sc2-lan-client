@@ -30,8 +30,13 @@ const {
   getInterfacesDir,
   listObserverInterfaces,
 } = require('./sc2/detector');
-const { SC2MatchRunner } = require('./sc2/launcher');
-const { probeGuestInputHelper } = require('./sc2/guestInputUnlock');
+const {
+  SC2MatchRunner,
+  DEFAULT_GOTV_BUFFER_SECONDS,
+  GOTV_BUFFER_OPTIONS,
+  evaluateInitialGotvBuffer,
+} = require('./sc2/launcher');
+const { probeGuestInputHelper, DEFAULT_UNLOCK_LOG_PATH } = require('./sc2/guestInputUnlock');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
@@ -76,10 +81,14 @@ class LocalAppDaemon {
     this._liveReplayInitialTimer = null;
     this._liveReplayTimer = null;
     this._observerAutoLaunchPending = false;
+    this._observerMatchStartedAt = null;
+    this._observerLatestSnapshotMeta = null;
+    this._observerBufferTimer = null;
+    this.observerBufferStatus = null;
     this.observerProgress = null;
     this.observerTelemetry = null;
     this.followObserverPeerId = null;
-    this.observerBufferSeconds = 30;
+    this.observerBufferSeconds = DEFAULT_GOTV_BUFFER_SECONDS;
     this.casterHudClients = new Set();
 
     // Active SC2 match runner
@@ -239,6 +248,8 @@ class LocalAppDaemon {
       lastUnlockResult: this.lastUnlockResult,
       activeIsSc2Guest: this.activeIsSc2Guest,
       globalPublishStatus: this.globalPublishStatus,
+      observerBufferStatus: this.observerBufferStatus,
+      observerBufferSeconds: this.observerBufferSeconds,
       observerProgress: this.observerProgress,
       observerTelemetry: this.observerTelemetry,
     };
@@ -583,13 +594,51 @@ class LocalAppDaemon {
         return this._sendJson(res, 200, { ok: true, result });
       }
 
+      if (req.method === 'GET' && pathname === '/api/unlock-log') {
+        const logPath = DEFAULT_UNLOCK_LOG_PATH;
+        if (!fs.existsSync(logPath)) {
+          return this._sendJson(res, 200, {
+            ok: true,
+            exists: false,
+            path: logPath,
+            lineCount: 0,
+            content: '',
+          });
+        }
+        const raw = fs.readFileSync(logPath, 'utf8');
+        const lines = raw.split(/\r?\n/).filter(Boolean);
+        const tail = lines.slice(-200).join('\n');
+        return this._sendJson(res, 200, {
+          ok: true,
+          exists: true,
+          path: logPath,
+          lineCount: lines.length,
+          content: tail,
+        });
+      }
+
       if (req.method === 'POST' && pathname === '/api/observer/watch') {
-        await this._guestStartLiveObserver();
+        const body = await this._readJsonBody(req).catch(() => ({}));
+        this._stopObserverInitialBufferCountdown();
+        this._observerAutoLaunchPending = false;
+        await this._guestStartLiveObserver({ forceImmediate: Boolean(body?.immediate) });
         return this._sendJson(res, 200, { ok: true });
       }
 
       if (req.method === 'POST' && pathname === '/api/observer/control') {
         const body = await this._readJsonBody(req);
+        if (body.action === 'buffer') {
+          const sec = GOTV_BUFFER_OPTIONS.includes(Number(body.bufferSeconds))
+            ? Number(body.bufferSeconds)
+            : DEFAULT_GOTV_BUFFER_SECONDS;
+          this.observerBufferSeconds = sec;
+          if (this.matchRunner?._observerState) {
+            this.matchRunner.setBufferSeconds(sec);
+          } else if (this._observerAutoLaunchPending) {
+            this._tickObserverInitialBuffer();
+          }
+          return this._sendJson(res, 200, { ok: true, bufferSeconds: sec });
+        }
         if (!this.matchRunner || !this.matchRunner._observerState) {
           return this._sendJson(res, 400, { error: 'No active GOTV observer session.' });
         }
@@ -597,10 +646,6 @@ class LocalAppDaemon {
           this.matchRunner.setObserverSpeed(body.speed);
         } else if (body.action === 'jump_live') {
           this.matchRunner.jumpToLive();
-        } else if (body.action === 'buffer') {
-          const sec = [15, 30, 45].includes(Number(body.bufferSeconds)) ? Number(body.bufferSeconds) : 30;
-          this.observerBufferSeconds = sec;
-          this.matchRunner.setBufferSeconds(sec);
         } else if (body.action === 'hide_controls') {
           this.matchRunner.setReplayControlsMode(body.mode || 'timeline');
         } else if (body.action === 'follow') {
@@ -947,20 +992,29 @@ class LocalAppDaemon {
         } else if (msg.type === 'observer_match_started') {
           if (this.guestSpectatorRole) {
             this._observerAutoLaunchPending = true;
-            this._setMatchStatus('preparing', `Match started on ${msg.map?.name || 'map'} — waiting for first GOTV live snapshot (~5s)...`);
+            this._observerMatchStartedAt = typeof msg.matchStartedAt === 'number' ? msg.matchStartedAt : Date.now();
+            this._observerLatestSnapshotMeta = null;
+            this._startObserverInitialBufferCountdown();
+            this._setMatchStatus(
+              'preparing',
+              `Buffering live GOTV stream... 0s / ${this.observerBufferSeconds}s (${msg.map?.name || 'map'})`
+            );
             this._syncGuestMap(msg.map).catch(() => {});
             if (msg.observerInterface) {
               this._syncGuestInterface(msg.observerInterface).catch(() => {});
             }
           }
         } else if (msg.type === 'live_replay_ready') {
+          this._observerLatestSnapshotMeta = {
+            seq: msg.seq || 1,
+            durationSec: typeof msg.durationSec === 'number' ? msg.durationSec : 0,
+            matchEnded: Boolean(msg.matchEnded),
+            updatedAt: msg.updatedAt || Date.now(),
+          };
           if (this.matchRunner && this.matchRunner._observerState) {
             this.matchRunner.notifyLiveReplayAvailable(msg);
           } else if (this._observerAutoLaunchPending && this.guestSpectatorRole) {
-            this._observerAutoLaunchPending = false;
-            this._guestStartLiveObserver().catch((err) => {
-              this._setMatchStatus('error', err.message || 'Failed to launch GOTV Live Observer');
-            });
+            this._tickObserverInitialBuffer();
           }
         } else if (msg.type === 'observer_camera') {
           if (
@@ -1150,6 +1204,7 @@ class LocalAppDaemon {
 
   _leaveLobby() {
     this._stopHostLiveReplayProducer();
+    this._stopObserverInitialBufferCountdown();
     if (this.guestPingTimer) {
       clearInterval(this.guestPingTimer);
       this.guestPingTimer = null;
@@ -1188,6 +1243,9 @@ class LocalAppDaemon {
     this._pendingRelayInterfaceResolver = null;
     this._pendingRelayLiveReplayResolver = null;
     this._observerAutoLaunchPending = false;
+    this._observerMatchStartedAt = null;
+    this._observerLatestSnapshotMeta = null;
+    this.observerBufferStatus = null;
     this.observerProgress = null;
     this.observerTelemetry = null;
     this.followObserverPeerId = null;
@@ -1196,6 +1254,7 @@ class LocalAppDaemon {
     this.activeIsSc2Guest = false;
     this._broadcastUi({ type: 'global_publish_status', status: null });
     this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+    this._broadcastUi({ type: 'observer_buffer_status', observerBufferStatus: null });
     this._broadcastUi({ type: 'observer_progress', observerProgress: null });
     this._broadcastUi({ type: 'room_update', room: null });
   }
@@ -1446,9 +1505,9 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
-    this.activeIsSc2Guest = true;
-    this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };
-    this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: true });
+    this.activeIsSc2Guest = false;
+    this.lastUnlockResult = null;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
 
     runner.on('unlock_result', (res) => {
       this.lastUnlockResult = res;
@@ -1628,13 +1687,77 @@ class LocalAppDaemon {
     return { data, seq, matchEnded };
   }
 
-  async _guestStartLiveObserver() {
+  _startObserverInitialBufferCountdown() {
+    this._stopObserverInitialBufferCountdown();
+    this._tickObserverInitialBuffer();
+    this._observerBufferTimer = setInterval(() => {
+      if (!this._observerAutoLaunchPending || this.matchRunner?.running) {
+        this._stopObserverInitialBufferCountdown();
+        return;
+      }
+      this._tickObserverInitialBuffer();
+    }, 1000);
+  }
+
+  _stopObserverInitialBufferCountdown() {
+    if (this._observerBufferTimer) {
+      clearInterval(this._observerBufferTimer);
+      this._observerBufferTimer = null;
+    }
+    if (this.observerBufferStatus !== null) {
+      this.observerBufferStatus = null;
+      this._broadcastUi({ type: 'observer_buffer_status', observerBufferStatus: null });
+    }
+  }
+
+  _tickObserverInitialBuffer() {
+    if (!this._observerAutoLaunchPending || !this.guestSpectatorRole || this.matchRunner?.running) return;
+    const snap = this._observerLatestSnapshotMeta;
+    const elapsedSec = this._observerMatchStartedAt
+      ? Math.max(0, Math.floor((Date.now() - this._observerMatchStartedAt) / 1000))
+      : 0;
+    const durationSec = Math.max(snap?.durationSec || 0, elapsedSec);
+    const gate = evaluateInitialGotvBuffer({
+      durationSec,
+      initialBufferSec: this.observerBufferSeconds,
+      matchEnded: Boolean(snap?.matchEnded),
+      forceImmediate: false,
+    });
+
+    this.observerBufferStatus = {
+      buffering: true,
+      bufferedSec: gate.bufferedSec,
+      targetSec: gate.targetSec,
+      remainingSec: gate.remainingSec,
+      hasSnapshot: Boolean(snap && snap.seq > 0),
+      seq: snap?.seq || 0,
+      matchEnded: Boolean(snap?.matchEnded),
+    };
+    this._broadcastUi({ type: 'observer_buffer_status', observerBufferStatus: this.observerBufferStatus });
+
+    // Only spawn Active SC2 once we have BOTH a real snapshot from Host AND >= initialBufferSec accumulated
+    if (gate.readyToLaunch && snap && snap.seq > 0) {
+      this._stopObserverInitialBufferCountdown();
+      this._observerAutoLaunchPending = false;
+      this._guestStartLiveObserver({ forceImmediate: false }).catch((err) => {
+        this._setMatchStatus('error', err.message || 'Failed to launch GOTV Live Observer');
+      });
+    } else if (this.matchStatus.phase === 'preparing') {
+      this._setMatchStatus(
+        'preparing',
+        `Buffering live GOTV stream... ${gate.bufferedSec}s / ${gate.targetSec}s`
+      );
+    }
+  }
+
+  async _guestStartLiveObserver({ forceImmediate = false } = {}) {
     if (this.role !== 'guest' || !this.guestLobbyState) {
       throw new Error('Join a lobby as a Spectator to watch live.');
     }
     if (this.matchRunner?.running) {
       return;
     }
+    this._stopObserverInitialBufferCountdown();
     const config = this.configStore.get();
     const sc2Root = config.sc2Root || detectSC2Root();
     if (!sc2Root) throw new Error('StarCraft II installation not found.');
@@ -1652,9 +1775,9 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
-    this.activeIsSc2Guest = true;
-    this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };
-    this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: true });
+    this.activeIsSc2Guest = false;
+    this.lastUnlockResult = null;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
 
     runner.on('unlock_result', (res) => {
       this.lastUnlockResult = res;

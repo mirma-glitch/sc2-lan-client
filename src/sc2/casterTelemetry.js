@@ -227,32 +227,184 @@ function buildBroadcastTelemetry({ gameLoop = 0, mapName = '', playerMeta = [], 
 }
 
 /**
- * Sends a clean SC2 observer hotkey to a running SC2_x64.exe window (Windows-only, 100% SAC-safe).
- * - 'timeline': Ctrl+Shift+T (collapses SC2 replay timeline scrubber bar)
- * - 'full': Ctrl+W (hides SC2 bottom console for pure 3D viewport + Pro Caster Overlay)
+ * Pure helper computing physical pixel geometry from a Win32 MONITORINFO rcMonitor rect.
+ * Guarantees valid positive dimensions even if monitor coordinates are negative (secondary monitors).
  */
-function sendObserverWindowHotkey(pid, mode = 'timeline') {
-  if (process.platform !== 'win32' || !pid) return Promise.resolve(false);
-  const keySeq = mode === 'full' ? '^w' : '^+t';
+function computeBorderlessRect(rcMonitor) {
+  if (!rcMonitor || typeof rcMonitor !== 'object') {
+    return { left: 0, top: 0, width: 1920, height: 1080 };
+  }
+  const left = Number.isFinite(Number(rcMonitor.left ?? rcMonitor.Left))
+    ? Math.trunc(Number(rcMonitor.left ?? rcMonitor.Left))
+    : 0;
+  const top = Number.isFinite(Number(rcMonitor.top ?? rcMonitor.Top))
+    ? Math.trunc(Number(rcMonitor.top ?? rcMonitor.Top))
+    : 0;
+  const right = Number.isFinite(Number(rcMonitor.right ?? rcMonitor.Right))
+    ? Math.trunc(Number(rcMonitor.right ?? rcMonitor.Right))
+    : left + 1920;
+  const bottom = Number.isFinite(Number(rcMonitor.bottom ?? rcMonitor.Bottom))
+    ? Math.trunc(Number(rcMonitor.bottom ?? rcMonitor.Bottom))
+    : top + 1080;
+  return {
+    left,
+    top,
+    width: Math.max(320, right - left),
+    height: Math.max(240, bottom - top),
+  };
+}
+
+/**
+ * Queries the primary monitor's exact physical pixel rect using Per-Monitor V2 DPI awareness
+ * (with SetProcessDPIAware fallback) so SC2 Observer can be launched with exact native resolution.
+ */
+function getPrimaryMonitorRect() {
+  if (process.platform !== 'win32') {
+    return Promise.resolve(null);
+  }
   const ps = `
-Add-Type -AssemblyName System.Windows.Forms
-$code = 'using System; using System.Runtime.InteropServices; public class Wk { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }'
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public class MonQuery {
+  public const uint MONITOR_DEFAULTTOPRIMARY = 1;
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+  public static void EnableDpiAwareness() {
+    try {
+      if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) { SetProcessDPIAware(); }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
+  }
+}
+"@
 Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
-$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue
-if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
-  [Wk]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-  Start-Sleep -Milliseconds 120
-  [System.Windows.Forms.SendKeys]::SendWait('${keySeq}')
+[MonQuery]::EnableDpiAwareness()
+$pt = New-Object MonQuery+POINT
+$pt.X = 0; $pt.Y = 0
+$mon = [MonQuery]::MonitorFromPoint($pt, [MonQuery]::MONITOR_DEFAULTTOPRIMARY)
+$mi = New-Object MonQuery+MONITORINFO
+$mi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($mi)
+if ([MonQuery]::GetMonitorInfo($mon, [ref]$mi)) {
+  [pscustomobject]@{
+    left = $mi.rcMonitor.Left
+    top = $mi.rcMonitor.Top
+    right = $mi.rcMonitor.Right
+    bottom = $mi.rcMonitor.Bottom
+  } | ConvertTo-Json -Compress
 }
 `;
   return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 6000 }, () => resolve(true));
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000 },
+      (err, stdout) => {
+        const raw = (stdout || '').trim();
+        if (!err && raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            return resolve(computeBorderlessRect(parsed));
+          } catch { /* fall through */ }
+        }
+        resolve(null);
+      }
+    );
   });
 }
 
 /**
- * Seamlessly swaps Standby SC2 window into Active SC2's exact position/size and brings it to front,
- * then minimizes/hides the old Active SC2 window (100% SAC-safe User32 via PowerShell).
+ * Sends a clean SC2 observer hotkey to a running SC2_x64.exe window (Windows-only, 100% SAC-safe).
+ * Ensures the target SC2 window is actually brought to foreground (verified via GetForegroundWindow)
+ * before sending the hotkey, and returns structured status so callers can log/retry.
+ * - 'timeline': Ctrl+Shift+T (collapses SC2 replay timeline scrubber bar)
+ * - 'full': Ctrl+W (hides SC2 bottom console for pure 3D viewport + Pro Caster Overlay)
+ */
+function sendObserverWindowHotkey(pid, mode = 'timeline') {
+  if (process.platform !== 'win32' || !pid) {
+    return Promise.resolve({ ok: false, focused: false, pid: pid || null, mode });
+  }
+  const keySeq = mode === 'full' ? '^w' : '^+t';
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public class Wk {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  public static bool ForceForeground(IntPtr h) {
+    if (IsIconic(h)) ShowWindow(h, 9);
+    SetForegroundWindow(h);
+    if (GetForegroundWindow() == h) return true;
+    IntPtr fg = GetForegroundWindow();
+    uint tmp;
+    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out tmp) : 0;
+    uint curTid = GetCurrentThreadId();
+    uint tgtTid = GetWindowThreadProcessId(h, out tmp);
+    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
+    if (tgtTid != 0 && tgtTid != curTid) AttachThreadInput(curTid, tgtTid, true);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    if (tgtTid != 0 && tgtTid != curTid) AttachThreadInput(curTid, tgtTid, false);
+    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
+    return GetForegroundWindow() == h;
+  }
+}
+"@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue
+$ok = $false
+$focused = $false
+if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+  $h = $p.MainWindowHandle
+  for ($i = 0; $i -lt 4; $i++) {
+    $focused = [Wk]::ForceForeground($h)
+    if ($focused) { break }
+    Start-Sleep -Milliseconds 80
+  }
+  Start-Sleep -Milliseconds 120
+  $focused = ([Wk]::GetForegroundWindow() -eq $h)
+  if ($focused) {
+    [System.Windows.Forms.SendKeys]::SendWait('${keySeq}')
+    $ok = $true
+  }
+}
+[pscustomobject]@{ ok = $ok; focused = $focused; pid = ${Number(pid)}; mode = '${mode}' } | ConvertTo-Json -Compress
+`;
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { encoding: 'utf8', windowsHide: true, timeout: 6000 },
+      (err, stdout) => {
+        const raw = (stdout || '').trim();
+        if (!err && raw) {
+          try {
+            return resolve(JSON.parse(raw));
+          } catch { /* fall through */ }
+        }
+        resolve({ ok: false, focused: false, pid: Number(pid), mode });
+      }
+    );
+  });
+}
+
+/**
+ * Seamlessly swaps Standby SC2 window into Active SC2's exact DPI-aware physical monitor rect
+ * and brings it to front, then minimizes/hides the old Active SC2 window (100% SAC-safe User32).
  */
 function swapObserverWindows(oldPid, newPid) {
   if (process.platform !== 'win32' || !oldPid || !newPid) return Promise.resolve(false);
@@ -261,21 +413,37 @@ $code = @"
 using System;
 using System.Runtime.InteropServices;
 public class WinSwap {
+  public const uint MONITOR_DEFAULTTONEAREST = 2;
+  public const uint SWP_FRAMECHANGED = 0x0020;
+  public const uint SWP_SHOWWINDOW = 0x0040;
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  public static void EnableDpiAwareness() {
+    try {
+      if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) { SetProcessDPIAware(); }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
+  }
 }
 "@
 Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[WinSwap]::EnableDpiAwareness()
 $pOld = Get-Process -Id ${Number(oldPid)} -ErrorAction SilentlyContinue
 $pNew = Get-Process -Id ${Number(newPid)} -ErrorAction SilentlyContinue
 if ($pOld -and $pNew -and $pOld.MainWindowHandle -ne [IntPtr]::Zero -and $pNew.MainWindowHandle -ne [IntPtr]::Zero) {
   $r = New-Object WinSwap+RECT
   [WinSwap]::GetWindowRect($pOld.MainWindowHandle, [ref]$r) | Out-Null
   [WinSwap]::ShowWindow($pNew.MainWindowHandle, 9) | Out-Null
-  [WinSwap]::SetWindowPos($pNew.MainWindowHandle, [IntPtr]::Zero, $r.Left, $r.Top, [Math]::Max(320, $r.Right - $r.Left), [Math]::Max(240, $r.Bottom - $r.Top), 0x0040) | Out-Null
+  [WinSwap]::SetWindowPos($pNew.MainWindowHandle, [IntPtr]::Zero, $r.Left, $r.Top, [Math]::Max(320, $r.Right - $r.Left), [Math]::Max(240, $r.Bottom - $r.Top), [WinSwap]::SWP_FRAMECHANGED -bor [WinSwap]::SWP_SHOWWINDOW) | Out-Null
   [WinSwap]::SetForegroundWindow($pNew.MainWindowHandle) | Out-Null
   [WinSwap]::ShowWindow($pOld.MainWindowHandle, 6) | Out-Null
 }
@@ -286,12 +454,15 @@ if ($pOld -and $pNew -and $pOld.MainWindowHandle -ne [IntPtr]::Zero -and $pNew.M
 }
 
 /**
- * Applies DX11-safe borderless full-monitor styling (WS_POPUP + monitor rect)
- * via Win32 SetWindowLongPtr to a Windowed (displayMode=0) SC2_x64.exe instance.
- * Prevents DX11 "Graphics device is not available" contention when dual-buffering.
+ * Applies DPI-aware, DX11-safe borderless full-monitor styling (WS_POPUP | WS_VISIBLE + physical rcMonitor rect)
+ * via Win32 SetWindowLongPtr + SetWindowPos to a Windowed (displayMode=0) SC2_x64.exe instance.
+ * Calls SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) (with SetProcessDPIAware fallback)
+ * BEFORE querying monitor geometry, and verifies GetWindowRect matches rcMonitor.
  */
 function applyBorderlessPopupWindow(pid) {
-  if (process.platform !== 'win32' || !pid) return Promise.resolve(false);
+  if (process.platform !== 'win32' || !pid) {
+    return Promise.resolve({ ok: false, matched: false, monitorRect: null, windowRect: null });
+  }
   const ps = `
 $code = @"
 using System;
@@ -299,42 +470,89 @@ using System.Runtime.InteropServices;
 public class WinBorderless {
   public const int GWL_STYLE = -16;
   public const long WS_CAPTION = 0x00C00000L;
+  public const long WS_BORDER = 0x00800000L;
+  public const long WS_DLGFRAME = 0x00400000L;
   public const long WS_THICKFRAME = 0x00040000L;
   public const long WS_MINIMIZEBOX = 0x00020000L;
   public const long WS_MAXIMIZEBOX = 0x00010000L;
   public const long WS_SYSMENU = 0x00080000L;
   public const long WS_POPUP = 0x80000000L;
+  public const long WS_VISIBLE = 0x10000000L;
   public const uint MONITOR_DEFAULTTONEAREST = 2;
   public const uint SWP_FRAMECHANGED = 0x0020;
   public const uint SWP_SHOWWINDOW = 0x0040;
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
   [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
   [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
   [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+  public static void EnableDpiAwareness() {
+    try {
+      if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) { SetProcessDPIAware(); }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
+  }
 }
 "@
 Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[WinBorderless]::EnableDpiAwareness()
 $p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue
+$ok = $false
+$matched = $false
+$monObj = $null
+$winObj = $null
 if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
   $h = $p.MainWindowHandle
   $style = [WinBorderless]::GetWindowLongPtr($h, [WinBorderless]::GWL_STYLE).ToInt64()
-  $newStyle = ($style -band (-bnot ([WinBorderless]::WS_CAPTION -bor [WinBorderless]::WS_THICKFRAME -bor [WinBorderless]::WS_MINIMIZEBOX -bor [WinBorderless]::WS_MAXIMIZEBOX -bor [WinBorderless]::WS_SYSMENU))) -bor [WinBorderless]::WS_POPUP
+  $stripMask = [WinBorderless]::WS_CAPTION -bor [WinBorderless]::WS_BORDER -bor [WinBorderless]::WS_DLGFRAME -bor [WinBorderless]::WS_THICKFRAME -bor [WinBorderless]::WS_MINIMIZEBOX -bor [WinBorderless]::WS_MAXIMIZEBOX -bor [WinBorderless]::WS_SYSMENU
+  $newStyle = ($style -band (-bnot $stripMask)) -bor [WinBorderless]::WS_POPUP -bor [WinBorderless]::WS_VISIBLE
   [WinBorderless]::SetWindowLongPtr($h, [WinBorderless]::GWL_STYLE, [IntPtr]$newStyle) | Out-Null
   $mon = [WinBorderless]::MonitorFromWindow($h, [WinBorderless]::MONITOR_DEFAULTTONEAREST)
   $mi = New-Object WinBorderless+MONITORINFO
   $mi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($mi)
   if ([WinBorderless]::GetMonitorInfo($mon, [ref]$mi)) {
+    $l = $mi.rcMonitor.Left
+    $t = $mi.rcMonitor.Top
     $w = [Math]::Max(320, $mi.rcMonitor.Right - $mi.rcMonitor.Left)
     $ht = [Math]::Max(240, $mi.rcMonitor.Bottom - $mi.rcMonitor.Top)
-    [WinBorderless]::SetWindowPos($h, [IntPtr]::Zero, $mi.rcMonitor.Left, $mi.rcMonitor.Top, $w, $ht, [WinBorderless]::SWP_FRAMECHANGED -bor [WinBorderless]::SWP_SHOWWINDOW) | Out-Null
+    $flags = [WinBorderless]::SWP_FRAMECHANGED -bor [WinBorderless]::SWP_SHOWWINDOW
+    [WinBorderless]::SetWindowPos($h, [IntPtr]::Zero, $l, $t, $w, $ht, $flags) | Out-Null
+    $wr = New-Object WinBorderless+RECT
+    [WinBorderless]::GetWindowRect($h, [ref]$wr) | Out-Null
+    if ($wr.Left -ne $l -or $wr.Top -ne $t -or ($wr.Right - $wr.Left) -ne $w -or ($wr.Bottom - $wr.Top) -ne $ht) {
+      Start-Sleep -Milliseconds 100
+      [WinBorderless]::SetWindowPos($h, [IntPtr]::Zero, $l, $t, $w, $ht, $flags) | Out-Null
+      [WinBorderless]::GetWindowRect($h, [ref]$wr) | Out-Null
+    }
+    $ok = $true
+    $matched = ($wr.Left -eq $l -and $wr.Top -eq $t -and ($wr.Right - $wr.Left) -eq $w -and ($wr.Bottom - $wr.Top) -eq $ht)
+    $monObj = @{ left = $l; top = $t; width = $w; height = $ht }
+    $winObj = @{ left = $wr.Left; top = $wr.Top; width = ($wr.Right - $wr.Left); height = ($wr.Bottom - $wr.Top) }
   }
 }
+[pscustomobject]@{ ok = $ok; matched = $matched; monitorRect = $monObj; windowRect = $winObj } | ConvertTo-Json -Compress
 `;
   return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 6000 }, () => resolve(true));
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { encoding: 'utf8', windowsHide: true, timeout: 6000 },
+      (err, stdout) => {
+        const raw = (stdout || '').trim();
+        if (!err && raw) {
+          try {
+            return resolve(JSON.parse(raw));
+          } catch { /* fall through */ }
+        }
+        resolve({ ok: false, matched: false, monitorRect: null, windowRect: null });
+      }
+    );
   });
 }
 
@@ -354,6 +572,8 @@ if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) { [Wm]::ShowWindow($p.MainWi
 module.exports = {
   UNIT_CATALOG,
   buildBroadcastTelemetry,
+  computeBorderlessRect,
+  getPrimaryMonitorRect,
   sendObserverWindowHotkey,
   swapObserverWindows,
   applyBorderlessPopupWindow,

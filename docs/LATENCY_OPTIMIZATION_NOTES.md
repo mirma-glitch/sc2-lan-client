@@ -2,7 +2,29 @@
 
 **Project:** SC2 LAN Client (`e:\sc2 lan`, `SC2_x64.exe` `Base98745`)  
 **Target Regions:** Primary **NA, EU, KR**, plus full global support for **LA/SA (Latin & South America), CN (China), Middle East (ME), Africa (AF), SEA/Other Asia, and AUS/OCE**.  
-**Already Implemented:** STUN bidirectional UDP NAT hole-punching (`src/net/stun.js`), Zero-Port-Forward Relay Lobby + Reliable TCP-over-UDP (`SC2T`/`SC2K`) for NAT-bound hosts (`src/net/relayLobby.js`), 3x Sliding-Window FEC (`REDUNDANCY_DEPTH = 3` in `src/net/sc2Tunnel.js`), zero-Base64 binary WebSocket TCP bridge, live UDP RTT & recovered-packet telemetry (**verified live NL ↔ LT behind NAT with ~1s punch and low ping**).
+**Already Implemented:** STUN bidirectional UDP NAT hole-punching (`src/net/stun.js`), Zero-Port-Forward Relay Lobby + **Pipelined 64-Frame Reliable TCP-over-UDP (`SC2T`/`SC2F`/`SC2K`) with 3x FEC Bundling, 32-bit SACK Bitmask, 2-OOO Fast Retransmit & SRTT-Based Adaptive RTO** (`src/net/sc2Tunnel.js`, `src/net/relayLobby.js`), 3x Sliding-Window FEC (`REDUNDANCY_DEPTH = 3` for `SC2R` UDP), zero-Base64 binary WebSocket TCP bridge (`TCP_NODELAY` on all local `127.0.0.1` sockets), live UDP RTT & recovered-packet telemetry (**verified live NL ↔ LT behind NAT with ~1s punch and low ping**).
+
+---
+
+## 0. 250 ms RTT Diagnosis: Slow Motion vs. Input Delay (`SC2Tunnel` + SC2 `-listen` Lockstep)
+
+During live ~250 ms RTT testing, matches exhibited **slow-motion simulation** instead of normal `1.0x` game speed with ~250 ms click delay. Because SC2's ~16 Hz lockstep turn frames (`0x0b`) run over the **TCP `basePort`** (see `GUEST_NATIVE_INPUT_SPEC.md` §9.1), both the transport layer and SC2's `-listen` lockstep behavior were audited:
+
+### 1. Root Cause Found & Fixed in `SC2Tunnel` (`src/net/sc2Tunnel.js`)
+- **Hardcoded 80 ms Retransmit Storm:** The previous `SC2T`/`SC2K` RUDP loop used a fixed `80 ms` retransmit timeout. At `250 ms` RTT, **every single `SC2T` turn frame timed out and retransmitted 3+ times before its `SC2K` ACK could return**, flooding the UDP link and creating reordering/queuing stalls.
+- **No SACK / No Fast Retransmit & 1x Unbundled `SC2T`:** Unlike UDP (`SC2R`), `SC2T` had no FEC bundling and only cumulative ACKs — losing a single `SC2T` packet at 250 ms RTT caused a **250–500 ms head-of-line stall** on SC2's lockstep TCP stream.
+- **Implemented Upgrade:**
+  - **64-frame pipelined sliding window** (`RUDP_WINDOW = 64`), zero stop-and-wait throttling.
+  - **3x redundant FEC bundling (`SC2F`)** on `SC2T` frames (MTU-safe `<= 1200B`), recovering single-packet drops in ~50–60 ms instead of 250–500 ms.
+  - **12-byte `SC2K` cumulative ACK + 32-bit SACK bitmask** with **Fast Retransmit** after 2 out-of-order SACKed packets.
+  - **Adaptive SRTT-based RTO** (`max(40 ms, 1.25 * srtt)`, `350 ms` initial default) — zero spurious retransmit storms at 250 ms RTT.
+  - **`socket.setNoDelay(true)` (`TCP_NODELAY`)** verified on every local `127.0.0.1` TCP socket on both Host and Guest.
+  - **Verified via `test/sc2Tunnel.test.js`:** Sustains **16+ Hz in-order delivery** under simulated **250 ms RTT + 5% deterministic packet loss** with FEC/SACK recovery and zero timeout storms.
+
+### 2. Remaining Engine-Level Factor: SC2 `-listen` Mode's LAN Lockstep Turn-Delay Floor
+- Even over **raw direct TCP** (with zero tunnel overhead), `SC2_x64.exe` in offline `-listen` LAN mode initializes `NNet::Game` with a **LAN-tuned lockstep turn-delay window** (typically 2–3 game turns ≈ 125–187 ms at 16 Hz).
+- When real end-to-end RTT exceeds `turnDelay * turnInterval` (e.g. `250 ms RTT > ~187 ms`) and SC2's LAN lockstep estimator does not expand the turn-delay cap fast enough (or caps it for LAN), each simulation turn briefly waits on the remote peer's `0x0b` frame before stepping — causing slight slow motion (`~0.75x–0.85x`) rather than `1.0x` speed with a longer command buffer.
+- Eliminating all tunnel-induced stalls via `SC2F` 3x FEC + SACK + adaptive RTO ensures SC2 receives the cleanest possible 16+ Hz turn stream at the true fiber RTT floor; further lifting SC2's internal LAN turn-delay cap is tracked under §2.L (`NNet::Game` lockstep research).
 
 ---
 

@@ -73,6 +73,7 @@
             <span id="match-status-text">Ready</span>
             <span id="match-unlock-badge" class="mini-tag syncing hidden">UNLOCK PENDING</span>
             <button id="btn-reapply-unlock" class="btn btn-secondary btn-xs hidden" title="Manually re-apply Guest native 3D input unlock">Re-apply Unlock</button>
+            <button id="btn-match-copy-unlock-log" class="btn btn-ghost btn-xs" title="Copy data/guest-unlock.log to clipboard for troubleshooting">Copy Unlock Log</button>
             <button id="btn-stop-sc2" class="btn btn-danger btn-xs">Stop SC2</button>
           </div>
         </div>
@@ -197,6 +198,7 @@
                     <div id="room-global-publish-pill" class="pill pill-warn hidden" style="display:inline-block;margin-top:6px;">Checking Global Browser listing...</div>
                   </div>
                   <div class="room-header-actions">
+                    <button id="btn-copy-unlock-log" class="btn btn-ghost btn-sm" title="Copy data/guest-unlock.log to clipboard">Copy Unlock Log</button>
                     <button id="btn-copy-addr" class="btn btn-ghost btn-sm">Copy Join Address</button>
                     <button id="btn-leave-room" class="btn btn-danger btn-sm">Leave Lobby</button>
                   </div>
@@ -233,15 +235,16 @@
                   </div>
                   <div id="gotv-controls" class="gotv-controls">
                     <button id="btn-gotv-watch" class="btn btn-primary btn-sm hidden">Watch Live in SC2</button>
+                    <button id="btn-gotv-watch-now" class="btn btn-secondary btn-sm hidden" title="Skip initial buffer and launch immediately (may reload in ~10s chunks)">Watch Immediately (10s chunks)</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="0">Pause</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="1">1x</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="2">2x</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="4">4x</button>
                     <button id="btn-gotv-sync" class="btn btn-secondary btn-sm">Sync Live</button>
                     <select id="gotv-buffer-select" title="GOTV playback buffer behind live" style="padding:4px 8px;font-size:12px;">
-                      <option value="15">Buffer: 15s</option>
-                      <option value="30" selected>Buffer: 30s</option>
-                      <option value="45">Buffer: 45s</option>
+                      <option value="20">Buffer: 20s</option>
+                      <option value="35" selected>Buffer: 35s</option>
+                      <option value="50">Buffer: 50s</option>
                     </select>
                     <select id="gotv-follow-select" class="hidden" title="Lock your 3D camera to follow an Observer" style="padding:4px 8px;font-size:12px;">
                       <option value="">Camera: Free</option>

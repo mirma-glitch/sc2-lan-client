@@ -14,8 +14,10 @@ const {
   decodeResponse,
 } = require('../src/proto/sc2proto');
 const { LobbyHost } = require('../src/net/lobbyHost');
-const { buildBroadcastTelemetry } = require('../src/sc2/casterTelemetry');
+const { buildBroadcastTelemetry, computeBorderlessRect } = require('../src/sc2/casterTelemetry');
 const {
+  evaluateInitialGotvBuffer,
+  buildObserverLaunchArgs,
   evaluateGotvBufferPolicy,
   shouldPollObserverRaw,
 } = require('../src/sc2/launcher');
@@ -291,9 +293,37 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
   }
 });
 
-test('GOTV buffer policy does NOT reload on new 10s snapshots while Active has buffer remaining', () => {
+test('GOTV initial buffer hold: does NOT launch on 6s snapshot, waits for initialBufferSec (20s/35s/50s)', () => {
+  // 6s snapshot with default 35s buffer -> MUST HOLD
+  const at6s = evaluateInitialGotvBuffer({ durationSec: 6, initialBufferSec: 35 });
+  assert.equal(at6s.readyToLaunch, false);
+  assert.equal(at6s.bufferedSec, 6);
+  assert.equal(at6s.targetSec, 35);
+  assert.equal(at6s.remainingSec, 29);
+
+  // 26s snapshot with 35s buffer -> STILL HOLDS
+  const at26s = evaluateInitialGotvBuffer({ durationSec: 26, initialBufferSec: 35 });
+  assert.equal(at26s.readyToLaunch, false);
+  assert.equal(at26s.remainingSec, 9);
+
+  // 35s snapshot with 35s buffer -> READY TO LAUNCH (full 35s+ runway from 0:00)
+  const at35s = evaluateInitialGotvBuffer({ durationSec: 35, initialBufferSec: 35 });
+  assert.equal(at35s.readyToLaunch, true);
+  assert.equal(at35s.remainingSec, 0);
+
+  // Respects user-selected 20s and 50s buffer options
+  assert.equal(evaluateInitialGotvBuffer({ durationSec: 20, initialBufferSec: 20 }).readyToLaunch, true);
+  assert.equal(evaluateInitialGotvBuffer({ durationSec: 40, initialBufferSec: 50 }).readyToLaunch, false);
+  assert.equal(evaluateInitialGotvBuffer({ durationSec: 50, initialBufferSec: 50 }).readyToLaunch, true);
+
+  // Override button (forceImmediate) or matchEnded bypasses initial hold
+  assert.equal(evaluateInitialGotvBuffer({ durationSec: 6, initialBufferSec: 35, forceImmediate: true }).readyToLaunch, true);
+  assert.equal(evaluateInitialGotvBuffer({ durationSec: 6, initialBufferSec: 35, matchEnded: true }).readyToLaunch, true);
+});
+
+test('GOTV buffer policy uses max(15s, 1.5*catchup) preload threshold and >=25s runway for single-SC2 fallback', () => {
   // Active is at loop 1300 (~58s), snapshot has 2000 loops (~89s) -> ~31.25s remaining buffer!
-  // New snapshot #9 arrives -> must NOT trigger reload or preload while remainingBufferMs >= max(12s, 1.5 * lastCatchupMs).
+  // New snapshot #9 arrives -> must NOT trigger reload or preload while remainingBufferMs >= max(15s, 1.5 * lastCatchupMs).
   const pPlenty = evaluateGotvBufferPolicy({
     currentLoop: 1300,
     snapshotLoops: 2000,
@@ -301,20 +331,22 @@ test('GOTV buffer policy does NOT reload on new 10s snapshots while Active has b
     latestKnownSeq: 9,
     lastCatchupMs: 1500,
     pendingJumpLive: false,
+    canDualBuffer: true,
   });
   assert.equal(pPlenty.hasNewer, true);
-  assert.equal(pPlenty.reloadThresholdMs, 12000);
+  assert.equal(pPlenty.reloadThresholdMs, 15000);
   assert.ok(pPlenty.remainingBufferMs > 30000);
   assert.equal(pPlenty.shouldReloadOrPreload, false);
 
-  // Buffer drops to ~10s remaining (224 loops) with newer snapshot -> MUST trigger preload/reload
+  // Buffer drops to ~13s remaining (291 loops) with newer snapshot -> MUST trigger Standby preload (< 15s)
   const pLow = evaluateGotvBufferPolicy({
-    currentLoop: 1776,
+    currentLoop: 1709,
     snapshotLoops: 2000,
     loadedSeq: 8,
     latestKnownSeq: 9,
     lastCatchupMs: 1500,
     pendingJumpLive: false,
+    canDualBuffer: true,
   });
   assert.equal(pLow.shouldReloadOrPreload, true);
 
@@ -326,9 +358,37 @@ test('GOTV buffer policy does NOT reload on new 10s snapshots while Active has b
     latestKnownSeq: 9,
     lastCatchupMs: 12000,
     pendingJumpLive: false,
+    canDualBuffer: true,
   });
   assert.equal(pSlowCatchup.reloadThresholdMs, 18000);
   assert.equal(pSlowCatchup.shouldReloadOrPreload, true);
+
+  // Single-SC2 fallback: MUST wait for >= 25s of new runway rather than reloading every 10s!
+  const pSingleTooShort = evaluateGotvBufferPolicy({
+    currentLoop: 784, // 35s
+    snapshotLoops: 790, // near EOF
+    loadedSeq: 4,
+    latestKnownSeq: 5,
+    latestKnownDurationSec: 45, // only 10s of new runway (< 25s)
+    lastCatchupMs: 1000,
+    canDualBuffer: false,
+  });
+  assert.equal(pSingleTooShort.singleSc2HasEnoughRunway, false);
+  assert.equal(pSingleTooShort.shouldReloadOrPreload, false);
+  assert.equal(pSingleTooShort.shouldWaitForUpdate, true);
+
+  // Single-SC2 fallback once snapshot has >= 25s of new runway (35s -> 65s = 30s runway) -> reloads cleanly
+  const pSingleReady = evaluateGotvBufferPolicy({
+    currentLoop: 784, // 35s
+    snapshotLoops: 790,
+    loadedSeq: 4,
+    latestKnownSeq: 7,
+    latestKnownDurationSec: 65, // 30s of new runway (>= 25s)
+    lastCatchupMs: 1000,
+    canDualBuffer: false,
+  });
+  assert.equal(pSingleReady.singleSc2HasEnoughRunway, true);
+  assert.equal(pSingleReady.shouldReloadOrPreload, true);
 
   // Manual Sync Live always triggers reload immediately
   const pSync = evaluateGotvBufferPolicy({
@@ -338,8 +398,46 @@ test('GOTV buffer policy does NOT reload on new 10s snapshots while Active has b
     latestKnownSeq: 8,
     lastCatchupMs: 1000,
     pendingJumpLive: true,
+    canDualBuffer: false,
   });
   assert.equal(pSync.shouldReloadOrPreload, true);
+});
+
+test('DPI borderless rect calculation and Observer launch args match physical monitor resolution', () => {
+  // Primary 1440p monitor (e.g. at 125% DPI scaling, physical rcMonitor is 2560x1440)
+  const rect1440 = computeBorderlessRect({ left: 0, top: 0, right: 2560, bottom: 1440 });
+  assert.deepEqual(rect1440, { left: 0, top: 0, width: 2560, height: 1440 });
+
+  // Secondary monitor positioned to the left of primary (negative X origin)
+  const rectLeft = computeBorderlessRect({ Left: -1920, Top: 0, Right: 0, Bottom: 1080 });
+  assert.deepEqual(rectLeft, { left: -1920, top: 0, width: 1920, height: 1080 });
+
+  // Borderless observer launch args pass explicit -displaymode 0 -width W -height H -windowwidth W -windowheight H
+  const args = buildObserverLaunchArgs({
+    wsPort: 5055,
+    monitorRect: rect1440,
+    config: { windowWidth: 1280, windowHeight: 720 },
+    wantBorderlessPopup: true,
+  });
+  assert.deepEqual(args, [
+    '-listen', '127.0.0.1',
+    '-port', '5055',
+    '-displaymode', '0',
+    '-width', '2560',
+    '-height', '1440',
+    '-windowwidth', '2560',
+    '-windowheight', '1440',
+  ]);
+
+  // Windowed observer mode falls back to configured windowWidth/windowHeight
+  const winArgs = buildObserverLaunchArgs({
+    wsPort: 5056,
+    monitorRect: rect1440,
+    config: { windowWidth: 1600, windowHeight: 900 },
+    wantBorderlessPopup: false,
+  });
+  assert.equal(winArgs[winArgs.indexOf('-width') + 1], '1600');
+  assert.equal(winArgs[winArgs.indexOf('-height') + 1], '900');
 });
 
 test('Observer raw telemetry polling is strictly 0 Hz when no /caster-hud or camera follower is active', () => {

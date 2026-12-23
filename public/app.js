@@ -9,6 +9,8 @@ const state = {
   lastUnlockResult: null,
   activeIsSc2Guest: false,
   globalPublishStatus: null,
+  observerBufferStatus: null,
+  observerBufferSeconds: 35,
   observerProgress: null,
   activeView: 'lobbies',
   mapFilter: '',
@@ -98,6 +100,8 @@ function connectWs() {
       state.lastUnlockResult = msg.lastUnlockResult || null;
       state.activeIsSc2Guest = Boolean(msg.activeIsSc2Guest);
       state.globalPublishStatus = msg.globalPublishStatus || null;
+      state.observerBufferStatus = msg.observerBufferStatus || null;
+      if (msg.observerBufferSeconds) state.observerBufferSeconds = msg.observerBufferSeconds;
       state.observerProgress = msg.observerProgress || null;
       renderAll();
     } else if (msg.type === 'lan_lobbies') {
@@ -129,6 +133,9 @@ function connectWs() {
     } else if (msg.type === 'match_status') {
       state.matchStatus = msg.matchStatus;
       renderMatchStatus();
+    } else if (msg.type === 'observer_buffer_status') {
+      state.observerBufferStatus = msg.observerBufferStatus || null;
+      renderGotvBar();
     } else if (msg.type === 'observer_progress') {
       state.observerProgress = msg.observerProgress || null;
       renderGotvBar();
@@ -187,6 +194,41 @@ function renderSidebarAndHeader() {
     pill.textContent = 'SC2 Not Found — Set Folder';
     pill.className = 'pill pill-danger';
     pill.title = 'StarCraft II installation not found — click to select folder in Settings';
+  }
+}
+
+function formatSacStatusPillHtml(slot) {
+  const sac = String(slot.sacState || 'unknown').toLowerCase();
+  const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+  const signedTxt = slot.helperSigned ? 'Signed' : 'Unsigned';
+  const detail = `Windows Smart App Control: ${sac.toUpperCase()} | Helper probe: ${hs} | Binary: ${signedTxt}`;
+  if (sac === 'off') {
+    return `<span class="mini-tag ready" title="${escapeHtml(detail)}">SAC: OFF</span>`;
+  }
+  if (sac === 'on') {
+    return `<span class="mini-tag sac-blocked" title="${escapeHtml(detail)}">SAC: ON</span>`;
+  }
+  if (sac === 'eval') {
+    return `<span class="mini-tag syncing" title="${escapeHtml(detail)}">SAC: EVAL</span>`;
+  }
+  return `<span class="mini-tag" title="${escapeHtml(detail)}">SAC: UNKNOWN</span>`;
+}
+
+async function copyUnlockLogToClipboard() {
+  try {
+    const res = await api('/api/unlock-log');
+    if (!res.exists || !res.content) {
+      toast('data/guest-unlock.log is empty (no Guest unlock runs recorded yet)', 'warn');
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(res.content);
+      toast(`Copied guest-unlock.log (${res.lineCount} entries) to clipboard!`);
+    } else {
+      window.prompt('Copy guest-unlock.log:', res.content);
+    }
+  } catch (err) {
+    toast(err.message || 'Failed to read unlock log', 'error');
   }
 }
 
@@ -567,11 +609,14 @@ function renderRoom() {
         }
       }
       if (slot.type === 'human' && slot.peerId) {
+        badges.push(formatSacStatusPillHtml(slot));
         const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
-        if (hs === 'ok') badges.push('<span class="mini-tag ready" title="Pre-game helper probe passed (--probe)">HELPER OK</span>');
-        else if (hs === 'blocked_sac') badges.push('<span class="mini-tag sac-blocked">SAC BLOCKED</span>');
-        else if (hs === 'blocked_other') badges.push('<span class="mini-tag sac-blocked">HELPER BLOCKED</span>');
-        else badges.push('<span class="mini-tag syncing">PROBING...</span>');
+        const sacLabel = String(slot.sacState || 'unknown').toUpperCase();
+        const helperTooltip = `sacState=${sacLabel} | helperState=${hs} | signed=${slot.helperSigned ? 'yes' : 'no'}`;
+        if (hs === 'ok') badges.push(`<span class="mini-tag ready" title="${escapeHtml(helperTooltip)}">HELPER OK</span>`);
+        else if (hs === 'blocked_sac') badges.push(`<span class="mini-tag sac-blocked" title="${escapeHtml(helperTooltip)}">SAC BLOCKED</span>`);
+        else if (hs === 'blocked_other') badges.push(`<span class="mini-tag sac-blocked" title="${escapeHtml(helperTooltip)}">HELPER BLOCKED</span>`);
+        else badges.push(`<span class="mini-tag syncing" title="${escapeHtml(helperTooltip)}">PROBING...</span>`);
 
         // Live in-game unlock badge for the SC2 Guest slot (visible to BOTH Host and Guest)
         const isSc2GuestSlot = humanCount >= 2 && slot.peerId === lobby.sc2MatchGuestPeerId;
@@ -1032,6 +1077,9 @@ document.getElementById('btn-test-relay')?.addEventListener('click', async () =>
   }
 });
 
+document.getElementById('btn-copy-unlock-log')?.addEventListener('click', copyUnlockLogToClipboard);
+document.getElementById('btn-match-copy-unlock-log')?.addEventListener('click', copyUnlockLogToClipboard);
+
 document.getElementById('btn-copy-addr').addEventListener('click', () => {
   if (!state.room?.state) return;
   const addr = `${state.room.state.hostIp}:${state.room.state.lobbyPort}`;
@@ -1258,9 +1306,10 @@ function renderGotvBar() {
   }
 
   const isSpectator = Boolean(state.room?.mySpectatorRole);
-  const liveObs = lobby.liveObserver || { active: false, seq: 0, matchEnded: false };
+  const liveObs = lobby.liveObserver || { active: false, seq: 0, matchEnded: false, durationSec: 0 };
   const prog = state.observerProgress;
-  const showForSpectator = isSpectator && (lobby.status === 'in_game' || liveObs.active || Boolean(prog));
+  const bufStat = state.observerBufferStatus;
+  const showForSpectator = isSpectator && (lobby.status === 'in_game' || liveObs.active || Boolean(prog) || Boolean(bufStat?.buffering));
   const showForHostOrPlayer = !isSpectator && liveObs.active && (lobby.spectators || []).length > 0;
 
   if (!showForSpectator && !showForHostOrPlayer) {
@@ -1273,6 +1322,7 @@ function renderGotvBar() {
   const statusEl = document.getElementById('gotv-status');
   const controlsEl = document.getElementById('gotv-controls');
   const watchBtn = document.getElementById('btn-gotv-watch');
+  const watchNowBtn = document.getElementById('btn-gotv-watch-now');
   const syncBtn = document.getElementById('btn-gotv-sync');
   const bufSel = document.getElementById('gotv-buffer-select');
   const hideBarBtn = document.getElementById('btn-gotv-hide-bar');
@@ -1294,6 +1344,7 @@ function renderGotvBar() {
   if (casterHudBtn) casterHudBtn.classList.remove('hidden');
   if (prog) {
     if (watchBtn) watchBtn.classList.add('hidden');
+    if (watchNowBtn) watchNowBtn.classList.add('hidden');
     if (syncBtn) syncBtn.classList.remove('hidden');
     if (bufSel) {
       bufSel.classList.remove('hidden');
@@ -1342,18 +1393,32 @@ function renderGotvBar() {
   } else {
     speedBtns.forEach((b) => b.classList.add('hidden'));
     if (syncBtn) syncBtn.classList.add('hidden');
-    if (bufSel) bufSel.classList.add('hidden');
     if (hideBarBtn) hideBarBtn.classList.add('hidden');
     if (pure3dBtn) pure3dBtn.classList.add('hidden');
     if (followSel) followSel.classList.add('hidden');
-    if (liveObs.active) {
+    if (bufSel) {
+      bufSel.classList.remove('hidden');
+      bufSel.value = String(bufStat?.targetSec || state.observerBufferSeconds || 35);
+    }
+    if (bufStat?.buffering) {
+      if (pill) pill.textContent = 'BUFFERING GOTV';
+      if (statusEl) {
+        statusEl.textContent = `Buffering live GOTV stream... ${bufStat.bufferedSec}s / ${bufStat.targetSec}s`;
+      }
+      if (watchBtn) watchBtn.classList.add('hidden');
+      if (watchNowBtn) {
+        watchNowBtn.classList.toggle('hidden', !bufStat.hasSnapshot && !liveObs.active);
+      }
+    } else if (liveObs.active) {
       if (pill) pill.textContent = liveObs.matchEnded ? 'GOTV READY' : 'GOTV LIVE';
       if (statusEl) statusEl.textContent = `Live stream ready (Snapshot #${liveObs.seq}) — click to open in SC2`;
       if (watchBtn) watchBtn.classList.remove('hidden');
+      if (watchNowBtn) watchNowBtn.classList.add('hidden');
     } else {
       if (pill) pill.textContent = 'GOTV STARTING';
-      if (statusEl) statusEl.textContent = 'Match in progress — waiting for first live snapshot (~4s)...';
+      if (statusEl) statusEl.textContent = `Buffering live GOTV stream... 0s / ${state.observerBufferSeconds || 35}s`;
       if (watchBtn) watchBtn.classList.add('hidden');
+      if (watchNowBtn) watchNowBtn.classList.add('hidden');
     }
   }
 }
@@ -1371,6 +1436,19 @@ document.getElementById('btn-gotv-watch')?.addEventListener('click', async () =>
   }
 });
 
+document.getElementById('btn-gotv-watch-now')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-gotv-watch-now');
+  btn.disabled = true;
+  try {
+    await api('/api/observer/watch', { immediate: true });
+    toast('Launching SC2 GOTV immediately (10s chunk mode)...');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => {
   try {
     await api('/api/observer/control', { action: 'jump_live' });
@@ -1381,7 +1459,8 @@ document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => 
 });
 
 document.getElementById('gotv-buffer-select')?.addEventListener('change', async (e) => {
-  const sec = Number(e.target.value) || 30;
+  const sec = Number(e.target.value) || 35;
+  state.observerBufferSeconds = sec;
   try {
     await api('/api/observer/control', { action: 'buffer', bufferSeconds: sec });
     toast(`GOTV buffer set to ${sec}s`);

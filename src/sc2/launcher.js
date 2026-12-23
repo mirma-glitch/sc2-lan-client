@@ -11,6 +11,7 @@ const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload }
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 const {
   buildBroadcastTelemetry,
+  getPrimaryMonitorRect,
   sendObserverWindowHotkey,
   swapObserverWindows,
   applyBorderlessPopupWindow,
@@ -18,32 +19,101 @@ const {
 } = require('./casterTelemetry');
 
 const LOOPS_PER_SEC = 22.4; // SC2 Faster speed
-const DEFAULT_GOTV_BUFFER_SECONDS = 30;
+const DEFAULT_GOTV_BUFFER_SECONDS = 35;
+const GOTV_BUFFER_OPTIONS = [20, 35, 50];
+const MIN_PRELOAD_THRESHOLD_MS = 15000;
+const SINGLE_SC2_MIN_NEW_RUNWAY_SEC = 25;
+const HOTKEY_MIN_STEPPED_LOOPS = 20;
 const TELEMETRY_POLL_INTERVAL_MS = 600; // ~1.67 Hz (1-2 Hz) ONLY when /caster-hud is connected
 const CAMERA_POLL_INTERVAL_MS = 280; // ~3.57 Hz (3-4 Hz) ONLY when another Spectator is following
 
 /**
+ * Pure initial GOTV buffer gate:
+ * Holds spawning Active SC2 until the match has accumulated at least `initialBufferSec`
+ * (default 35s, matching user's 20s / 35s / 50s selection) of replay duration — unless
+ * the match already ended or the user explicitly clicked "Watch Immediately".
+ */
+function evaluateInitialGotvBuffer({
+  durationSec = 0,
+  initialBufferSec = DEFAULT_GOTV_BUFFER_SECONDS,
+  matchEnded = false,
+  forceImmediate = false,
+} = {}) {
+  const targetSec = GOTV_BUFFER_OPTIONS.includes(Number(initialBufferSec))
+    ? Number(initialBufferSec)
+    : DEFAULT_GOTV_BUFFER_SECONDS;
+  const bufferedSec = Math.max(0, Math.floor(Number(durationSec) || 0));
+  const readyToLaunch = Boolean(forceImmediate || matchEnded || bufferedSec >= targetSec);
+  return {
+    readyToLaunch,
+    bufferedSec,
+    targetSec,
+    remainingSec: Math.max(0, targetSec - bufferedSec),
+  };
+}
+
+/**
+ * Pure helper building SC2_x64.exe launch arguments for Observer instances.
+ * Uses explicit physical monitor resolution (-width / -height / -windowwidth / -windowheight
+ * with -displaymode 0) so SC2's DX11 backbuffer matches the exact monitor rect without cropping.
+ */
+function buildObserverLaunchArgs({ wsPort, monitorRect = null, config = {}, wantBorderlessPopup = true } = {}) {
+  const width = wantBorderlessPopup && monitorRect?.width >= 320
+    ? monitorRect.width
+    : (config.windowWidth || 1280);
+  const height = wantBorderlessPopup && monitorRect?.height >= 240
+    ? monitorRect.height
+    : (config.windowHeight || 720);
+  return [
+    '-listen', '127.0.0.1',
+    '-port', String(wsPort),
+    '-displaymode', '0',
+    '-width', String(width),
+    '-height', String(height),
+    '-windowwidth', String(width),
+    '-windowheight', String(height),
+  ];
+}
+
+/**
  * Pure GOTV buffer policy deciding when to preload/reload a newer snapshot.
- * Never triggers a reload just because a new 10s snapshot arrived while Active
- * still has >= max(12s, 1.5 * lastCatchupMs) of buffered loops remaining.
+ * - Starts Standby preload when Active has < max(15s, 1.5 * lastCatchupMs) remaining.
+ * - In single-SC2 fallback (!canDualBuffer), requires >= 25s of new runway before reloading
+ *   so single-SC2 never falls into a 10-second reload loop (unless matchEnded or Jump Live).
  */
 function evaluateGotvBufferPolicy({
   currentLoop = 0,
   snapshotLoops = 0,
   loadedSeq = 0,
   latestKnownSeq = 0,
+  latestKnownDurationSec = null,
   lastCatchupMs = 0,
   pendingJumpLive = false,
   matchEnded = false,
+  canDualBuffer = true,
 } = {}) {
   const hasNewer = latestKnownSeq > loadedSeq;
   const remainingLoops = snapshotLoops > 0 ? Math.max(0, snapshotLoops - currentLoop) : 0;
   const remainingBufferMs = (remainingLoops / LOOPS_PER_SEC) * 1000;
-  const reloadThresholdMs = Math.max(12000, Math.round(1.5 * Math.max(0, lastCatchupMs || 0)));
+  const reloadThresholdMs = Math.max(MIN_PRELOAD_THRESHOLD_MS, Math.round(1.5 * Math.max(0, lastCatchupMs || 0)));
   const atSnapshotEnd = snapshotLoops > 0 && currentLoop >= snapshotLoops - 6;
+
+  // In single-SC2 fallback, ensure the newer snapshot adds >= 25s of new runway beyond currentLoop
+  const currentSec = currentLoop / LOOPS_PER_SEC;
+  const estimatedNewRunwaySec = typeof latestKnownDurationSec === 'number' && latestKnownDurationSec > 0
+    ? Math.max(0, latestKnownDurationSec - currentSec)
+    : null;
+  const singleSc2HasEnoughRunway = Boolean(
+    canDualBuffer ||
+    matchEnded ||
+    pendingJumpLive ||
+    estimatedNewRunwaySec === null ||
+    estimatedNewRunwaySec >= SINGLE_SC2_MIN_NEW_RUNWAY_SEC
+  );
+
   const shouldReloadOrPreload = Boolean(
     pendingJumpLive ||
-    (hasNewer && (atSnapshotEnd || remainingBufferMs < reloadThresholdMs))
+    (hasNewer && singleSc2HasEnoughRunway && (atSnapshotEnd || remainingBufferMs < reloadThresholdMs))
   );
   return {
     hasNewer,
@@ -51,8 +121,10 @@ function evaluateGotvBufferPolicy({
     remainingBufferMs,
     reloadThresholdMs,
     atSnapshotEnd,
+    estimatedNewRunwaySec,
+    singleSc2HasEnoughRunway,
     shouldReloadOrPreload,
-    shouldWaitForUpdate: Boolean(atSnapshotEnd && !hasNewer && !matchEnded),
+    shouldWaitForUpdate: Boolean(atSnapshotEnd && (!hasNewer || !singleSc2HasEnoughRunway) && !matchEnded),
   };
 }
 
@@ -517,17 +589,17 @@ class SC2MatchRunner extends EventEmitter {
       // non-fatal
     }
 
-    // Always launch Observer SC2 in displayMode 0 (Windowed) to prevent DX11
-    // "Graphics device is not available" contention during dual-buffering;
-    // borderless full-monitor styling (WS_POPUP + monitor rect) is applied after in_replay.
+    // Always launch Observer SC2 in displayMode 0 (Windowed) with exact physical monitor resolution
+    // to prevent DX11 "Graphics device is not available" contention AND prevent viewport cropping;
+    // borderless full-monitor styling (WS_POPUP | WS_VISIBLE + rcMonitor) is applied once in_replay renders.
     const wantBorderlessPopup = (this.config.displayMode ?? 2) !== 0;
-    const args = [
-      '-listen', '127.0.0.1',
-      '-port', String(wsPort),
-      '-displayMode', '0',
-      '-windowwidth', String(this.config.windowWidth || 1280),
-      '-windowheight', String(this.config.windowHeight || 720),
-    ];
+    const monitorRect = wantBorderlessPopup ? await getPrimaryMonitorRect().catch(() => null) : null;
+    const args = buildObserverLaunchArgs({
+      wsPort,
+      monitorRect,
+      config: this.config,
+      wantBorderlessPopup,
+    });
 
     this.emit('status', { phase: 'spawning', message: `Launching SC2 Live Observer...` });
 
@@ -569,7 +641,7 @@ class SC2MatchRunner extends EventEmitter {
       message: `Loading live stream on ${mapName} (Base ${pingResp.ping?.baseBuild || '?'})...`,
     });
 
-    const safeBufferSec = [15, 30, 45].includes(Number(bufferSeconds))
+    const safeBufferSec = GOTV_BUFFER_OPTIONS.includes(Number(bufferSeconds))
       ? Number(bufferSeconds)
       : DEFAULT_GOTV_BUFFER_SECONDS;
 
@@ -577,6 +649,7 @@ class SC2MatchRunner extends EventEmitter {
       mapName,
       loadedSeq: initialSeq,
       latestKnownSeq: initialSeq,
+      latestKnownDurationSec: null,
       matchEnded: Boolean(initialMatchEnded),
       currentLoop: 0,
       snapshotLoops: 0,
@@ -590,9 +663,12 @@ class SC2MatchRunner extends EventEmitter {
       seamlessDualBuffer: Boolean(seamlessDualBuffer),
       standbyFailed: false,
       wantBorderlessPopup,
+      monitorRect,
       hideReplayControls: hideReplayControls || 'timeline',
       desiredReplayBarHidden: hideReplayControls === 'timeline' || hideReplayControls === 'full',
       desiredPure3dActive: hideReplayControls === 'full',
+      steppedLoopsSinceLoad: 0,
+      initialUiAppliedForPid: null,
       playerMeta: Array.isArray(playerMeta) ? playerMeta : [],
       casterHudActive: Boolean(casterHudActive),
       cameraFollowersActive: Boolean(cameraFollowersActive),
@@ -602,7 +678,7 @@ class SC2MatchRunner extends EventEmitter {
       pendingFollowCamera: null,
       lastAppliedFollowCamera: null,
       standbyPreloading: false,
-      standbyReady: null, // { seq, snapshotLoops, handoffLoop, matchEnded }
+      standbyReady: null, // { seq, snapshotLoops, handoffLoop, targetSwapLoop, catchupMs, matchEnded }
       lastTickNs: process.hrtime.bigint(),
       loopAccumulator: 0,
       lastEmitAt: 0,
@@ -610,14 +686,19 @@ class SC2MatchRunner extends EventEmitter {
       lastCameraPollAt: 0,
     };
 
-    // If joining mid-match, start at target buffer behind live rather than loop 0
+    // Start at 0:00 for initial buffered launches (>=35s replay gives full 35s+ runway);
+    // only fast-forward if joining well into an already-running match (> buffer + 15s).
     let initialTargetLoop = 0;
     try {
       const info = await this.client.replayInfo({ replayData: initialReplayData });
       const totalLoops = info.replayInfo?.gameDurationLoops || 0;
       const bufLoops = Math.round(safeBufferSec * LOOPS_PER_SEC);
-      if (totalLoops > bufLoops) {
+      const midMatchThreshold = Math.round((safeBufferSec + 15) * LOOPS_PER_SEC);
+      if (totalLoops > midMatchThreshold) {
         initialTargetLoop = totalLoops - bufLoops;
+      }
+      if (totalLoops > 0) {
+        this._observerState.latestKnownDurationSec = totalLoops / LOOPS_PER_SEC;
       }
     } catch { /* non-fatal */ }
 
@@ -634,16 +715,14 @@ class SC2MatchRunner extends EventEmitter {
       }
     } catch { /* non-fatal */ }
 
-    // Apply borderless WS_POPUP styling and per-PID hotkey state once Active is in_replay
-    if (this.proc?.pid) {
+    // Apply DPI-aware borderless window styling once Active is in_replay (hotkeys wait for first >=20 stepped loops!)
+    if (this.proc?.pid && wantBorderlessPopup) {
       const activePid = this.proc.pid;
-      setTimeout(() => {
-        if (!this.running || this._endedEmitted || this.proc?.pid !== activePid) return;
-        const prep = wantBorderlessPopup
-          ? applyBorderlessPopupWindow(activePid).catch(() => {})
-          : Promise.resolve();
-        prep.then(() => this._syncHotkeysForPid(activePid)).catch(() => {});
-      }, 900);
+      applyBorderlessPopupWindow(activePid)
+        .then((res) => {
+          console.log(`[GOTV Window] Active PID=${activePid} borderless ok=${res?.ok} matched=${res?.matched} monitor=${JSON.stringify(res?.monitorRect)} win=${JSON.stringify(res?.windowRect)}`);
+        })
+        .catch(() => {});
     }
 
     // Strictly serialize spawning: ONLY spawn Standby Instance B AFTER Active Instance A
@@ -652,6 +731,7 @@ class SC2MatchRunner extends EventEmitter {
       this._spawnStandbyObserver(exePath, supportDir).catch(() => {
         if (this._observerState) {
           this._observerState.standbyFailed = true;
+          console.log('[GOTV Swap] swapSuccess=false fallbackReason=standby_spawn_failed');
         }
       });
     }
@@ -665,7 +745,7 @@ class SC2MatchRunner extends EventEmitter {
     return { mode: 'live_observer', seq: initialSeq };
   }
 
-  async _syncHotkeysForPid(pid) {
+  async _syncHotkeysForPid(pid, { retryIfUnfocused = true } = {}) {
     const st = this._observerState;
     if (!st || !pid) return;
     let tracked = this._pidHotkeyState.get(pid);
@@ -673,26 +753,42 @@ class SC2MatchRunner extends EventEmitter {
       tracked = { replayBarHidden: false, pure3dActive: false };
       this._pidHotkeyState.set(pid, tracked);
     }
+    let needRetry = false;
     if (tracked.replayBarHidden !== st.desiredReplayBarHidden) {
-      await sendObserverWindowHotkey(pid, 'timeline').catch(() => {});
-      tracked.replayBarHidden = st.desiredReplayBarHidden;
+      const res = await sendObserverWindowHotkey(pid, 'timeline').catch(() => ({ ok: false, focused: false }));
+      console.log(`[GOTV Hotkey] pid=${pid} mode=timeline desired=${st.desiredReplayBarHidden} focused=${Boolean(res?.focused)} ok=${Boolean(res?.ok)}`);
+      if (res?.ok) {
+        tracked.replayBarHidden = st.desiredReplayBarHidden;
+      } else {
+        needRetry = true;
+      }
     }
     if (tracked.pure3dActive !== st.desiredPure3dActive) {
-      await sendObserverWindowHotkey(pid, 'full').catch(() => {});
-      tracked.pure3dActive = st.desiredPure3dActive;
+      const res = await sendObserverWindowHotkey(pid, 'full').catch(() => ({ ok: false, focused: false }));
+      console.log(`[GOTV Hotkey] pid=${pid} mode=full desired=${st.desiredPure3dActive} focused=${Boolean(res?.focused)} ok=${Boolean(res?.ok)}`);
+      if (res?.ok) {
+        tracked.pure3dActive = st.desiredPure3dActive;
+      } else {
+        needRetry = true;
+      }
+    }
+    if (needRetry && retryIfUnfocused) {
+      setTimeout(() => {
+        if (!this.running || this._endedEmitted || this.proc?.pid !== pid) return;
+        this._syncHotkeysForPid(pid, { retryIfUnfocused: false }).catch(() => {});
+      }, 1500);
     }
   }
 
   async _spawnStandbyObserver(exePath, supportDir) {
     if (!this.running || this._endedEmitted || this._standbyClient) return;
     const wsPort = await findFreePort(5260 + Math.floor(Math.random() * 150));
-    const args = [
-      '-listen', '127.0.0.1',
-      '-port', String(wsPort),
-      '-displayMode', '0',
-      '-windowwidth', String(this.config.windowWidth || 1280),
-      '-windowheight', String(this.config.windowHeight || 720),
-    ];
+    const args = buildObserverLaunchArgs({
+      wsPort,
+      monitorRect: this._observerState?.monitorRect || null,
+      config: this.config,
+      wantBorderlessPopup: Boolean(this._observerState?.wantBorderlessPopup),
+    });
     const proc = spawn(exePath, args, { cwd: supportDir, stdio: 'ignore', detached: false });
     const client = new SC2Client(wsPort, '127.0.0.1');
     try {
@@ -712,13 +808,15 @@ class SC2MatchRunner extends EventEmitter {
         }
         minimizeWindow(proc.pid).catch(() => {});
       }
+      console.log(`[GOTV Standby] Standby SC2 ready (PID=${proc.pid}, port=${wsPort})`);
       this._emitObserverProgress(true);
-    } catch {
+    } catch (err) {
       client.close();
       this._forceKillProc(proc);
       if (this._observerState) {
-        // Fall back cleanly to single-SC2 mode while still obeying the 25-30s buffer rule
+        // Fall back cleanly to single-SC2 mode while still obeying the >=25s new runway rule
         this._observerState.standbyFailed = true;
+        console.log(`[GOTV Swap] swapSuccess=false fallbackReason=standby_spawn_failed err=${err?.message || 'unknown'}`);
         this._emitObserverProgress(true);
       }
     }
@@ -788,11 +886,11 @@ class SC2MatchRunner extends EventEmitter {
     try {
       const latest = await st.fetchLatestReplay();
       if (!latest?.data?.length || latest.seq <= st.loadedSeq) return;
-      // Estimate catch-up lead loops so Standby lands slightly ahead of Active for zero-latency handoff
-      const leadSec = Math.max(3, Math.min(12, Math.ceil(((st.lastCatchupMs || 2000) * 1.3) / 1000)));
+      // Estimate catch-up lead loops so Standby lands ahead of Active for zero-latency handoff BEFORE Active hits EOF
+      const leadSec = Math.max(4, Math.min(12, Math.ceil(((st.lastCatchupMs || 2500) * 1.4) / 1000)));
       const swapLeadLoops = Math.round(leadSec * LOOPS_PER_SEC * Math.max(1, st.speed || 1));
       const targetSwapLoop = Math.max(st.currentLoop + swapLeadLoops, 20);
-      const { totalLoops, reachedLoop } = await this._loadObserverSnapshot(
+      const { totalLoops, reachedLoop, catchupMs } = await this._loadObserverSnapshot(
         this._standbyClient,
         latest.data,
         latest.seq,
@@ -805,11 +903,19 @@ class SC2MatchRunner extends EventEmitter {
           seq: latest.seq,
           snapshotLoops: totalLoops,
           handoffLoop: reachedLoop,
+          targetSwapLoop,
+          catchupMs,
           matchEnded: Boolean(latest.matchEnded),
         };
+        console.log(
+          `[GOTV Preload] Standby ready seq=#${latest.seq} activeLoop=${st.currentLoop} targetSwapLoop=${targetSwapLoop} reachedLoop=${reachedLoop} snapshotMaxLoop=${totalLoops} standbyCatchupMs=${catchupMs}`
+        );
       }
-    } catch {
+    } catch (err) {
       st.standbyReady = null;
+      console.log(
+        `[GOTV Swap] activeLoop=${st.currentLoop} snapshotMaxLoop=${st.snapshotLoops} standbyCatchupMs=0 swapSuccess=false fallbackReason=standby_preload_error:${err?.message || 'unknown'}`
+      );
     } finally {
       st.standbyPreloading = false;
     }
@@ -820,6 +926,7 @@ class SC2MatchRunner extends EventEmitter {
     if (!st || !st.standbyReady || !this._standbyClient || !this._standbyProc) return false;
     const ready = st.standbyReady;
     st.standbyReady = null;
+    const activeLoopBeforeSwap = st.currentLoop;
 
     // Fetch Active's latest camera once if we haven't been polling raw observations (0 Hz mode)
     let cam = st.lastCamera;
@@ -838,7 +945,7 @@ class SC2MatchRunner extends EventEmitter {
       } catch { /* non-fatal */ }
     }
 
-    // Swap OS windows seamlessly (same exact position & size, zero loading screen!)
+    // Swap OS windows seamlessly (same exact DPI-aware physical monitor rect, zero loading screen!)
     const oldProc = this.proc;
     const oldClient = this.client;
     const newProc = this._standbyProc;
@@ -859,8 +966,12 @@ class SC2MatchRunner extends EventEmitter {
     st.currentLoop = ready.handoffLoop;
     st.matchEnded = st.matchEnded || ready.matchEnded;
     st.waitingForUpdate = false;
+    st.steppedLoopsSinceLoad = 0;
     st.lastTickNs = process.hrtime.bigint();
     st.loopAccumulator = 0;
+    console.log(
+      `[GOTV Swap] activeLoop=${activeLoopBeforeSwap} -> handoffLoop=${ready.handoffLoop} snapshotMaxLoop=${ready.snapshotLoops} standbyCatchupMs=${ready.catchupMs || 0} swapSuccess=true fallbackReason=none`
+    );
     this._emitObserverProgress(true);
     return true;
   }
@@ -889,7 +1000,7 @@ class SC2MatchRunner extends EventEmitter {
     const st = this._observerState;
     if (!st) return;
     const val = Number(seconds);
-    if ([15, 30, 45].includes(val)) {
+    if (GOTV_BUFFER_OPTIONS.includes(val)) {
       st.bufferSeconds = val;
       this._emitObserverProgress(true);
     }
@@ -924,11 +1035,14 @@ class SC2MatchRunner extends EventEmitter {
     st.lastCamera = { x, y };
   }
 
-  notifyLiveReplayAvailable({ seq, matchEnded } = {}) {
+  notifyLiveReplayAvailable({ seq, matchEnded, durationSec } = {}) {
     const st = this._observerState;
     if (!st) return;
     if (typeof seq === 'number' && seq > st.latestKnownSeq) {
       st.latestKnownSeq = seq;
+    }
+    if (typeof durationSec === 'number' && durationSec > 0) {
+      st.latestKnownDurationSec = Math.max(st.latestKnownDurationSec || 0, durationSec);
     }
     if (matchEnded) {
       st.matchEnded = true;
@@ -989,30 +1103,36 @@ class SC2MatchRunner extends EventEmitter {
       }
 
       try {
+        const canDualBuffer = Boolean(st.seamlessDualBuffer && this._standbyClient && !st.standbyFailed);
         const policy = evaluateGotvBufferPolicy({
           currentLoop: st.currentLoop,
           snapshotLoops: st.snapshotLoops,
           loadedSeq: st.loadedSeq,
           latestKnownSeq: st.latestKnownSeq,
+          latestKnownDurationSec: st.latestKnownDurationSec,
           lastCatchupMs: st.lastCatchupMs,
           pendingJumpLive: st.pendingJumpLive,
           matchEnded: st.matchEnded,
+          canDualBuffer,
         });
 
-        // Dual-buffer preload ONLY when remaining buffered loops drop below max(12s, 1.5*lastCatchupMs)
-        const canDualBuffer = Boolean(st.seamlessDualBuffer && this._standbyClient && !st.standbyFailed);
+        // Dual-buffer preload when remaining buffered loops drop below max(15s, 1.5*lastCatchupMs)
         if (canDualBuffer && policy.shouldReloadOrPreload && policy.hasNewer && !st.standbyPreloading && !st.standbyReady && !st.pendingJumpLive) {
           this._preloadStandbySnapshot().catch(() => {});
         }
 
-        // Seamless instant swap when Standby has reached our upcoming handoff loop (or Active hit end)!
-        if (st.standbyReady && (st.currentLoop >= st.standbyReady.handoffLoop || policy.atSnapshotEnd) && !st.pendingJumpLive) {
+        // Seamless instant swap BEFORE Active reaches EOF (handoffLoop reached OR <=2s safety margin before EOF)
+        const nearEofSafetyMargin = st.snapshotLoops > 0 && policy.remainingBufferMs <= 2000;
+        if (st.standbyReady && (st.currentLoop >= st.standbyReady.handoffLoop || nearEofSafetyMargin || policy.atSnapshotEnd) && !st.pendingJumpLive) {
           await this._executeStandbySwap();
         } else if (
-          (st.pendingJumpLive || (!canDualBuffer && policy.shouldReloadOrPreload) || (policy.atSnapshotEnd && policy.hasNewer && !st.standbyPreloading)) &&
+          (st.pendingJumpLive || (!canDualBuffer && policy.shouldReloadOrPreload) || (policy.atSnapshotEnd && policy.hasNewer && policy.singleSc2HasEnoughRunway && !st.standbyPreloading)) &&
           typeof st.fetchLatestReplay === 'function'
         ) {
           const jumpingLive = st.pendingJumpLive;
+          const fallbackReason = jumpingLive
+            ? 'manual_sync_live'
+            : (!canDualBuffer ? (st.standbyFailed ? 'standby_spawn_failed' : 'single_sc2_mode') : 'standby_not_ready_at_eof');
           st.pendingJumpLive = false;
           st.reloading = true;
           st.waitingForUpdate = false;
@@ -1032,13 +1152,18 @@ class SC2MatchRunner extends EventEmitter {
                   targetLoop = st.currentLoop;
                 }
               }
-              await this._loadObserverSnapshot(
+              const activeLoopBefore = st.currentLoop;
+              const { totalLoops, catchupMs } = await this._loadObserverSnapshot(
                 this.client,
                 latest.data,
                 latest.seq || st.loadedSeq + 1,
                 targetLoop,
                 Boolean(latest.matchEnded),
                 true
+              );
+              st.steppedLoopsSinceLoad = 0;
+              console.log(
+                `[GOTV Swap] activeLoop=${activeLoopBefore} snapshotMaxLoop=${totalLoops} standbyCatchupMs=${catchupMs} swapSuccess=false fallbackReason=${fallbackReason}`
               );
               // Per-PID hotkey tracking ensures same-PID reloads never invert UI state!
               if (this.proc?.pid) {
@@ -1078,8 +1203,18 @@ class SC2MatchRunner extends EventEmitter {
                 st.snapshotLoops = Math.max(st.snapshotLoops, st.currentLoop, 1);
                 st.loopAccumulator = 0;
               } else {
+                const prevLoop = st.currentLoop;
                 st.currentLoop = typeof simLoop === 'number' && simLoop > st.currentLoop ? simLoop : st.currentLoop + toStep;
+                st.steppedLoopsSinceLoad += Math.max(0, st.currentLoop - prevLoop);
                 st.loopAccumulator -= toStep;
+
+                // Apply initial replay-bar hotkey AFTER in_replay has rendered its first ~20 stepped loops
+                // (never while still on the loading screen!)
+                if (this.proc?.pid && st.initialUiAppliedForPid !== this.proc.pid && st.steppedLoopsSinceLoad >= HOTKEY_MIN_STEPPED_LOOPS) {
+                  const activePid = this.proc.pid;
+                  st.initialUiAppliedForPid = activePid;
+                  this._syncHotkeysForPid(activePid).catch(() => {});
+                }
               }
             }
           }
@@ -1320,8 +1455,14 @@ module.exports = {
   SC2MatchRunner,
   LOOPS_PER_SEC,
   DEFAULT_GOTV_BUFFER_SECONDS,
+  GOTV_BUFFER_OPTIONS,
+  MIN_PRELOAD_THRESHOLD_MS,
+  SINGLE_SC2_MIN_NEW_RUNWAY_SEC,
+  HOTKEY_MIN_STEPPED_LOOPS,
   TELEMETRY_POLL_INTERVAL_MS,
   CAMERA_POLL_INTERVAL_MS,
+  evaluateInitialGotvBuffer,
+  buildObserverLaunchArgs,
   evaluateGotvBufferPolicy,
   shouldPollObserverRaw,
   buildPortConfig,
