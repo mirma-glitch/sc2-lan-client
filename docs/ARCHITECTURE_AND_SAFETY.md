@@ -62,6 +62,8 @@
 | [src/sc2/guestInputUnlock.js](file:///e:/sc2%20lan/src/sc2/guestInputUnlock.js) | Node wrapper, build profile table, CLM-safe Authenticode signature inspection (`getHelperSignatureStatus`), and signature-preserving `ensureHelperExe()` |
 | [src/sc2/native/GuestInputUnlock.cs](file:///e:/sc2%20lan/src/sc2/native/GuestInputUnlock.cs) | One-shot Win32 helper (with PE VersionInfo metadata) unlocking native 3D world clicking & drag-box on Guest (`Base98745`) |
 | [scripts/build-and-sign-helper.ps1](file:///e:/sc2%20lan/scripts/build-and-sign-helper.ps1) | Build, Authenticode code-signing (SignPath / Azure Trusted Signing / Certum / PFX), and verification script for `GuestInputUnlock.exe` |
+| [docs/OBSERVER_AND_REFEREE_GUIDE.md](file:///e:/sc2%20lan/docs/OBSERVER_AND_REFEREE_GUIDE.md) | Detailed architecture & spec for GOTV Live Observer, Follow-Observer Camera, Pro Caster HUD, and Referee workflows |
+| [docs/GUEST_NATIVE_INPUT_SPEC.md](file:///e:/sc2%20lan/docs/GUEST_NATIVE_INPUT_SPEC.md) | Reverse-engineering spec, Both-SAC evaluation matrix, and Authenticode signing workflow for Guest native 3D input |
 | [.github/workflows/sign-helper.yml](file:///e:/sc2%20lan/.github/workflows/sign-helper.yml) | GitHub Actions CI pipeline for automated testing, building, and SignPath Foundation OSS signing of `GuestInputUnlock.exe` |
 
 ---
