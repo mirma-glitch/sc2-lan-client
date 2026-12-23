@@ -11,8 +11,8 @@ const {
   getLocalNetworkInterfaces,
 } = require('../sc2/detector');
 
-// Paste your deployed https://sc2-lan-relay.<subdomain>.workers.dev URL here
-const DEFAULT_CLOUDFLARE_RELAY_URL = '';
+// Deployed Cloudflare Worker relay URL (Global Lobby Browser + Zero-Port-Forward NAT Relay)
+const DEFAULT_CLOUDFLARE_RELAY_URL = 'https://sc2-lan-relay.defygrav9.workers.dev';
 
 const DEFAULT_CONFIG = {
   playerName: os.userInfo().username || 'Commander',
