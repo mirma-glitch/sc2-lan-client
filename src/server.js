@@ -959,8 +959,8 @@ class LocalAppDaemon {
     }
     const sendPing = () => {
       if (this.guestWs !== ws || ws.readyState !== 1) return;
-      // Pause lobby WS pings while in_game (SC2Tunnel UDP ping takes over)
-      if (this.guestLobbyState?.status === 'in_game') return;
+      // Only pause lobby WS pings when Direct UDP tunnel is actively measuring live in-game RTT
+      if (this.guestLobbyState?.status === 'in_game' && this.guestTunnel?.directUdpReady) return;
       try {
         ws.send(JSON.stringify({ type: 'lobby_ping', ts: Date.now() }));
       } catch { /* ignore */ }
@@ -1244,6 +1244,14 @@ class LocalAppDaemon {
             }
           },
       onStats: (st) => {
+        if (typeof st.pingMs === 'number' && this.guestWs && this.guestWs.readyState === 1) {
+          if (this.guestPingMs === null || Math.abs(this.guestPingMs - st.pingMs) >= 2) {
+            this.guestPingMs = st.pingMs;
+            try {
+              this.guestWs.send(JSON.stringify({ type: 'ping_report', pingMs: st.pingMs }));
+            } catch { /* ignore */ }
+          }
+        }
         if (this.matchStatus.phase === 'in_game') {
           const pingTxt = st.pingMs != null ? `${st.pingMs}ms` : 'measuring...';
           const recTxt = st.recoveredPackets > 0 ? ` • ${st.recoveredPackets} lost pkt recovered` : '';
