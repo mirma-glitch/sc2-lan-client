@@ -71,6 +71,7 @@ class LocalAppDaemon {
     this.guestPingTimer = null;
     this.guestPingMs = null;
     this._pendingRelayMapResolver = null;
+    this._pendingRelayInterfaceResolver = null;
 
     // Active SC2 match runner
     this.matchRunner = null;
@@ -650,6 +651,15 @@ class LocalAppDaemon {
           return;
         }
 
+        if (msg.type === 'interface_relay_url') {
+          if (this._pendingRelayInterfaceResolver) {
+            const fn = this._pendingRelayInterfaceResolver;
+            this._pendingRelayInterfaceResolver = null;
+            fn(msg);
+          }
+          return;
+        }
+
         if (msg.type === 'lobby_pong' && typeof msg.ts === 'number') {
           const rtt = Math.max(1, Date.now() - msg.ts);
           this.guestPingMs = this.guestPingMs === null ? rtt : Math.round(this.guestPingMs * 0.6 + rtt * 0.4);
@@ -863,14 +873,31 @@ class LocalAppDaemon {
       }
     }
 
-    // 2. Download .SC2Interface from Host over HTTP (/interface)
-    if (!this.guestRemoteBaseUrl) return null;
+    // 2. Download .SC2Interface from Host (over HTTP directly, or via Relay upload if host is behind NAT)
+    let downloadUrl = this.guestRemoteBaseUrl ? `${this.guestRemoteBaseUrl}/interface` : null;
+    if (this.guestWs?.isRelay) {
+      const relayInfo = await new Promise((resolve) => {
+        const t = setTimeout(() => {
+          this._pendingRelayInterfaceResolver = null;
+          resolve({ error: 'Timed out waiting for host observer mod upload' });
+        }, 30000);
+        this._pendingRelayInterfaceResolver = (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        };
+        this.guestWs.send(JSON.stringify({ type: 'request_interface_relay' }));
+      });
+      if (!relayInfo?.url) return null;
+      downloadUrl = relayInfo.url;
+    }
+
+    if (!downloadUrl) return null;
     const docsDir = detectSC2DocsDir();
     const targetDir = docsDir ? path.join(docsDir, 'Interfaces') : getInterfacesDir(PROJECT_ROOT);
     if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
     const destPath = path.join(targetDir, safeFileName);
 
-    const resp = await fetch(`${this.guestRemoteBaseUrl}/interface`);
+    const resp = await fetch(downloadUrl);
     if (!resp.ok) return null;
     const arrayBuf = await resp.arrayBuffer();
     fs.writeFileSync(destPath, Buffer.from(arrayBuf));
@@ -916,6 +943,7 @@ class LocalAppDaemon {
     this.guestPendingTunnelMsgs = [];
     this.guestPingMs = null;
     this._pendingRelayMapResolver = null;
+    this._pendingRelayInterfaceResolver = null;
     this._broadcastUi({ type: 'room_update', room: null });
   }
 

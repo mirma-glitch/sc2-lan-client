@@ -370,6 +370,10 @@ class LobbyHost extends EventEmitter {
         this._handleMapRelayRequest(ws).catch(() => {
           ws.send({ type: 'map_relay_url', error: 'Failed to upload map to relay' });
         });
+      } else if (msg.type === 'request_interface_relay') {
+        this._handleInterfaceRelayRequest(ws).catch(() => {
+          ws.send({ type: 'interface_relay_url', error: 'Failed to upload observer mod to relay' });
+        });
       } else if (msg.type === 'assign_role' && this._isAdmin(peerId)) {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {
@@ -713,6 +717,30 @@ class LobbyHost extends EventEmitter {
     }
   }
 
+  async _handleInterfaceRelayRequest(ws) {
+    if (!this.observerInterface?.fullPath || !fs.existsSync(this.observerInterface.fullPath)) {
+      ws.send({ type: 'interface_relay_url', error: 'Observer interface mod not found on host' });
+      return;
+    }
+    const cacheKey = `if:${this.observerInterface.sha256 || this.observerInterface.fileName}`;
+    let url = this._relayMapUrlCache.get(cacheKey);
+    if (!url) {
+      const buf = fs.readFileSync(this.observerInterface.fullPath);
+      url = await uploadMapToRelay(this.id, this.observerInterface.fileName, buf);
+      if (url) this._relayMapUrlCache.set(cacheKey, url);
+    }
+    if (url) {
+      ws.send({
+        type: 'interface_relay_url',
+        url,
+        fileName: this.observerInterface.fileName,
+        sha256: this.observerInterface.sha256,
+      });
+    } else {
+      ws.send({ type: 'interface_relay_url', error: 'Relay observer mod upload failed' });
+    }
+  }
+
   addChat(sender, text, isSystem = false) {
     const entry = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
@@ -740,34 +768,36 @@ class LobbyHost extends EventEmitter {
     if (activePlayerSlots.length < 2) {
       throw new Error('At least 2 players (Human or AI) are required to start a match.');
     }
+    const humanPlayerSlots = this.slots.filter((s) => s.type === 'human');
+    if (humanPlayerSlots.length > 2) {
+      throw new Error('SC2 s2clientprotocol multiplayer supports 1v1 (max 2 human players in-game). Move extra peers to Spectators.');
+    }
 
-    // Combine player slots + spectators (as PlayerType.Observer entries) for SC2 CreateGame/PortSet
-    const spectatorSlots = this.spectators.map((sp, i) => ({
-      index: this.slots.length + i,
-      type: 'observer',
-      peerId: sp.peerId,
-      name: sp.name,
-      spectatorRole: sp.role,
-      isHost: Boolean(sp.isHost),
-    }));
-    const allLaunchSlots = [...this.slots, ...spectatorSlots];
-    const totalNetworkPeers = allLaunchSlots.filter((s) => s.type === 'human' || s.type === 'observer').length;
+    // Verified live on Base98745: SC2_x64.exe s2clientprotocol hard-caps multiplayer at 2 live agents
+    // ("Only 1v1 is supported when using multiple agents"). Spectators (Casters/Observers/Referees)
+    // remain connected in the lobby for live ping telemetry, role admin, and chat without breaking SC2 launch.
     const basePort = this.baseGamePort || 5677;
-    const portConfig = buildPortConfig(basePort, totalNetworkPeers);
+    const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
 
     this.status = 'launching';
     this._addSystemChat(`Launching match on ${this.map.name}...`);
+    if (this.spectators.length > 0) {
+      this._addSystemChat(`Note: SC2 API limits live engine slots to 1v1 — ${this.spectators.length} spectator(s) will stay in the lobby with live ping & match telemetry.`);
+    }
     this._broadcastState();
 
-    const guestPeers = Array.from(this.peers.entries());
-    // Auto-Swap SC2 Match Host when 1v1 (no spectators) Guest has Smart App Control blocking
+    // Only remote Human Player peers get SC2 PortSet tunnels & launch signals
+    const playerPeerIds = new Set(humanPlayerSlots.map((s) => s.peerId).filter((id) => id && id !== 'host'));
+    const guestPlayerPeers = Array.from(this.peers.entries()).filter(([peerId]) => playerPeerIds.has(peerId));
+
+    // Auto-Swap SC2 Match Host when 1v1 Guest has Smart App Control blocking
     // GuestInputUnlock.exe and Lobby Host does NOT.
     const singlePeerSlot =
-      guestPeers.length === 1 && this.spectators.length === 0
-        ? this.slots.find((s) => s.peerId === guestPeers[0][0])
+      guestPlayerPeers.length === 1
+        ? this.slots.find((s) => s.peerId === guestPlayerPeers[0][0])
         : null;
     const swapSc2Host = Boolean(
-      totalNetworkPeers === 2 &&
+      humanPlayerSlots.length === 2 &&
       singlePeerSlot &&
       singlePeerSlot.guestUnlockBlocked &&
       !this.hostUnlockBlocked
@@ -792,7 +822,7 @@ class LobbyHost extends EventEmitter {
             size: this.observerInterface.size,
           }
         : null,
-      slots: allLaunchSlots,
+      slots: this.slots,
       realtime: this.realtime,
       useTunnel: true,
       swapSc2Host,
@@ -802,10 +832,10 @@ class LobbyHost extends EventEmitter {
       this._addSystemChat(`Auto-Swap: ${singlePeerSlot.name} is creating the SC2 match (Smart App Control safe), ${this.hostName} will join as SC2 Guest.`);
     }
 
-    // Start host-side localhost SC2 tunnels (1 dedicated tunnel + WAN UDP port per remote peer)
+    // Start host-side localhost SC2 tunnels for active remote player peers
     this.stopTunnels();
     const wanUdpBase = (this.baseGamePort || 5677) + 8; // 5685+idx
-    guestPeers.forEach(([peerId, peer], idx) => {
+    guestPlayerPeers.forEach(([peerId, peer], idx) => {
       const isSamePc = peer.ws.remoteAddress === '127.0.0.1' || peer.ws.remoteAddress === '::1';
       const isRelay = Boolean(peer.ws.isRelay);
       const wanUdpPort = wanUdpBase + idx;
@@ -847,9 +877,12 @@ class LobbyHost extends EventEmitter {
   signalJoinGame(launchPayload) {
     this.status = 'in_game';
     this._broadcastState();
-    const guestPeers = Array.from(this.peers.entries());
+    const playerPeerIds = new Set(
+      this.slots.filter((s) => s.type === 'human' && s.peerId && s.peerId !== 'host').map((s) => s.peerId)
+    );
+    const guestPlayerPeers = Array.from(this.peers.entries()).filter(([peerId]) => playerPeerIds.has(peerId));
     const wanUdpBase = (this.baseGamePort || 5677) + 8;
-    guestPeers.forEach(([, peer], idx) => {
+    guestPlayerPeers.forEach(([, peer], idx) => {
       const isSamePc = peer.ws.remoteAddress === '127.0.0.1' || peer.ws.remoteAddress === '::1';
       const isRelay = Boolean(peer.ws.isRelay);
       peer.ws.send({
