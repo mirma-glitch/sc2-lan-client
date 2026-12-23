@@ -665,7 +665,7 @@ function getInterfacesDir(projectRoot) {
  * Lists available StarCraft II Observer/Caster interface mods (*.SC2Interface)
  * from the app's interfaces/ folder and Documents\StarCraft II\Interfaces\.
  */
-function listObserverInterfaces(projectRoot) {
+function listObserverInterfaces(projectRoot, sc2Root) {
   const results = [];
   const seen = new Set();
 
@@ -700,6 +700,9 @@ function listObserverInterfaces(projectRoot) {
   const docsDir = detectSC2DocsDir();
   if (docsDir) {
     scanDir(path.join(docsDir, 'Interfaces'), 'SC2 Docs');
+  }
+  if (sc2Root) {
+    scanDir(path.join(sc2Root, 'Interfaces'), 'SC2 Built-in');
   }
 
   results.sort((a, b) => a.name.localeCompare(b.name));

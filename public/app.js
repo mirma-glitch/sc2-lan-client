@@ -1059,6 +1059,9 @@ function renderGotvBar() {
   const controlsEl = document.getElementById('gotv-controls');
   const watchBtn = document.getElementById('btn-gotv-watch');
   const syncBtn = document.getElementById('btn-gotv-sync');
+  const hideBarBtn = document.getElementById('btn-gotv-hide-bar');
+  const pure3dBtn = document.getElementById('btn-gotv-pure-3d');
+  const casterHudBtn = document.getElementById('btn-gotv-caster-hud');
   const speedBtns = bar.querySelectorAll('.gotv-speed-btn');
 
   if (!isSpectator) {
@@ -1071,9 +1074,12 @@ function renderGotvBar() {
   }
 
   if (controlsEl) controlsEl.classList.remove('hidden');
+  if (casterHudBtn) casterHudBtn.classList.remove('hidden');
   if (prog) {
     if (watchBtn) watchBtn.classList.add('hidden');
     if (syncBtn) syncBtn.classList.remove('hidden');
+    if (hideBarBtn) hideBarBtn.classList.remove('hidden');
+    if (pure3dBtn) pure3dBtn.classList.remove('hidden');
     speedBtns.forEach((b) => {
       b.classList.remove('hidden');
       const sp = Number(b.dataset.speed);
@@ -1086,7 +1092,9 @@ function renderGotvBar() {
           ? 'MATCH ENDED'
           : prog.paused
             ? 'PAUSED'
-            : 'GOTV LIVE';
+            : prog.seamlessDualBuffer
+              ? 'SEAMLESS LIVE'
+              : 'GOTV LIVE';
     }
     if (statusEl) {
       const cur = formatGameLoops(prog.currentLoop);
@@ -1097,13 +1105,15 @@ function renderGotvBar() {
   } else {
     speedBtns.forEach((b) => b.classList.add('hidden'));
     if (syncBtn) syncBtn.classList.add('hidden');
+    if (hideBarBtn) hideBarBtn.classList.add('hidden');
+    if (pure3dBtn) pure3dBtn.classList.add('hidden');
     if (liveObs.active) {
       if (pill) pill.textContent = liveObs.matchEnded ? 'GOTV READY' : 'GOTV LIVE';
       if (statusEl) statusEl.textContent = `Live stream ready (Snapshot #${liveObs.seq}) — click to open in SC2`;
       if (watchBtn) watchBtn.classList.remove('hidden');
     } else {
       if (pill) pill.textContent = 'GOTV STARTING';
-      if (statusEl) statusEl.textContent = 'Match in progress — waiting for first live snapshot (~5s)...';
+      if (statusEl) statusEl.textContent = 'Match in progress — waiting for first live snapshot (~4s)...';
       if (watchBtn) watchBtn.classList.add('hidden');
     }
   }
@@ -1129,6 +1139,33 @@ document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => 
   } catch (err) {
     toast(err.message, 'error');
   }
+});
+
+document.getElementById('btn-gotv-hide-bar')?.addEventListener('click', async () => {
+  try {
+    await api('/api/observer/control', { action: 'hide_controls', mode: 'timeline' });
+    toast('Toggled SC2 replay timeline bar (Ctrl+Shift+T)');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-gotv-pure-3d')?.addEventListener('click', async () => {
+  try {
+    await api('/api/observer/control', { action: 'hide_controls', mode: 'full' });
+    toast('Toggled Pure 3D Viewport (Ctrl+W) — pair with Caster HUD!');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-gotv-caster-hud')?.addEventListener('click', () => {
+  const url = `${location.origin}/caster-hud`;
+  window.open(url, 'SC2CasterHUD', 'width=1280,height=720');
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(url).catch(() => {});
+  }
+  toast(`Opened Pro Caster HUD (${url} copied for OBS Browser Source!)`);
 });
 
 document.querySelectorAll('.gotv-speed-btn').forEach((btn) => {

@@ -162,6 +162,13 @@ function fieldString(fieldNumber, str) {
   return fieldBytes(fieldNumber, Buffer.from(String(str), 'utf8'));
 }
 
+function fieldFloat(fieldNumber, value) {
+  if (value === undefined || value === null) return Buffer.alloc(0);
+  const b = Buffer.alloc(4);
+  b.writeFloatLE(Number(value), 0);
+  return Buffer.concat([encodeTag(fieldNumber, 5), b]);
+}
+
 function fieldMessage(fieldNumber, encodedBuf) {
   if (encodedBuf === undefined || encodedBuf === null) return Buffer.alloc(0);
   return fieldBytes(fieldNumber, encodedBuf);
@@ -342,6 +349,27 @@ function encodeRequestReplayInfo({ replayPath, replayData, downloadData } = {}) 
   return Buffer.concat(parts);
 }
 
+function encodeObserverAction({ cameraMove } = {}) {
+  const parts = [];
+  if (cameraMove && typeof cameraMove.x === 'number' && typeof cameraMove.y === 'number') {
+    const pt2d = Buffer.concat([fieldFloat(1, cameraMove.x), fieldFloat(2, cameraMove.y)]);
+    const cmParts = [fieldMessage(1, pt2d)];
+    if (typeof cameraMove.distance === 'number') {
+      cmParts.push(fieldFloat(2, cameraMove.distance));
+    }
+    parts.push(fieldMessage(2, Buffer.concat(cmParts)));
+  }
+  return Buffer.concat(parts);
+}
+
+function encodeRequestObserverAction({ actions = [] } = {}) {
+  const parts = [];
+  for (const act of actions) {
+    parts.push(fieldMessage(1, encodeObserverAction(act)));
+  }
+  return Buffer.concat(parts);
+}
+
 function encodeRequest(payload, id) {
   const parts = [];
   if (payload.createGame) {
@@ -371,6 +399,8 @@ function encodeRequest(payload, id) {
     parts.push(fieldMessage(16, encodeRequestReplayInfo(payload.replayInfo)));
   } else if (payload.ping) {
     parts.push(fieldMessage(19, Buffer.alloc(0)));
+  } else if (payload.obsAction) {
+    parts.push(fieldMessage(21, encodeRequestObserverAction(payload.obsAction)));
   }
   if (id !== undefined && id !== null) {
     parts.push(fieldVarint(97, id));
@@ -430,20 +460,87 @@ function decodePlayerResult(buf) {
   return out;
 }
 
-function decodeObservationSummary(buf) {
-  const out = { gameLoop: 0 };
+function decodePoint(buf) {
+  const out = { x: 0, y: 0 };
   for (const f of parseFields(buf)) {
-    if (f.fieldNumber === 9) out.gameLoop = f.value;
+    if (f.fieldNumber === 1 && Buffer.isBuffer(f.value) && f.value.length === 4) out.x = f.value.readFloatLE(0);
+    else if (f.fieldNumber === 2 && Buffer.isBuffer(f.value) && f.value.length === 4) out.y = f.value.readFloatLE(0);
+  }
+  return out;
+}
+
+function decodeRawUnit(buf) {
+  const u = { owner: 0, unitType: 0, buildProgress: 1, orders: [] };
+  for (const f of parseFields(buf)) {
+    if (f.fieldNumber === 4) u.unitType = f.value;
+    else if (f.fieldNumber === 5) u.owner = f.value;
+    else if (f.fieldNumber === 9 && Buffer.isBuffer(f.value) && f.value.length === 4) {
+      u.buildProgress = f.value.readFloatLE(0);
+    } else if (f.fieldNumber === 22) {
+      let abilityId = 0;
+      let progress = 0;
+      for (const ofield of parseFields(f.value)) {
+        if (ofield.fieldNumber === 1) abilityId = ofield.value;
+        else if (ofield.fieldNumber === 4 && Buffer.isBuffer(ofield.value) && ofield.value.length === 4) {
+          progress = ofield.value.readFloatLE(0);
+        }
+      }
+      if (abilityId) u.orders.push({ abilityId, progress });
+    }
+  }
+  return u;
+}
+
+function decodeObservationRaw(buf) {
+  const out = { camera: null, units: [], upgradeIds: [] };
+  for (const f of parseFields(buf)) {
+    if (f.fieldNumber === 1) {
+      for (const pf of parseFields(f.value)) {
+        if (pf.fieldNumber === 2) out.camera = decodePoint(pf.value);
+        else if (pf.fieldNumber === 3) out.upgradeIds.push(pf.value);
+      }
+    } else if (f.fieldNumber === 2) {
+      out.units.push(decodeRawUnit(f.value));
+    }
+  }
+  return out;
+}
+
+function decodeObservationSummary(buf) {
+  const out = { gameLoop: 0, rawData: null };
+  for (const f of parseFields(buf)) {
+    if (f.fieldNumber === 5) out.rawData = decodeObservationRaw(f.value);
+    else if (f.fieldNumber === 9) out.gameLoop = f.value;
+  }
+  return out;
+}
+
+function decodeResponseGameInfo(buf) {
+  const out = { mapName: '', playerInfo: [] };
+  for (const f of parseFields(buf)) {
+    if (f.fieldNumber === 1) out.mapName = f.value.toString('utf8');
+    else if (f.fieldNumber === 3) {
+      const p = {};
+      for (const pf of parseFields(f.value)) {
+        if (pf.fieldNumber === 1) p.playerId = pf.value;
+        else if (pf.fieldNumber === 2) p.type = pf.value;
+        else if (pf.fieldNumber === 3) p.raceRequested = RaceName[pf.value] || 'Random';
+        else if (pf.fieldNumber === 4) p.raceActual = RaceName[pf.value] || 'Random';
+        else if (pf.fieldNumber === 6) p.playerName = pf.value.toString('utf8');
+      }
+      out.playerInfo.push(p);
+    }
   }
   return out;
 }
 
 function decodeResponseObservation(buf) {
-  const out = { playerResult: [], gameLoop: 0 };
+  const out = { playerResult: [], gameLoop: 0, rawData: null };
   for (const f of parseFields(buf)) {
     if (f.fieldNumber === 3) {
       const obs = decodeObservationSummary(f.value);
       out.gameLoop = obs.gameLoop;
+      out.rawData = obs.rawData;
     } else if (f.fieldNumber === 4) {
       out.playerResult.push(decodePlayerResult(f.value));
     }
@@ -520,6 +617,9 @@ function decodeResponse(buf) {
       case 8:
         out.quit = {};
         break;
+      case 9:
+        out.gameInfo = decodeResponseGameInfo(f.value);
+        break;
       case 10:
         out.observation = decodeResponseObservation(f.value);
         break;
@@ -534,6 +634,9 @@ function decodeResponse(buf) {
         break;
       case 19:
         out.ping = decodeResponsePing(f.value);
+        break;
+      case 21:
+        out.obsAction = {};
         break;
       case 97:
         out.id = f.value;
@@ -574,4 +677,5 @@ module.exports = {
   encodeRequestStartReplay,
   encodeRequestStep,
   encodeRequestReplayInfo,
+  encodeRequestObserverAction,
 };

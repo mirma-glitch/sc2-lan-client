@@ -14,6 +14,56 @@ const {
   decodeResponse,
 } = require('../src/proto/sc2proto');
 const { LobbyHost } = require('../src/net/lobbyHost');
+const { buildBroadcastTelemetry } = require('../src/sc2/casterTelemetry');
+
+test('sc2proto encodes ActionObserverCameraMove (field 21) and buildBroadcastTelemetry summarizes P1/P2', () => {
+  const buf = encodeRequest({ obsAction: { actions: [{ cameraMove: { x: 64.5, y: 42.25 } }] } }, 77);
+  const outer = parseFields(buf);
+  assert.equal(outer.find((f) => f.fieldNumber === 97)?.value, 77);
+  const actField = outer.find((f) => f.fieldNumber === 21);
+  assert.ok(actField, 'Expected Request field 21 (obs_action)');
+  const actions = parseFields(actField.value);
+  const obsAct = parseFields(actions.find((f) => f.fieldNumber === 1).value);
+  const camMove = parseFields(obsAct.find((f) => f.fieldNumber === 2).value);
+  const pt = parseFields(camMove.find((f) => f.fieldNumber === 1).value);
+  assert.equal(pt.find((f) => f.fieldNumber === 1).value.readFloatLE(0), 64.5);
+  assert.equal(pt.find((f) => f.fieldNumber === 2).value.readFloatLE(0), 42.25);
+
+  const telem = buildBroadcastTelemetry({
+    gameLoop: 2240,
+    mapName: 'Acropolis LE',
+    playerMeta: [
+      { playerId: 1, playerName: 'Maru', raceActual: 'Terran' },
+      { playerId: 2, playerName: 'Serral', raceActual: 'Zerg' },
+    ],
+    rawData: {
+      camera: { x: 50, y: 60 },
+      units: [
+        { owner: 1, unitType: 45, buildProgress: 1, orders: [] }, // SCV
+        { owner: 1, unitType: 45, buildProgress: 1, orders: [] }, // SCV
+        { owner: 1, unitType: 18, buildProgress: 1, orders: [] }, // CC
+        { owner: 1, unitType: 48, buildProgress: 1, orders: [] }, // Marine
+        { owner: 1, unitType: 21, buildProgress: 0.5, orders: [] }, // Barracks building
+        { owner: 2, unitType: 104, buildProgress: 1, orders: [] }, // Drone
+        { owner: 2, unitType: 86, buildProgress: 1, orders: [] }, // Hatchery
+        { owner: 2, unitType: 110, buildProgress: 1, orders: [] }, // Roach (2 supply)
+      ],
+    },
+  });
+
+  assert.equal(telem.timeStr, '01:40');
+  assert.equal(telem.players[0].name, 'Maru');
+  assert.equal(telem.players[0].workers, 2);
+  assert.equal(telem.players[0].bases, 1);
+  assert.equal(telem.players[0].armySupply, 1);
+  assert.equal(telem.players[0].production.length, 1);
+  assert.equal(telem.players[0].production[0].name, 'Barracks');
+  assert.equal(telem.players[0].production[0].progress, 50);
+
+  assert.equal(telem.players[1].name, 'Serral');
+  assert.equal(telem.players[1].workers, 1);
+  assert.equal(telem.players[1].armySupply, 2);
+});
 
 function connectWs(port) {
   return new Promise((resolve, reject) => {

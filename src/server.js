@@ -77,6 +77,7 @@ class LocalAppDaemon {
     this._liveReplayTimer = null;
     this._observerAutoLaunchPending = false;
     this.observerProgress = null;
+    this.observerTelemetry = null;
 
     // Active SC2 match runner
     this.matchRunner = null;
@@ -159,7 +160,7 @@ class LocalAppDaemon {
     const hotkeysDir = getHotkeysDir(PROJECT_ROOT);
     const hotkeys = listHotkeys(PROJECT_ROOT);
     const interfacesDir = getInterfacesDir(PROJECT_ROOT);
-    const observerInterfaces = listObserverInterfaces(PROJECT_ROOT);
+    const observerInterfaces = listObserverInterfaces(PROJECT_ROOT, sc2Root);
     const history = this.configStore.getHistory();
 
     return {
@@ -189,6 +190,7 @@ class LocalAppDaemon {
       room: this._getRoomView(),
       matchStatus: this.matchStatus,
       observerProgress: this.observerProgress,
+      observerTelemetry: this.observerTelemetry,
     };
   }
 
@@ -260,6 +262,13 @@ class LocalAppDaemon {
 
     if (pathname.startsWith('/api/')) {
       return this._handleApi(req, res, pathname);
+    }
+
+    if (pathname === '/caster-hud') {
+      const hudPath = path.join(PUBLIC_DIR, 'caster-hud.html');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      fs.createReadStream(hudPath).pipe(res);
+      return;
     }
 
     // Serve static files from public/
@@ -470,6 +479,8 @@ class LocalAppDaemon {
           this.matchRunner.setObserverSpeed(body.speed);
         } else if (body.action === 'jump_live') {
           this.matchRunner.jumpToLive();
+        } else if (body.action === 'hide_controls') {
+          this.matchRunner.setReplayControlsMode(body.mode || 'timeline');
         }
         return this._sendJson(res, 200, { ok: true });
       }
@@ -1002,6 +1013,7 @@ class LocalAppDaemon {
     this._pendingRelayLiveReplayResolver = null;
     this._observerAutoLaunchPending = false;
     this.observerProgress = null;
+    this.observerTelemetry = null;
     this._broadcastUi({ type: 'observer_progress', observerProgress: null });
     this._broadcastUi({ type: 'room_update', room: null });
   }
@@ -1032,7 +1044,8 @@ class LocalAppDaemon {
         if (!name) {
           this.lobbyHost.setObserverInterface(null);
         } else {
-          const mods = listObserverInterfaces(PROJECT_ROOT);
+          const cfg = this.configStore.get();
+          const mods = listObserverInterfaces(PROJECT_ROOT, cfg.sc2Root || detectSC2Root());
           const found = mods.find((m) => m.name.toLowerCase() === name.toLowerCase());
           if (!found) throw new Error('Selected observer interface mod not found.');
           this.lobbyHost.setObserverInterface(found);
@@ -1316,14 +1329,14 @@ class LocalAppDaemon {
         this.lobbyHost.publishLiveReplay(snap.data, { matchEnded: false });
       }
     };
-    // First snapshot 5s into match so observers enter quickly, then every 12s
+    // First snapshot 4s into match, then every 8s so Seamless Dual-Buffer stays ~8-12s behind live!
     this._liveReplayInitialTimer = setTimeout(() => {
       this._liveReplayInitialTimer = null;
       captureOnce().catch(() => {});
       this._liveReplayTimer = setInterval(() => {
         captureOnce().catch(() => {});
-      }, 12000);
-    }, 5000);
+      }, 8000);
+    }, 4000);
   }
 
   _stopHostLiveReplayProducer() {
@@ -1408,18 +1421,28 @@ class LocalAppDaemon {
       this.observerProgress = prog;
       this._broadcastUi({ type: 'observer_progress', observerProgress: prog });
     });
+    runner.on('observer_telemetry', (telem) => {
+      this.observerTelemetry = telem;
+      this._broadcastUi({ type: 'observer_telemetry', telemetry: telem });
+    });
     runner.on('ended', () => {
       if (this.matchRunner === runner) this.matchRunner = null;
       this.observerProgress = null;
+      this.observerTelemetry = null;
       this._broadcastUi({ type: 'observer_progress', observerProgress: null });
       this._setMatchStatus('idle', 'Observer session closed');
     });
     runner.on('error', (err) => {
       if (this.matchRunner === runner) this.matchRunner = null;
       this.observerProgress = null;
+      this.observerTelemetry = null;
       this._broadcastUi({ type: 'observer_progress', observerProgress: null });
       this._setMatchStatus('error', err.message || 'SC2 Observer error');
     });
+
+    const activePlayers = (this.guestLobbyState.slots || [])
+      .filter((s) => s.type === 'human' || s.type === 'ai')
+      .map((s, idx) => ({ playerId: idx + 1, playerName: s.name, raceRequested: s.race }));
 
     await runner.launchLiveObserver({
       mapName: mapMeta?.name || 'Live Match',
@@ -1428,6 +1451,9 @@ class LocalAppDaemon {
       initialSeq: initial.seq,
       initialMatchEnded: initial.matchEnded,
       fetchLatestReplay: () => this._fetchLiveReplayFromHost(),
+      seamlessDualBuffer: true,
+      hideReplayControls: 'timeline',
+      playerMeta: activePlayers,
     });
   }
 

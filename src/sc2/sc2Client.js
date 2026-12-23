@@ -144,6 +144,14 @@ class SC2Client extends EventEmitter {
     return this.request({ replayInfo: opts }, 30000);
   }
 
+  gameInfo() {
+    return this.request({ gameInfo: true }, 15000);
+  }
+
+  obsAction(actions = []) {
+    return this.request({ obsAction: { actions } }, 10000);
+  }
+
   observation(opts = {}) {
     return this.request({ observation: opts }, 15000);
   }

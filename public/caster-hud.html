@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SC2 LAN — Pro Caster HUD</title>
+  <style>
+    :root {
+      --bg: rgba(10, 14, 22, 0.84);
+      --border: rgba(255, 255, 255, 0.12);
+      --p1: #38bdf8;
+      --p2: #f87171;
+      --terran: #60a5fa;
+      --zerg: #c084fc;
+      --protoss: #fbbf24;
+      --random: #94a3b8;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      color: var(--text);
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+    .hud-root {
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+    /* Subtle hover-only layout switcher (invisible on OBS stream) */
+    .layout-switcher {
+      position: fixed;
+      top: 10px;
+      right: 12px;
+      display: flex;
+      gap: 4px;
+      padding: 4px;
+      background: rgba(10, 14, 22, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      opacity: 0.15;
+      transition: opacity 0.18s ease;
+      z-index: 100;
+    }
+    .layout-switcher:hover { opacity: 1; }
+    .layout-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 4px 8px;
+      font-size: 11px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .layout-btn.active {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #fff;
+    }
+
+    /* Top VS Scoreboard */
+    .top-bar {
+      position: fixed;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: grid;
+      grid-template-columns: 1fr 130px 1fr;
+      align-items: stretch;
+      width: min(860px, 92vw);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      backdrop-filter: blur(8px);
+      overflow: hidden;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .player-side {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      gap: 12px;
+    }
+    .player-side.p1 { border-left: 4px solid var(--p1); }
+    .player-side.p2 { border-right: 4px solid var(--p2); flex-direction: row-reverse; }
+    .player-ident { display: flex; flex-direction: column; gap: 2px; }
+    .player-side.p2 .player-ident { align-items: flex-end; }
+    .player-name { font-size: 15px; font-weight: 700; letter-spacing: 0.01em; }
+    .player-race { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+    .race-Terran { color: var(--terran); }
+    .race-Zerg { color: var(--zerg); }
+    .race-Protoss { color: var(--protoss); }
+    .race-Random { color: var(--random); }
+
+    .stat-group {
+      display: flex;
+      gap: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-item { display: flex; flex-direction: column; align-items: center; min-width: 44px; }
+    .stat-val { font-size: 14px; font-weight: 700; font-family: Consolas, monospace; }
+    .stat-lbl { font-size: 9px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
+
+    .clock-center {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.04);
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      padding: 6px 8px;
+    }
+    .clock-time {
+      font-size: 18px;
+      font-weight: 700;
+      font-family: Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      color: #fff;
+    }
+    .clock-map {
+      font-size: 10px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 114px;
+    }
+
+    /* Side Panels (Observer++ / Pro 2020) */
+    .side-panel {
+      position: fixed;
+      top: 86px;
+      width: 245px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      backdrop-filter: blur(8px);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .side-panel.left { left: 14px; }
+    .side-panel.right { right: 14px; }
+    .panel-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 5px;
+    }
+    .sub-block { display: flex; flex-direction: column; gap: 4px; }
+    .sub-head { font-size: 11px; font-weight: 700; }
+    .sub-head.p1 { color: var(--p1); }
+    .sub-head.p2 { color: var(--p2); }
+    .prod-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .prod-bar-wrap {
+      width: 68px;
+      height: 5px;
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .prod-bar { height: 100%; background: #38bdf8; }
+    .prod-bar.p2 { background: #f87171; }
+    .unit-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .unit-chip {
+      font-size: 11px;
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 6px;
+      font-variant-numeric: tabular-nums;
+    }
+    .empty-txt { font-size: 11px; color: var(--muted); font-style: italic; }
+
+    /* WCS 3.0 Bottom Bar Layout */
+    .hud-root[data-layout="wcs"] .side-panel { display: none; }
+    .wcs-bottom {
+      display: none;
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(920px, 94vw);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      backdrop-filter: blur(8px);
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    .hud-root[data-layout="wcs"] .wcs-bottom { display: grid; }
+
+    /* Minimal Layout */
+    .hud-root[data-layout="minimal"] .side-panel,
+    .hud-root[data-layout="minimal"] .wcs-bottom { display: none; }
+
+    .waiting-pill {
+      position: fixed;
+      top: 76px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="hud-root" class="hud-root" data-layout="observerpp">
+    <div class="layout-switcher" title="Switch Caster HUD Layout">
+      <button class="layout-btn active" data-layout="observerpp">Observer++</button>
+      <button class="layout-btn" data-layout="wcs">WCS 3.0</button>
+      <button class="layout-btn" data-layout="minimal">Minimal</button>
+    </div>
+
+    <div class="top-bar">
+      <div class="player-side p1">
+        <div class="player-ident">
+          <div id="p1-name" class="player-name">Player 1</div>
+          <div id="p1-race" class="player-race race-Random">Random</div>
+        </div>
+        <div class="stat-group">
+          <div class="stat-item"><span id="p1-workers" class="stat-val">0</span><span class="stat-lbl">Workers</span></div>
+          <div class="stat-item"><span id="p1-army" class="stat-val">0</span><span class="stat-lbl">Army</span></div>
+          <div class="stat-item"><span id="p1-bases" class="stat-val">0</span><span class="stat-lbl">Bases</span></div>
+        </div>
+      </div>
+
+      <div class="clock-center">
+        <div id="hud-clock" class="clock-time">00:00</div>
+        <div id="hud-map" class="clock-map">GOTV Live</div>
+      </div>
+
+      <div class="player-side p2">
+        <div class="player-ident">
+          <div id="p2-name" class="player-name">Player 2</div>
+          <div id="p2-race" class="player-race race-Random">Random</div>
+        </div>
+        <div class="stat-group">
+          <div class="stat-item"><span id="p2-workers" class="stat-val">0</span><span class="stat-lbl">Workers</span></div>
+          <div class="stat-item"><span id="p2-army" class="stat-val">0</span><span class="stat-lbl">Army</span></div>
+          <div class="stat-item"><span id="p2-bases" class="stat-val">0</span><span class="stat-lbl">Bases</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="waiting-pill" class="waiting-pill">Waiting for live GOTV Observer telemetry...</div>
+
+    <!-- Observer++ Left: Production -->
+    <div class="side-panel left">
+      <div class="panel-title">Production</div>
+      <div class="sub-block">
+        <div id="prod-p1-head" class="sub-head p1">Player 1</div>
+        <div id="prod-p1-list"><div class="empty-txt">Idle</div></div>
+      </div>
+      <div class="sub-block">
+        <div id="prod-p2-head" class="sub-head p2">Player 2</div>
+        <div id="prod-p2-list"><div class="empty-txt">Idle</div></div>
+      </div>
+    </div>
+
+    <!-- Observer++ Right: Army Composition -->
+    <div class="side-panel right">
+      <div class="panel-title">Army Units</div>
+      <div class="sub-block">
+        <div id="army-p1-head" class="sub-head p1">Player 1</div>
+        <div id="army-p1-list" class="unit-chips"><span class="empty-txt">None</span></div>
+      </div>
+      <div class="sub-block">
+        <div id="army-p2-head" class="sub-head p2">Player 2</div>
+        <div id="army-p2-list" class="unit-chips"><span class="empty-txt">None</span></div>
+      </div>
+    </div>
+
+    <!-- WCS 3.0 Bottom Broadcast Bar -->
+    <div class="wcs-bottom">
+      <div class="sub-block">
+        <div id="wcs-p1-head" class="sub-head p1">Player 1 — Army &amp; Production</div>
+        <div id="wcs-p1-army" class="unit-chips"></div>
+        <div id="wcs-p1-prod"></div>
+      </div>
+      <div class="sub-block">
+        <div id="wcs-p2-head" class="sub-head p2">Player 2 — Army &amp; Production</div>
+        <div id="wcs-p2-army" class="unit-chips"></div>
+        <div id="wcs-p2-prod"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const root = document.getElementById('hud-root');
+    const params = new URLSearchParams(location.search);
+    const initLayout = params.get('layout');
+    if (['observerpp', 'wcs', 'minimal'].includes(initLayout)) {
+      setLayout(initLayout);
+    }
+
+    function setLayout(layout) {
+      root.dataset.layout = layout;
+      document.querySelectorAll('.layout-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.layout === layout);
+      });
+    }
+
+    document.querySelectorAll('.layout-btn').forEach((btn) => {
+      btn.addEventListener('click', () => setLayout(btn.dataset.layout));
+    });
+
+    function esc(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function renderProd(list, isP2) {
+      if (!list || !list.length) return '<div class="empty-txt">Idle</div>';
+      return list.slice(0, 6).map((item) => `
+        <div class="prod-row">
+          <span>${esc(item.name)}</span>
+          <div class="prod-bar-wrap"><div class="prod-bar ${isP2 ? 'p2' : ''}" style="width:${Math.min(100, item.progress || 0)}%"></div></div>
+        </div>
+      `).join('');
+    }
+
+    function renderArmy(list) {
+      if (!list || !list.length) return '<span class="empty-txt">No army yet</span>';
+      return list.slice(0, 10).map((u) => `<span class="unit-chip">${esc(u.count)}× ${esc(u.name)}</span>`).join('');
+    }
+
+    function applyTelemetry(t) {
+      if (!t || !t.players || t.players.length < 2) return;
+      document.getElementById('waiting-pill').classList.add('hidden');
+      document.getElementById('hud-clock').textContent = t.timeStr || '00:00';
+      document.getElementById('hud-map').textContent = t.mapName || 'GOTV Live';
+
+      const [p1, p2] = t.players;
+      document.getElementById('p1-name').textContent = p1.name;
+      const p1r = document.getElementById('p1-race');
+      p1r.textContent = p1.race;
+      p1r.className = `player-race race-${p1.race}`;
+      document.getElementById('p1-workers').textContent = p1.workers;
+      document.getElementById('p1-army').textContent = p1.armySupply;
+      document.getElementById('p1-bases').textContent = p1.bases;
+
+      document.getElementById('p2-name').textContent = p2.name;
+      const p2r = document.getElementById('p2-race');
+      p2r.textContent = p2.race;
+      p2r.className = `player-race race-${p2.race}`;
+      document.getElementById('p2-workers').textContent = p2.workers;
+      document.getElementById('p2-army').textContent = p2.armySupply;
+      document.getElementById('p2-bases').textContent = p2.bases;
+
+      document.getElementById('prod-p1-head').textContent = p1.name;
+      document.getElementById('prod-p2-head').textContent = p2.name;
+      document.getElementById('prod-p1-list').innerHTML = renderProd(p1.production, false);
+      document.getElementById('prod-p2-list').innerHTML = renderProd(p2.production, true);
+
+      document.getElementById('army-p1-head').textContent = p1.name;
+      document.getElementById('army-p2-head').textContent = p2.name;
+      document.getElementById('army-p1-list').innerHTML = renderArmy(p1.army);
+      document.getElementById('army-p2-list').innerHTML = renderArmy(p2.army);
+
+      document.getElementById('wcs-p1-head').textContent = `${p1.name} — Army & Production`;
+      document.getElementById('wcs-p2-head').textContent = `${p2.name} — Army & Production`;
+      document.getElementById('wcs-p1-army').innerHTML = renderArmy(p1.army);
+      document.getElementById('wcs-p2-army').innerHTML = renderArmy(p2.army);
+      document.getElementById('wcs-p1-prod').innerHTML = renderProd(p1.production, false);
+      document.getElementById('wcs-p2-prod').innerHTML = renderProd(p2.production, true);
+    }
+
+    function connect() {
+      const ws = new WebSocket(`ws://${location.host}/ws`);
+      ws.addEventListener('message', (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === 'observer_telemetry' && msg.telemetry) {
+          applyTelemetry(msg.telemetry);
+        } else if (msg.type === 'snapshot' && msg.observerTelemetry) {
+          applyTelemetry(msg.observerTelemetry);
+        }
+      });
+      ws.addEventListener('close', () => setTimeout(connect, 1500));
+    }
+    connect();
+  </script>
+</body>
+</html>
