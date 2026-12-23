@@ -212,8 +212,13 @@
                 <div id="room-sac-both-banner" class="sac-banner hidden" style="margin-bottom:12px;">
                   <div class="sac-banner-body">
                     <strong>Both players have Windows Smart App Control blocking GuestInputUnlock.exe</strong>
-                    <span class="muted">Auto-Swap needs at least one PC without Smart App Control blocking the helper. The Guest player will not be able to click units or drag-box until <code>GuestInputUnlock.exe</code> is code-signed (e.g. SignPath / Azure Trusted Signing).</span>
+                    <span class="muted">The SC2 Guest will not have 3D unit control until <code>GuestInputUnlock.exe</code> is code-signed or Smart App Control is off on one PC.</span>
                   </div>
+                </div>
+
+                <!-- Auto-Swap Active Info Banner -->
+                <div id="room-autoswap-banner" class="autoswap-banner hidden" style="margin-bottom:12px;">
+                  <span id="room-autoswap-text"></span>
                 </div>
 
                 <!-- GOTV Live Observer Bar -->

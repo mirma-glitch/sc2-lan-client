@@ -84,7 +84,7 @@ class LocalAppDaemon {
     this.matchRunner = null;
     this.matchStatus = { phase: 'idle', message: 'Ready' };
     this.publicIp = null;
-    this.guestHelperStatus = { allowed: true, checked: false };
+    this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
     this._guestHelperProbePromise = null;
   }
 
@@ -131,16 +131,22 @@ class LocalAppDaemon {
     this._guestHelperProbePromise = probeGuestInputHelper()
       .then((status) => {
         this.guestHelperStatus = { ...status, checked: true };
-        if (!status.allowed) {
-          console.warn(`[SC2 LAN Client] GuestInputUnlock.exe blocked: ${status.error}`);
+        console.log(
+          `[SC2 LAN Client] Helper probe: helperState=${status.helperState}, canRunHelper=${status.canRunHelper}, blockedBySac=${status.blockedBySac}, sacState=${status.sacState}, signed=${Boolean(status.signature?.signed)}, errorCode=${status.errorCode || 'none'}, errno=${status.errno ?? 'none'}`
+        );
+        if (!status.canRunHelper) {
+          console.warn(`[SC2 LAN Client] GuestInputUnlock.exe blocked: ${status.error || 'unknown'}`);
         }
         // Propagate late probe completion into any active lobby so Auto-Swap is never missed
         if (this.role === 'host' && this.lobbyHost) {
-          this.lobbyHost.hostUnlockBlocked = status.allowed === false;
-          this.lobbyHost._broadcastState();
+          this.lobbyHost.setHostHelperStatus(this.guestHelperStatus);
         } else if (this.role === 'guest' && this.guestWs && this.guestWs.readyState === 1) {
           try {
-            this.guestWs.send(JSON.stringify({ type: 'unlock_status', guestUnlockBlocked: status.allowed === false }));
+            this.guestWs.send(JSON.stringify({
+              type: 'unlock_status',
+              guestHelperStatus: this.guestHelperStatus,
+              guestUnlockBlocked: !this.guestHelperStatus.canRunHelper,
+            }));
           } catch { /* ignore */ }
         }
         this._broadcastUi(this._getFullSnapshot());
@@ -557,7 +563,8 @@ class LocalAppDaemon {
       sc2Version,
       maxPlayers: parseInt(maxPlayers, 10) || 2,
       realtime: realtime !== false,
-      hostUnlockBlocked: this.guestHelperStatus?.allowed === false,
+      hostUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
+      hostHelperStatus: this.guestHelperStatus,
     });
 
     await host.start();
@@ -682,7 +689,8 @@ class LocalAppDaemon {
           password: joinOpts.password || '',
           preferRole: joinOpts.preferRole || '',
           hasMap: false,
-          guestUnlockBlocked: this.guestHelperStatus?.allowed === false,
+          guestHelperStatus: this.guestHelperStatus,
+          guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
         }));
       });
 
@@ -805,11 +813,11 @@ class LocalAppDaemon {
             this._ensureGuestTunnel(msg).catch(() => {});
           }
           await this._syncGuestMap(msg.map).catch(() => {});
-          // Auto-Swap: if this Guest has Smart App Control blocking GuestInputUnlock.exe,
-          // this PC acts as SC2 Match Host (calls CreateGame) so no GuestInputUnlock is needed!
-          if (msg.swapSc2Host) {
+          // Decoupled SC2 Match Host: if this remote peer is assigned sc2Role === 'host'
+          // (due to SAC Auto-Swap OR being placed in Player 1), run RequestCreateGame here!
+          if (msg.sc2Role === 'host' || msg.swapSc2Host) {
             this._guestLaunchAsSc2Host(msg).catch((err) => {
-              this._setMatchStatus('error', err.message || 'Failed to launch SC2 as swapped match host');
+              this._setMatchStatus('error', err.message || 'Failed to launch SC2 as match host');
             });
           }
         } else if (msg.type === 'launch_join') {
@@ -1164,9 +1172,11 @@ class LocalAppDaemon {
       this.lobbyHost?.resetToWaiting(`Launch error: ${err.message}`);
     });
 
+    const hostMySlot = launchPayload.slots.find((s) => s.peerId === 'host') || launchPayload.slots[0];
+
     if (launchPayload.swapSc2Host) {
-      // Auto-Swap mode: wait for the SAC-protected Guest to call CreateGame, then we join as SC2 Guest!
-      this._setMatchStatus('preparing', 'Auto-Swap: waiting for opponent to create SC2 match...');
+      // Decoupled SC2 Match Host: remote peer calls CreateGame, Lobby Host joins as SC2 Guest + unlocks input!
+      this._setMatchStatus('preparing', 'Waiting for SC2 Match Host to create game...');
       this.lobbyHost.once('sc2_host_created', () => {
         if (this.matchRunner !== runner) return;
         runner
@@ -1175,7 +1185,7 @@ class LocalAppDaemon {
             mapFullPath: this.lobbyHost.map.fullPath,
             mapName: this.lobbyHost.map.name,
             slots: launchPayload.slots,
-            mySlot: launchPayload.slots[0],
+            mySlot: hostMySlot,
             hostIp: '127.0.0.1',
             portConfig: launchPayload.portConfig,
             realtime: launchPayload.realtime,
@@ -1194,7 +1204,11 @@ class LocalAppDaemon {
       this.lobbyHost?.signalJoinGame(launchPayload);
     });
 
-    const hostMySlot = launchPayload.slots.find((s) => s.peerId === 'host') || launchPayload.slots[0];
+    // Ensure the SC2 Match Host's slot is first in playerSetup so SC2 Player 1 matches this instance
+    const orderedHostSlots = [
+      hostMySlot,
+      ...launchPayload.slots.filter((s) => s !== hostMySlot),
+    ];
 
     // Run async so HTTP response returns immediately while UI tracks live status over WS
     runner
@@ -1202,7 +1216,7 @@ class LocalAppDaemon {
         isHost: true,
         mapFullPath: this.lobbyHost.map.fullPath,
         mapName: this.lobbyHost.map.name,
-        slots: launchPayload.slots,
+        slots: orderedHostSlots,
         mySlot: hostMySlot,
         // Always bind SC2 to 127.0.0.1; remote guests are bridged via SC2Tunnel over the Lobby WS!
         hostIp: '127.0.0.1',
@@ -1223,9 +1237,10 @@ class LocalAppDaemon {
     }
     if (!launchMsg.useTunnel || !launchMsg.portConfig || !this.guestWs) return null;
     const isRelay = Boolean(launchMsg.relayMode || this.guestWs?.isRelay);
+    const isSc2Host = launchMsg.sc2Role === 'host' || Boolean(launchMsg.swapSc2Host);
     this.guestTunnel = new SC2Tunnel({
       role: 'guest',
-      sc2Role: launchMsg.swapSc2Host ? 'host' : 'guest',
+      sc2Role: isSc2Host ? 'host' : 'guest',
       portConfig: launchMsg.portConfig,
       clientIndex: launchMsg.clientIndex || 0,
       remoteHostIp: launchMsg.hostIp,
@@ -1275,15 +1290,17 @@ class LocalAppDaemon {
     if (!sc2Root) throw new Error('StarCraft II installation not found.');
 
     const mapPath = this.guestSyncedMapPath || (await this._syncGuestMap(launchMsg.map));
-    const mySlot = launchMsg.slots[this.guestSlotIndex] || {
-      type: 'human',
-      name: config.playerName,
-      race: config.defaultRace || 'Random',
-    };
-    // Put mySlot first in playerSetup so SC2 Player 1 matches this instance
+    const mySlot =
+      launchMsg.slots.find((s) => s.peerId === this.guestPeerId) ||
+      (this.guestSlotIndex !== null ? launchMsg.slots[this.guestSlotIndex] : null) || {
+        type: 'human',
+        name: config.playerName,
+        race: config.defaultRace || 'Random',
+      };
+    // Put mySlot first in playerSetup so SC2 Player 1 matches this SC2 Match Host instance
     const orderedSlots = [
       mySlot,
-      ...launchMsg.slots.filter((s, idx) => idx !== this.guestSlotIndex),
+      ...launchMsg.slots.filter((s) => s !== mySlot),
     ];
 
     await this._ensureGuestTunnel(launchMsg);

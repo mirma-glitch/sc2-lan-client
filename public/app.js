@@ -423,6 +423,17 @@ function renderRoom() {
     bothBlockedEl.classList.toggle('hidden', !lobby.bothUnlockBlocked);
   }
 
+  const autoSwapEl = document.getElementById('room-autoswap-banner');
+  const autoSwapText = document.getElementById('room-autoswap-text');
+  if (autoSwapEl && autoSwapText) {
+    const showSwap = Boolean(lobby.autoSwapped && lobby.swapReason === 'sac_auto_swap' && !lobby.bothUnlockBlocked);
+    autoSwapEl.classList.toggle('hidden', !showSwap);
+    if (showSwap) {
+      const hostSlot = (lobby.slots || []).find((s) => s.peerId === lobby.sc2MatchHostPeerId);
+      autoSwapText.textContent = `Auto-Swap Active: ${hostSlot?.name || 'Player'} will host SC2 engine (CreateGame) because Smart App Control is ON — both players get full native 3D controls.`;
+    }
+  }
+
   renderGotvBar();
 
   // Players Slots
@@ -452,8 +463,23 @@ function renderRoom() {
         slotTypeControl = `<span class="muted">${escapeHtml(slot.type.toUpperCase())}</span>`;
       }
 
+      const humanCount = lobby.slots.filter((s) => s.type === 'human' && s.peerId).length;
       const badges = [];
-      if (slot.isHost) badges.push('<span class="mini-tag host">HOST</span>');
+      if (slot.isHost) badges.push('<span class="mini-tag host">LOBBY HOST</span>');
+      if (slot.type === 'human' && humanCount >= 2 && slot.peerId) {
+        if (slot.peerId === lobby.sc2MatchHostPeerId) {
+          badges.push('<span class="mini-tag sc2-host" title="Runs SC2 RequestCreateGame (no unlock helper needed)">SC2 HOST</span>');
+        } else if (slot.peerId === lobby.sc2MatchGuestPeerId) {
+          badges.push('<span class="mini-tag sc2-guest" title="Runs SC2 RequestJoinGame + GuestInputUnlock.exe">SC2 GUEST</span>');
+        }
+      }
+      if (slot.type === 'human' && slot.peerId) {
+        const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+        if (hs === 'ok') badges.push('<span class="mini-tag ready">UNLOCK OK</span>');
+        else if (hs === 'blocked_sac') badges.push('<span class="mini-tag sac-blocked">SAC BLOCKED</span>');
+        else if (hs === 'blocked_other') badges.push('<span class="mini-tag sac-blocked">UNLOCK BLOCKED</span>');
+        else badges.push('<span class="mini-tag syncing">PROBING...</span>');
+      }
       if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
       if (slot.type === 'human' && !slot.isHost) {
         badges.push(

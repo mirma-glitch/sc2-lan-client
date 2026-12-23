@@ -100,7 +100,11 @@ namespace SC2Lan {
             try {
                 for (int i = 0; i < args.Length; i++) {
                     string a = args[i];
-                    if (a == "--pid" && i + 1 < args.Length) pid = uint.Parse(args[++i], CultureInfo.InvariantCulture);
+                    if (a == "--probe") {
+                        Console.WriteLine("{\"ok\":true,\"probe\":true}");
+                        return 0;
+                    }
+                    else if (a == "--pid" && i + 1 < args.Length) pid = uint.Parse(args[++i], CultureInfo.InvariantCulture);
                     else if (a == "--dry-run") dryRun = true;
                     else if (a == "--rva-switch" && i + 1 < args.Length) rvaSwitch = ParseHex(args[++i]);
                     else if (a == "--rva-table" && i + 1 < args.Length) rvaTable = ParseHex(args[++i]);

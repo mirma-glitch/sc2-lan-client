@@ -118,8 +118,9 @@ function getHelperSignatureStatus(exePath = EXE_PATH) {
 
 function runHelperOnce(exePath, args) {
   return new Promise((resolve) => {
-    execFile(exePath, args, { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, stdout) => {
+    execFile(exePath, args, { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, stdout, stderr) => {
       const raw = (stdout || '').trim();
+      const stderrText = (stderr || '').trim();
       let parsed = null;
       if (raw) {
         try {
@@ -128,17 +129,74 @@ function runHelperOnce(exePath, args) {
           parsed = null;
         }
       }
-      if (parsed) {
-        resolve({ exitCode: err ? (err.code ?? 1) : 0, ...parsed });
+      const exitCode = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+      const errorCode = err && typeof err.code === 'string' ? err.code : (err && typeof err.code === 'number' ? String(err.code) : null);
+      const errno = err && typeof err.errno === 'number' ? err.errno : null;
+      if (parsed && typeof parsed === 'object') {
+        resolve({ exitCode, errorCode, errno, stderr: stderrText, ...parsed });
       } else {
         resolve({
           ok: false,
-          exitCode: err ? (err.code ?? 1) : 1,
-          error: err?.message || raw || 'GuestInputUnlock.exe returned no output',
+          exitCode: err ? exitCode : 1,
+          errorCode,
+          errno,
+          stderr: stderrText,
+          error: err?.message || stderrText || raw || 'GuestInputUnlock.exe returned no valid JSON output',
         });
       }
     });
   });
+}
+
+/**
+ * Read-only check of Windows 11 Smart App Control policy state (no admin required).
+ * HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy -> VerifiedAndReputablePolicyState:
+ *   0x1 = "on" (enforced)
+ *   0x2 = "evaluation"
+ *   0x0 = "off"
+ *   missing/unreadable = "unknown"
+ */
+function parseSmartAppControlRegOutput(stdout) {
+  const m = /VerifiedAndReputablePolicyState\s+REG_DWORD\s+0x([0-9a-f]+)/i.exec(String(stdout || ''));
+  if (!m) return 'unknown';
+  const val = parseInt(m[1], 16);
+  if (val === 1) return 'on';
+  if (val === 2) return 'evaluation';
+  if (val === 0) return 'off';
+  return 'unknown';
+}
+
+function querySmartAppControlState() {
+  if (process.platform !== 'win32') return Promise.resolve('unknown');
+  return new Promise((resolve) => {
+    execFile(
+      'reg.exe',
+      ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy', '/v', 'VerifiedAndReputablePolicyState'],
+      { encoding: 'utf8', windowsHide: true, timeout: 4000 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve('unknown');
+        resolve(parseSmartAppControlRegOutput(stdout));
+      }
+    );
+  });
+}
+
+function isSacBlockError(res) {
+  if (!res) return false;
+  const hay = `${res.error || ''} ${res.stderr || ''} ${res.errorCode || ''} ${res.errno ?? ''}`.toLowerCase();
+  return (
+    hay.includes('4551') ||
+    hay.includes('0x11c7') ||
+    hay.includes('application control') ||
+    hay.includes('smart app control') ||
+    hay.includes('policy') ||
+    res.errorCode === 'EACCES' ||
+    res.errorCode === 'EPERM' ||
+    res.errorCode === 'UNKNOWN' ||
+    res.errno === -4092 ||
+    res.errno === -4048 ||
+    res.errno === -4094
+  );
 }
 
 /**
@@ -172,40 +230,105 @@ async function unlockGuestNativeInput({ pid, baseBuild, dryRun = false }) {
 }
 
 /**
- * Proactively tests whether Windows allows executing GuestInputUnlock.exe.
- * Detects Windows 11 Smart App Control / WDAC / antivirus blocks before the user joins a match,
- * and reports the helper's Authenticode code-signing status.
+ * Fail-closed two-signal probe for GuestInputUnlock.exe + Windows 11 Smart App Control:
+ * 1. Read-only Registry check (VerifiedAndReputablePolicyState).
+ * 2. Authoritative execution probe (`GuestInputUnlock.exe --probe` must exit 0 with `{"ok":true}`).
+ *
+ * Fail-closed: `canRunHelper` is ONLY true if the process exits 0 with valid JSON `ok === true`
+ * AND it is not an unsigned binary under `sacState === 'on'`.
  */
-async function probeGuestInputHelper() {
+async function probeGuestInputHelper({
+  querySac = querySmartAppControlState,
+  ensureExe = ensureHelperExe,
+  getSig = getHelperSignatureStatus,
+  runProbe = runHelperOnce,
+} = {}) {
   if (process.platform !== 'win32') {
-    return { allowed: true, skipped: true };
+    return {
+      allowed: true,
+      canRunHelper: true,
+      blockedBySac: false,
+      blockedByPolicy: false,
+      helperState: 'ok',
+      sacState: 'unknown',
+      skipped: true,
+      checked: true,
+    };
   }
+
+  const sacState = await querySac().catch(() => 'unknown');
+
   try {
-    const exePath = await ensureHelperExe();
+    const exePath = await ensureExe();
     const [res, signature] = await Promise.all([
-      runHelperOnce(exePath, []),
-      getHelperSignatureStatus(exePath),
+      runProbe(exePath, ['--probe']),
+      getSig(exePath),
     ]);
-    // When allowed, invoking with no args prints valid JSON with code === 1 ("Usage: ...")
-    if (res && res.code === 1 && typeof res.error === 'string' && res.error.includes('Usage:')) {
-      return { allowed: true, blockedByPolicy: false, signature };
+
+    const unsignedUnderSac = sacState === 'on' && !signature?.signed;
+    const probeSucceeded = Boolean(res && res.exitCode === 0 && res.ok === true);
+    const canRunHelper = probeSucceeded && !unsignedUnderSac;
+    const blockedBySac = Boolean(!canRunHelper && (sacState === 'on' || isSacBlockError(res)));
+    const helperState = canRunHelper ? 'ok' : (blockedBySac ? 'blocked_sac' : 'blocked_other');
+
+    if (canRunHelper) {
+      return {
+        allowed: true,
+        canRunHelper: true,
+        blockedBySac: false,
+        blockedByPolicy: false,
+        helperState,
+        sacState,
+        signature,
+        errorCode: null,
+        errno: null,
+        stderr: res.stderr || '',
+        checked: true,
+      };
     }
-    const errText = String(res?.error || '');
-    const sigHint = !signature.signed
-      ? ` (GuestInputUnlock.exe is unsigned: ${signature.status})`
+
+    const errText = unsignedUnderSac && probeSucceeded
+      ? 'Windows 11 Smart App Control is ON and GuestInputUnlock.exe is unsigned'
+      : String(res?.error || 'GuestInputUnlock.exe failed execution probe');
+    const sigHint = signature && !signature.signed
+      ? ` (unsigned: ${signature.status})`
       : '';
+
     return {
       allowed: false,
+      canRunHelper: false,
+      blockedBySac,
       blockedByPolicy: true,
+      helperState,
+      sacState,
       signature,
-      error: (errText || 'Windows Smart App Control or security policy blocked GuestInputUnlock.exe') + sigHint,
+      errorCode: res?.errorCode || null,
+      errno: res?.errno ?? null,
+      stderr: res?.stderr || '',
+      error: `${errText}${sigHint}`,
+      checked: true,
     };
   } catch (err) {
+    const fallbackRes = {
+      error: err?.message || String(err),
+      errorCode: err?.code ? String(err.code) : null,
+      errno: typeof err?.errno === 'number' ? err.errno : null,
+      stderr: '',
+    };
+    const blockedBySac = sacState === 'on' || isSacBlockError(fallbackRes);
     return {
       allowed: false,
+      canRunHelper: false,
+      blockedBySac,
       blockedByPolicy: true,
+      helperState: blockedBySac ? 'blocked_sac' : 'blocked_other',
+      sacState,
       signature: { exists: fs.existsSync(EXE_PATH), signed: false, status: 'Unknown', subject: null, thumbprint: null, timestamped: false },
-      error: err?.message || String(err),
+      errorCode: fallbackRes.errorCode,
+      errno: fallbackRes.errno,
+      stderr: '',
+      error: fallbackRes.error,
+      checked: true,
     };
   }
 }
@@ -216,6 +339,9 @@ module.exports = {
   buildHelperArgs,
   ensureHelperExe,
   getHelperSignatureStatus,
+  parseSmartAppControlRegOutput,
+  querySmartAppControlState,
+  isSacBlockError,
   probeGuestInputHelper,
   unlockGuestNativeInput,
 };
