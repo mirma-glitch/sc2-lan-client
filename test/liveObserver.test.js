@@ -236,6 +236,24 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
     assert.equal(snap2Resp.headers.get('x-replay-seq'), '2');
     assert.equal(snap2Resp.headers.get('x-match-ended'), '1');
     assert.equal(await snap2Resp.text(), 'SNAPSHOT_V2_FINAL');
+
+    // Follow-Observer camera relay: second spectator receives Observer's camera, P2 does NOT
+    const wsObs2 = await connectWs(port);
+    try {
+      const obs2WelcomeP = waitForMsg(wsObs2, (m) => m.type === 'welcome');
+      wsObs2.send(JSON.stringify({ type: 'hello', name: 'Caster2', preferRole: 'caster', hasMap: true }));
+      await obs2WelcomeP;
+
+      const camP = waitForMsg(wsObs2, (m) => m.type === 'observer_camera');
+      wsObs.send(JSON.stringify({ type: 'observer_camera', x: 88.5, y: 42.25, gameLoop: 300 }));
+      const camMsg = await camP;
+      assert.equal(camMsg.fromName, 'Caster1');
+      assert.equal(camMsg.x, 88.5);
+      assert.equal(camMsg.y, 42.25);
+      assert.equal(p2Msgs.some((m) => m.type === 'observer_camera'), false);
+    } finally {
+      try { wsObs2.close(); } catch {}
+    }
   } finally {
     try { wsP2?.close(); } catch {}
     try { wsObs?.close(); } catch {}

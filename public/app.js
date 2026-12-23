@@ -1062,6 +1062,7 @@ function renderGotvBar() {
   const hideBarBtn = document.getElementById('btn-gotv-hide-bar');
   const pure3dBtn = document.getElementById('btn-gotv-pure-3d');
   const casterHudBtn = document.getElementById('btn-gotv-caster-hud');
+  const followSel = document.getElementById('gotv-follow-select');
   const speedBtns = bar.querySelectorAll('.gotv-speed-btn');
 
   if (!isSpectator) {
@@ -1080,6 +1081,22 @@ function renderGotvBar() {
     if (syncBtn) syncBtn.classList.remove('hidden');
     if (hideBarBtn) hideBarBtn.classList.remove('hidden');
     if (pure3dBtn) pure3dBtn.classList.remove('hidden');
+    if (followSel) {
+      const myPeerId = state.room?.myPeerId;
+      const others = (lobby.spectators || []).filter((s) => s.peerId !== myPeerId);
+      followSel.classList.toggle('hidden', others.length === 0);
+      const curFollow = prog.followPeerId || '';
+      const opts = ['<option value="">Camera: Free</option>']
+        .concat(
+          others.map((s) => {
+            const roleLbl = (s.role || 'observer')[0].toUpperCase() + (s.role || 'observer').slice(1);
+            return `<option value="${escapeHtml(s.peerId)}" ${curFollow === s.peerId ? 'selected' : ''}>Follow: ${escapeHtml(s.name)} (${escapeHtml(roleLbl)})</option>`;
+          })
+        )
+        .join('');
+      followSel.innerHTML = opts;
+      followSel.value = curFollow;
+    }
     speedBtns.forEach((b) => {
       b.classList.remove('hidden');
       const sp = Number(b.dataset.speed);
@@ -1107,6 +1124,7 @@ function renderGotvBar() {
     if (syncBtn) syncBtn.classList.add('hidden');
     if (hideBarBtn) hideBarBtn.classList.add('hidden');
     if (pure3dBtn) pure3dBtn.classList.add('hidden');
+    if (followSel) followSel.classList.add('hidden');
     if (liveObs.active) {
       if (pill) pill.textContent = liveObs.matchEnded ? 'GOTV READY' : 'GOTV LIVE';
       if (statusEl) statusEl.textContent = `Live stream ready (Snapshot #${liveObs.seq}) — click to open in SC2`;
@@ -1136,6 +1154,16 @@ document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => 
   try {
     await api('/api/observer/control', { action: 'jump_live' });
     toast('Syncing to live snapshot...');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('gotv-follow-select')?.addEventListener('change', async (e) => {
+  const peerId = e.target.value || null;
+  try {
+    await api('/api/observer/control', { action: 'follow', peerId });
+    toast(peerId ? 'Camera locked to follow Observer!' : 'Switched to Free Camera');
   } catch (err) {
     toast(err.message, 'error');
   }

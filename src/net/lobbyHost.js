@@ -396,6 +396,30 @@ class LobbyHost extends EventEmitter {
         this._handleLiveReplayRelayRequest(ws).catch(() => {
           ws.send({ type: 'live_replay_relay_url', error: 'Failed to upload live replay snapshot to relay' });
         });
+      } else if (
+        msg.type === 'observer_camera' &&
+        found.kind === 'spectator' &&
+        typeof msg.x === 'number' &&
+        typeof msg.y === 'number' &&
+        Number.isFinite(msg.x) &&
+        Number.isFinite(msg.y)
+      ) {
+        // Relay Observer camera coordinates ONLY to other Spectators (zero traffic to P1/P2!)
+        const camMsg = {
+          type: 'observer_camera',
+          fromPeerId: peerId,
+          fromName: found.entry.name,
+          x: msg.x,
+          y: msg.y,
+          gameLoop: typeof msg.gameLoop === 'number' ? msg.gameLoop : 0,
+        };
+        for (const spec of this.spectators) {
+          if (spec.peerId === peerId) continue;
+          const sp = this.peers.get(spec.peerId);
+          if (sp?.ws) {
+            try { sp.ws.send(camMsg); } catch { /* ignore */ }
+          }
+        }
       } else if (msg.type === 'assign_role' && this._isAdmin(peerId)) {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {

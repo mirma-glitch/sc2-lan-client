@@ -490,12 +490,17 @@ class SC2MatchRunner extends EventEmitter {
       hideReplayControls: hideReplayControls || 'timeline',
       playerMeta: Array.isArray(playerMeta) ? playerMeta : [],
       lastCamera: null,
+      lastEmittedCamera: null,
+      followPeerId: null,
+      pendingFollowCamera: null,
+      lastAppliedFollowCamera: null,
       standbyPreloading: false,
       standbyReady: null, // { seq, snapshotLoops, handoffLoop, matchEnded }
       lastTickAt: Date.now(),
       loopAccumulator: 0,
       lastEmitAt: 0,
       lastTelemetryAt: 0,
+      lastCameraPollAt: 0,
     };
 
     await this._loadObserverSnapshot(this.client, initialReplayData, initialSeq, 0, Boolean(initialMatchEnded), true);
@@ -697,6 +702,23 @@ class SC2MatchRunner extends EventEmitter {
     this._emitObserverProgress(true);
   }
 
+  setFollowCameraTarget(peerId) {
+    const st = this._observerState;
+    if (!st) return;
+    st.followPeerId = peerId || null;
+    st.pendingFollowCamera = null;
+    st.lastAppliedFollowCamera = null;
+    this._emitObserverProgress(true);
+  }
+
+  applyFollowedCamera({ x, y }) {
+    const st = this._observerState;
+    if (!st || !st.followPeerId) return;
+    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    st.pendingFollowCamera = { x, y };
+    st.lastCamera = { x, y };
+  }
+
   notifyLiveReplayAvailable({ seq, matchEnded } = {}) {
     const st = this._observerState;
     if (!st) return;
@@ -745,6 +767,7 @@ class SC2MatchRunner extends EventEmitter {
       matchEnded: st.matchEnded,
       seamlessDualBuffer: Boolean(st.seamlessDualBuffer && this._standbyClient),
       hideReplayControls: st.hideReplayControls,
+      followPeerId: st.followPeerId || null,
     });
   }
 
@@ -835,22 +858,53 @@ class SC2MatchRunner extends EventEmitter {
             }
           }
 
-          // Sample live Observer raw telemetry (~2 Hz) for the Pro Caster Overlay HUD + camera sync
-          if (now - st.lastTelemetryAt >= 500) {
-            st.lastTelemetryAt = now;
+          // Apply followed Observer's camera smoothly if Caster is locked to an Observer
+          if (st.followPeerId && st.pendingFollowCamera) {
+            const target = st.pendingFollowCamera;
+            st.pendingFollowCamera = null;
+            const prev = st.lastAppliedFollowCamera;
+            const moved = !prev || Math.hypot(target.x - prev.x, target.y - prev.y) >= 0.25;
+            if (moved) {
+              st.lastAppliedFollowCamera = target;
+              try {
+                await this.client.obsAction([{ cameraMove: { x: target.x, y: target.y } }]);
+              } catch { /* non-fatal */ }
+            }
+          }
+
+          // Sample live Observer raw telemetry (~2 Hz) & broadcast camera (~6 Hz when not following)
+          const needTelemetry = now - st.lastTelemetryAt >= 500;
+          const needCameraPoll = !st.followPeerId && (now - st.lastCameraPollAt >= 160);
+          if (needTelemetry || needCameraPoll) {
+            if (needCameraPoll) st.lastCameraPollAt = now;
+            if (needTelemetry) st.lastTelemetryAt = now;
             try {
               const obs = await this.client.observation({});
               if (obs.observation?.rawData) {
-                if (obs.observation.rawData.camera) {
-                  st.lastCamera = obs.observation.rawData.camera;
+                const cam = obs.observation.rawData.camera;
+                if (cam && typeof cam.x === 'number' && typeof cam.y === 'number') {
+                  st.lastCamera = cam;
+                  if (!st.followPeerId) {
+                    const prevCam = st.lastEmittedCamera;
+                    if (!prevCam || Math.hypot(cam.x - prevCam.x, cam.y - prevCam.y) >= 0.25) {
+                      st.lastEmittedCamera = { x: cam.x, y: cam.y };
+                      this.emit('observer_camera', {
+                        x: cam.x,
+                        y: cam.y,
+                        gameLoop: obs.observation.gameLoop || st.currentLoop,
+                      });
+                    }
+                  }
                 }
-                const telem = buildBroadcastTelemetry({
-                  gameLoop: obs.observation.gameLoop || st.currentLoop,
-                  mapName: st.mapName,
-                  playerMeta: st.playerMeta,
-                  rawData: obs.observation.rawData,
-                });
-                this.emit('observer_telemetry', telem);
+                if (needTelemetry) {
+                  const telem = buildBroadcastTelemetry({
+                    gameLoop: obs.observation.gameLoop || st.currentLoop,
+                    mapName: st.mapName,
+                    playerMeta: st.playerMeta,
+                    rawData: obs.observation.rawData,
+                  });
+                  this.emit('observer_telemetry', telem);
+                }
               }
             } catch { /* non-fatal */ }
           }

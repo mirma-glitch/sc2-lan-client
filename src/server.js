@@ -78,6 +78,7 @@ class LocalAppDaemon {
     this._observerAutoLaunchPending = false;
     this.observerProgress = null;
     this.observerTelemetry = null;
+    this.followObserverPeerId = null;
 
     // Active SC2 match runner
     this.matchRunner = null;
@@ -481,6 +482,9 @@ class LocalAppDaemon {
           this.matchRunner.jumpToLive();
         } else if (body.action === 'hide_controls') {
           this.matchRunner.setReplayControlsMode(body.mode || 'timeline');
+        } else if (body.action === 'follow') {
+          this.followObserverPeerId = body.peerId || null;
+          this.matchRunner.setFollowCameraTarget(this.followObserverPeerId);
         }
         return this._sendJson(res, 200, { ok: true });
       }
@@ -738,6 +742,15 @@ class LocalAppDaemon {
           const prevSha = this.guestLobbyState?.map?.sha256;
           const prevModSha = this.guestLobbyState?.observerInterface?.sha256;
           this.guestLobbyState = msg.state;
+          if (this.followObserverPeerId) {
+            const stillPresent = (msg.state.spectators || []).some((s) => s.peerId === this.followObserverPeerId);
+            if (!stillPresent) {
+              this.followObserverPeerId = null;
+              if (this.matchRunner?._observerState) {
+                this.matchRunner.setFollowCameraTarget(null);
+              }
+            }
+          }
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           if (msg.state.map && msg.state.map.sha256 !== prevSha) {
             this._syncGuestMap(msg.state.map).catch(() => {});
@@ -793,6 +806,14 @@ class LocalAppDaemon {
             this._guestStartLiveObserver().catch((err) => {
               this._setMatchStatus('error', err.message || 'Failed to launch GOTV Live Observer');
             });
+          }
+        } else if (msg.type === 'observer_camera') {
+          if (
+            this.followObserverPeerId &&
+            msg.fromPeerId === this.followObserverPeerId &&
+            this.matchRunner?._observerState
+          ) {
+            this.matchRunner.applyFollowedCamera(msg);
           }
         } else if (msg.type === 'kicked' || msg.type === 'lobby_closed') {
           this._broadcastUi({ type: 'toast', level: 'warn', message: msg.message || 'Disconnected from lobby.' });
@@ -1014,6 +1035,7 @@ class LocalAppDaemon {
     this._observerAutoLaunchPending = false;
     this.observerProgress = null;
     this.observerTelemetry = null;
+    this.followObserverPeerId = null;
     this._broadcastUi({ type: 'observer_progress', observerProgress: null });
     this._broadcastUi({ type: 'room_update', room: null });
   }
@@ -1424,6 +1446,18 @@ class LocalAppDaemon {
     runner.on('observer_telemetry', (telem) => {
       this.observerTelemetry = telem;
       this._broadcastUi({ type: 'observer_telemetry', telemetry: telem });
+    });
+    runner.on('observer_camera', (cam) => {
+      if (!this.followObserverPeerId && this.guestWs && this.guestWs.readyState === 1) {
+        try {
+          this.guestWs.send(JSON.stringify({
+            type: 'observer_camera',
+            x: cam.x,
+            y: cam.y,
+            gameLoop: cam.gameLoop,
+          }));
+        } catch { /* ignore */ }
+      }
     });
     runner.on('ended', () => {
       if (this.matchRunner === runner) this.matchRunner = null;
