@@ -1,0 +1,95 @@
+name: Release Zip
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.2.0)'
+        required: true
+        default: 'v2.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build clean release zip
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $stage = Join-Path $env:RUNNER_TEMP "SC2-LAN-Client-$tag"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          $items = @(
+            'Launch-SC2-LAN.bat',
+            'package.json',
+            'README.md',
+            'LICENSE',
+            'src',
+            'public',
+            'docs',
+            'scripts',
+            'hotkeys',
+            'interfaces',
+            'master-server',
+            'test'
+          )
+          foreach ($item in $items) {
+            if (Test-Path $item) {
+              Copy-Item -Path $item -Destination (Join-Path $stage $item) -Recurse -Force
+            }
+          }
+
+          # Create clean empty runtime directories (no personal config/history/replays)
+          foreach ($dir in @('data', 'maps', 'replays')) {
+            New-Item -ItemType Directory -Path (Join-Path $stage $dir) -Force | Out-Null
+          }
+
+          $zipName = "SC2-LAN-Client-$tag.zip"
+          $zipPath = Join-Path (Get-Location) $zipName
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: SC2 LAN Client ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          body: |
+            ### Quick Start
+            1. Download **`${{ env.ZIP_NAME }}`** below and extract it anywhere.
+            2. Make sure [Node.js v22+](https://nodejs.org/) and StarCraft II (`Base98745`) are installed.
+            3. Double-click **`Launch-SC2-LAN.bat`** — SC2 is auto-detected across all drives.
+
+            ### Highlights in ${{ env.RELEASE_TAG }}
+            - **Zero-Port-Forwarding 1v1 LAN/WAN Multiplayer** (STUN UDP Hole-Punching + 3x FEC + Relay fallback + Smart App Control Auto-Swap)
+            - **Custom Tab Lobby:** Optional salted SHA-256 lobby passwords, Players + Spectators (`Caster` / `Observer` / `Referee`) roster, live pre-game & in-game ping pills
+            - **Seamless Dual-Buffer GOTV Live Observer:** Live in-engine 3D observing (~8–12s behind live, 0 ms loading screen swaps, 100% Smart App Control safe, zero impact on P1 ↔ P2 lockstep)
+            - **Follow-Observer 3D Camera Sync:** Casters lock their 3D camera onto a dedicated Observer in 1 click
+            - **Pro Caster HUD (`/caster-hud`):** Transparent OBS Browser Source with `Observer++`, `WCS 3.0`, and `Minimal` layouts + 1-click Hide Replay Bar / Pure 3D Viewport
+          files: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
