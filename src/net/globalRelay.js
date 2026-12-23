@@ -6,10 +6,23 @@ const DEFAULT_CHANNEL = 'sc2lan_global_lobby_bus_v1_98745';
 const RELAY_BASE = 'https://ntfy.sh';
 const RELAY_WS_BASE = 'wss://ntfy.sh';
 const HEARTBEAT_INTERVAL_MS = 30000;
+const CF_HEARTBEAT_INTERVAL_MS = 45000;
 const LOBBY_TTL_MS = 90000;
+const CF_LOBBY_TTL_MS = 120000;
 const DISCOVER_REPLY_COOLDOWN_MS = 15000;
 const BASE_BACKOFF_MS = 5000;
 const MAX_BACKOFF_MS = 120000;
+
+function normalizeRelayUrl(url) {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function toWsBaseUrl(httpUrl) {
+  return httpUrl.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+}
 
 function isValidIpv4(ip) {
   if (typeof ip !== 'string') return false;
@@ -98,15 +111,18 @@ function validateIncomingBeacon(msg) {
 }
 
 /**
- * Zero-config built-in Global Lobby Relay.
- * Connects automatically on startup so anyone running the app anywhere in the world
- * immediately sees all open games without configuring servers or typing IP addresses.
+ * Global Lobby Browser bus.
+ * - Primary: Self-hosted Cloudflare Worker Relay (`relayUrl` configured) using
+ *   WebSocket Hibernation push (`/ws/directory`) + authenticated `POST/DELETE /api/lobbies`.
+ * - Fallback: Built-in `ntfy.sh` beacon bus when `relayUrl` is empty.
  */
 class GlobalRelay extends EventEmitter {
-  constructor(channel = DEFAULT_CHANNEL, { fetchImpl = null, nowFn = Date.now } = {}) {
+  constructor(channel = DEFAULT_CHANNEL, { relayUrl = '', fetchImpl = null, wsFactory = null, nowFn = Date.now } = {}) {
     super();
-    this.channel = channel;
+    this.channel = channel || DEFAULT_CHANNEL;
+    this.relayUrl = normalizeRelayUrl(relayUrl);
     this._fetch = fetchImpl || ((...args) => fetch(...args));
+    this._wsFactory = wsFactory || ((url) => new WebSocket(url));
     this._now = nowFn;
     this.ws = null;
     this.connected = false;
@@ -117,25 +133,73 @@ class GlobalRelay extends EventEmitter {
     this.lastDiscoverReplyAt = 0;
     this._initialDiscoverSent = false;
 
+    // Cloudflare authenticated host token (per active hosted lobby)
+    this._hostToken = null;
+    this._hostTokenLobbyId = null;
+
     // Publish backoff & status tracking
     this._consecutiveFailures = 0;
     this._backoffUntil = 0;
-    this.lastPublishStatus = null; // { publishOk, statusCode, retryAfterSec, privateIpBlocked, error, ts }
+    this.lastPublishStatus = null; // { publishOk, provider, statusCode, retryAfterSec, privateIpBlocked, error, ts }
 
     this.heartbeatTimer = null;
     this.pruneTimer = null;
     this.reconnectTimer = null;
   }
 
+  get provider() {
+    return this.relayUrl ? 'cloudflare' : 'ntfy';
+  }
+
+  setRelayUrl(newUrl) {
+    const normalized = normalizeRelayUrl(newUrl);
+    if (normalized === this.relayUrl) return;
+
+    const wasAdvertising = this.getLobbySummaryFn;
+    const prevLobbyId = this.lastAnnouncedId;
+    if (wasAdvertising) {
+      this.stopAdvertising(prevLobbyId).catch(() => {});
+    }
+
+    this.relayUrl = normalized;
+    this._hostToken = null;
+    this._hostTokenLobbyId = null;
+    this._consecutiveFailures = 0;
+    this._backoffUntil = 0;
+    this._initialDiscoverSent = false;
+    this.lobbies.clear();
+    this.emit('update', this.getLobbies());
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      this.connected = false;
+      try { oldWs.close(); } catch { /* ignore */ }
+    }
+
+    if (!this.stopped) {
+      this._connect();
+      if (wasAdvertising) {
+        this.advertise(wasAdvertising);
+      }
+    }
+  }
+
   start() {
     this.stopped = false;
     this._connect();
 
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
     this.pruneTimer = setInterval(() => {
       const now = this._now();
+      const ttl = this.relayUrl ? CF_LOBBY_TTL_MS : LOBBY_TTL_MS;
       let changed = false;
       for (const [id, lobby] of this.lobbies) {
-        if (now - lobby.lastSeen > LOBBY_TTL_MS) {
+        if (now - lobby.lastSeen > ttl) {
           this.lobbies.delete(id);
           changed = true;
         }
@@ -153,25 +217,48 @@ class GlobalRelay extends EventEmitter {
       this.ws = null;
     }
 
-    const ws = new WebSocket(`${RELAY_WS_BASE}/${this.channel}/ws`);
+    const wsUrl = this.relayUrl
+      ? `${toWsBaseUrl(this.relayUrl)}/ws/directory`
+      : `${RELAY_WS_BASE}/${this.channel}/ws`;
+
+    let ws;
+    try {
+      ws = this._wsFactory(wsUrl);
+    } catch {
+      if (!this.stopped) {
+        this.reconnectTimer = setTimeout(() => this._connect(), 3000);
+      }
+      return;
+    }
     this.ws = ws;
 
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
       this.connected = true;
-      this.emit('status', { connected: true });
-      // Send discover ONLY on initial connect (not on every automatic reconnect)
-      if (!this._initialDiscoverSent) {
+      this.emit('status', { connected: true, provider: this.provider });
+      if (!this.relayUrl && !this._initialDiscoverSent) {
+        // ntfy.sh fallback: send discover ONLY on initial connect
         this._initialDiscoverSent = true;
         this.requestDiscover();
       }
-      // If we are hosting, announce our own lobby immediately
       if (this.getLobbySummaryFn) {
         this._publishBeacon();
       }
     });
 
     ws.addEventListener('message', (ev) => {
+      if (this.ws !== ws) return;
+      if (this.relayUrl) {
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        this._handleCloudflareMessage(msg);
+        return;
+      }
+
       let envelope;
       try {
         envelope = JSON.parse(ev.data);
@@ -193,7 +280,7 @@ class GlobalRelay extends EventEmitter {
       if (this.ws === ws) {
         this.ws = null;
         this.connected = false;
-        this.emit('status', { connected: false });
+        this.emit('status', { connected: false, provider: this.provider });
         if (!this.stopped) {
           this.reconnectTimer = setTimeout(() => this._connect(), 3000);
         }
@@ -203,6 +290,38 @@ class GlobalRelay extends EventEmitter {
     ws.addEventListener('error', () => {
       // close event handles reconnect
     });
+  }
+
+  _handleCloudflareMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'snapshot' && Array.isArray(msg.lobbies)) {
+      this.lobbies.clear();
+      const now = this._now();
+      for (const raw of msg.lobbies) {
+        const validated = validateIncomingBeacon(raw);
+        if (validated) {
+          validated.lastSeen = typeof raw.lastSeen === 'number' ? raw.lastSeen : now;
+          this.lobbies.set(validated.id, validated);
+        }
+      }
+      this.emit('update', this.getLobbies());
+      return;
+    }
+
+    if (msg.type === 'lobby_upsert' && msg.lobby) {
+      const validated = validateIncomingBeacon(msg.lobby);
+      if (!validated) return;
+      validated.lastSeen = this._now();
+      this.lobbies.set(validated.id, validated);
+      this.emit('update', this.getLobbies());
+      return;
+    }
+
+    if (msg.type === 'lobby_removed' && typeof msg.lobbyId === 'string') {
+      if (this.lobbies.delete(msg.lobbyId)) {
+        this.emit('update', this.getLobbies());
+      }
+    }
   }
 
   _handleRelayMessage(msg) {
@@ -238,9 +357,117 @@ class GlobalRelay extends EventEmitter {
   }
 
   _setPublishStatus(statusObj) {
-    this.lastPublishStatus = { ...statusObj, ts: this._now() };
+    this.lastPublishStatus = { provider: this.provider, ...statusObj, ts: this._now() };
     this.emit('publish_status', this.lastPublishStatus);
     return this.lastPublishStatus;
+  }
+
+  async _publishCloudflareLobby(summary) {
+    const now = this._now();
+    if (now < this._backoffUntil) {
+      const remainingSec = Math.ceil((this._backoffUntil - now) / 1000);
+      return {
+        publishOk: false,
+        provider: 'cloudflare',
+        skippedBackoff: true,
+        statusCode: this.lastPublishStatus?.statusCode || 429,
+        retryAfterSec: remainingSec,
+        error: `Backing off for ${remainingSec}s`,
+      };
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const headers = { 'Content-Type': 'application/json' };
+    const body = { ...summary };
+    if (this._hostToken && this._hostTokenLobbyId === summary.id) {
+      headers.Authorization = `Bearer ${this._hostToken}`;
+      body.hostToken = this._hostToken;
+    }
+
+    try {
+      const resp = await this._fetch(`${this.relayUrl}/api/lobbies`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+
+      let json = null;
+      try {
+        json = resp?.json ? await resp.json() : null;
+      } catch {
+        json = null;
+      }
+
+      if (!resp || !resp.ok) {
+        const statusCode = resp?.status ?? 0;
+        const retryHeader = resp?.headers?.get ? resp.headers.get('retry-after') : null;
+        const retryAfterSec = parseRetryAfterSec(retryHeader);
+        this._consecutiveFailures += 1;
+        const expDelayMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, this._consecutiveFailures - 1));
+        const backoffMs = retryAfterSec ? Math.max(retryAfterSec * 1000, BASE_BACKOFF_MS) : expDelayMs;
+        this._backoffUntil = this._now() + backoffMs;
+        const effectiveRetrySec = Math.ceil(backoffMs / 1000);
+        const errMsg = json?.error || `Cloudflare relay publish failed (HTTP ${statusCode || 'network'})`;
+        return this._setPublishStatus({
+          publishOk: false,
+          provider: 'cloudflare',
+          statusCode,
+          retryAfterSec: effectiveRetrySec,
+          privateIpBlocked: false,
+          error: errMsg,
+        });
+      }
+
+      this._consecutiveFailures = 0;
+      this._backoffUntil = 0;
+      if (json?.hostToken) {
+        this._hostToken = json.hostToken;
+        this._hostTokenLobbyId = summary.id;
+      }
+      return this._setPublishStatus({
+        publishOk: true,
+        provider: 'cloudflare',
+        statusCode: resp.status,
+        retryAfterSec: null,
+        privateIpBlocked: false,
+        error: null,
+      });
+    } catch (err) {
+      this._consecutiveFailures += 1;
+      const expDelayMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, this._consecutiveFailures - 1));
+      this._backoffUntil = this._now() + expDelayMs;
+      const effectiveRetrySec = Math.ceil(expDelayMs / 1000);
+      return this._setPublishStatus({
+        publishOk: false,
+        provider: 'cloudflare',
+        statusCode: 0,
+        retryAfterSec: effectiveRetrySec,
+        privateIpBlocked: false,
+        error: err?.message || 'Cloudflare relay network error',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async _deleteCloudflareLobby(lobbyId, token) {
+    if (!this.relayUrl || !lobbyId || !token) return false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const resp = await this._fetch(`${this.relayUrl}/api/lobbies/${encodeURIComponent(lobbyId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: ctrl.signal,
+      });
+      return Boolean(resp && resp.ok);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async _publish(payload, { isBeacon = false } = {}) {
@@ -249,6 +476,7 @@ class GlobalRelay extends EventEmitter {
       const remainingSec = Math.ceil((this._backoffUntil - now) / 1000);
       return {
         publishOk: false,
+        provider: 'ntfy',
         skippedBackoff: true,
         statusCode: this.lastPublishStatus?.statusCode || 429,
         retryAfterSec: remainingSec,
@@ -279,6 +507,7 @@ class GlobalRelay extends EventEmitter {
           : `Global relay publish failed (HTTP ${statusCode || 'network'})`;
         return this._setPublishStatus({
           publishOk: false,
+          provider: 'ntfy',
           statusCode,
           retryAfterSec: effectiveRetrySec,
           privateIpBlocked: false,
@@ -291,13 +520,14 @@ class GlobalRelay extends EventEmitter {
       if (isBeacon) {
         return this._setPublishStatus({
           publishOk: true,
+          provider: 'ntfy',
           statusCode: resp.status,
           retryAfterSec: null,
           privateIpBlocked: false,
           error: null,
         });
       }
-      return { publishOk: true, statusCode: resp.status, retryAfterSec: null, error: null };
+      return { publishOk: true, provider: 'ntfy', statusCode: resp.status, retryAfterSec: null, error: null };
     } catch (err) {
       this._consecutiveFailures += 1;
       const expDelayMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, this._consecutiveFailures - 1));
@@ -305,6 +535,7 @@ class GlobalRelay extends EventEmitter {
       const effectiveRetrySec = Math.ceil(expDelayMs / 1000);
       return this._setPublishStatus({
         publishOk: false,
+        provider: 'ntfy',
         statusCode: 0,
         retryAfterSec: effectiveRetrySec,
         privateIpBlocked: false,
@@ -315,7 +546,26 @@ class GlobalRelay extends EventEmitter {
     }
   }
 
-  requestDiscover() {
+  async requestDiscover() {
+    if (this.relayUrl) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const resp = await this._fetch(`${this.relayUrl}/api/lobbies`, { signal: ctrl.signal });
+        if (resp && resp.ok) {
+          const json = await resp.json();
+          if (Array.isArray(json?.lobbies)) {
+            this._handleCloudflareMessage({ type: 'snapshot', lobbies: json.lobbies });
+          }
+          return { publishOk: true, provider: 'cloudflare', statusCode: resp.status };
+        }
+        return { publishOk: false, provider: 'cloudflare', statusCode: resp?.status ?? 0 };
+      } catch (err) {
+        return { publishOk: false, provider: 'cloudflare', statusCode: 0, error: err?.message };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     return this._publish({ type: 'discover', ts: this._now() }, { isBeacon: false });
   }
 
@@ -338,6 +588,9 @@ class GlobalRelay extends EventEmitter {
     }
 
     this.lastAnnouncedId = summary.id;
+    if (this.relayUrl) {
+      return this._publishCloudflareLobby(summary);
+    }
     return this._publish({ type: 'lobby_beacon', ...summary }, { isBeacon: true });
   }
 
@@ -347,7 +600,8 @@ class GlobalRelay extends EventEmitter {
     this._consecutiveFailures = 0;
     this._backoffUntil = 0;
     this._publishBeacon();
-    this.heartbeatTimer = setInterval(() => this._publishBeacon(), HEARTBEAT_INTERVAL_MS);
+    const interval = this.relayUrl ? CF_HEARTBEAT_INTERVAL_MS : HEARTBEAT_INTERVAL_MS;
+    this.heartbeatTimer = setInterval(() => this._publishBeacon(), interval);
   }
 
   async stopAdvertising(lobbyId) {
@@ -356,12 +610,19 @@ class GlobalRelay extends EventEmitter {
       this.heartbeatTimer = null;
     }
     const idToClose = lobbyId || this.lastAnnouncedId;
+    const tokenToUse = this._hostTokenLobbyId === idToClose ? this._hostToken : null;
     this.getLobbySummaryFn = null;
     this.lastAnnouncedId = null;
+    this._hostToken = null;
+    this._hostTokenLobbyId = null;
     this.lastPublishStatus = null;
 
     if (idToClose) {
-      await this._publish({ type: 'lobby_closed', id: idToClose }, { isBeacon: false });
+      if (this.relayUrl) {
+        await this._deleteCloudflareLobby(idToClose, tokenToUse);
+      } else {
+        await this._publish({ type: 'lobby_closed', id: idToClose }, { isBeacon: false });
+      }
     }
   }
 
@@ -392,8 +653,12 @@ module.exports = {
   GlobalRelay,
   DEFAULT_CHANNEL,
   HEARTBEAT_INTERVAL_MS,
+  CF_HEARTBEAT_INTERVAL_MS,
   LOBBY_TTL_MS,
+  CF_LOBBY_TTL_MS,
   DISCOVER_REPLY_COOLDOWN_MS,
+  normalizeRelayUrl,
+  toWsBaseUrl,
   isValidIpv4,
   isPrivateOrNonPublicIp,
   isValidPort,

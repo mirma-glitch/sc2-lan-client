@@ -57,6 +57,7 @@ class LobbyHost extends EventEmitter {
     realtime = true,
     hostUnlockBlocked = false,
     hostHelperStatus = null,
+    relayUrl = '',
   }) {
     super();
     this.id = crypto.randomBytes(6).toString('hex');
@@ -92,7 +93,8 @@ class LobbyHost extends EventEmitter {
 
     this.httpServer = null;
     this.wsServer = new SimpleWSServer();
-    this.relayHost = new RelayLobbyHost(this.id);
+    this.relayUrl = String(relayUrl || '').trim();
+    this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
     this._relayMapUrlCache = new Map(); // sha256 -> url
     this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded }
     this._liveReplaySeq = 0;
@@ -1053,7 +1055,7 @@ class LobbyHost extends EventEmitter {
     let url = this._relayMapUrlCache.get(cacheKey);
     if (!url) {
       const buf = fs.readFileSync(this.map.fullPath);
-      url = await uploadMapToRelay(this.id, this.map.fileName, buf);
+      url = await uploadMapToRelay(this.id, this.map.fileName, buf, { relayUrl: this.relayUrl });
       if (url) this._relayMapUrlCache.set(cacheKey, url);
     }
     if (url) {
@@ -1072,7 +1074,7 @@ class LobbyHost extends EventEmitter {
     let url = this._relayMapUrlCache.get(cacheKey);
     if (!url) {
       const buf = fs.readFileSync(this.observerInterface.fullPath);
-      url = await uploadMapToRelay(this.id, this.observerInterface.fileName, buf);
+      url = await uploadMapToRelay(this.id, this.observerInterface.fileName, buf, { relayUrl: this.relayUrl });
       if (url) this._relayMapUrlCache.set(cacheKey, url);
     }
     if (url) {
@@ -1132,7 +1134,7 @@ class LobbyHost extends EventEmitter {
     const { seq, data, size, matchEnded } = this.liveReplay;
     let url = this._relayLiveReplayUrlCache.get(seq);
     if (!url) {
-      url = await uploadMapToRelay(this.id, `live_${seq}.SC2Replay`, data);
+      url = await uploadMapToRelay(this.id, `live_${seq}.SC2Replay`, data, { relayUrl: this.relayUrl });
       if (url) this._relayLiveReplayUrlCache.set(seq, url);
     }
     if (url) {

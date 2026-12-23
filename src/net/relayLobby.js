@@ -7,21 +7,43 @@ const RELAY_BASE = 'https://ntfy.sh';
 const RELAY_WS_BASE = 'wss://ntfy.sh';
 const ROOM_TOPIC_PREFIX = 'sc2lan_room_v1_';
 
-function getRoomTopic(lobbyId) {
-  const safe = String(lobbyId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-  return `${ROOM_TOPIC_PREFIX}${safe}`;
+function normalizeRelayUrl(url) {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return '';
+  return trimmed;
 }
 
-async function publishRoomMessage(topic, envelope) {
+function toWsBaseUrl(httpUrl) {
+  return httpUrl.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+}
+
+function sanitizeRoomId(lobbyId) {
+  return String(lobbyId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+}
+
+function sanitizeBlobKey(fileName) {
+  const base = String(fileName || 'blob.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const suffix = crypto.randomBytes(4).toString('hex');
+  const trimmedBase = base.slice(0, Math.max(1, 80 - suffix.length - 1));
+  return `${suffix}_${trimmedBase}`;
+}
+
+function getRoomTopic(lobbyId) {
+  return `${ROOM_TOPIC_PREFIX}${sanitizeRoomId(lobbyId)}`;
+}
+
+async function publishRoomMessage(topic, envelope, fetchImpl = null) {
+  const doFetch = fetchImpl || ((...args) => fetch(...args));
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const resp = await fetch(`${RELAY_BASE}/${topic}`, {
+    const resp = await doFetch(`${RELAY_BASE}/${topic}`, {
       method: 'POST',
       body: JSON.stringify(envelope),
       signal: ctrl.signal,
     });
-    return resp.ok;
+    return Boolean(resp && resp.ok);
   } catch {
     return false;
   } finally {
@@ -30,15 +52,45 @@ async function publishRoomMessage(topic, envelope) {
 }
 
 /**
- * Uploads a map file to a temporary ntfy.sh attachment topic so NAT-bound hosts
- * can share .SC2Map files with guests without needing an open HTTP port.
+ * Uploads a map, observer interface mod, or live replay snapshot to the active relay
+ * so NAT-bound hosts can share binary files without needing an open HTTP port.
+ * Uses Cloudflare Worker `/api/room/:roomId/blob/:key` when `relayUrl` is configured,
+ * falling back to `ntfy.sh` attachment uploads when empty.
  */
-async function uploadMapToRelay(lobbyId, fileName, buffer) {
-  const topic = `sc2lan_map_v1_${String(lobbyId || '').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+async function uploadMapToRelay(lobbyId, fileName, buffer, { relayUrl = '', fetchImpl = null } = {}) {
+  const doFetch = fetchImpl || ((...args) => fetch(...args));
+  const cfBase = normalizeRelayUrl(relayUrl);
+  const safeRoom = sanitizeRoomId(lobbyId);
+
+  if (cfBase) {
+    const key = sanitizeBlobKey(fileName);
+    const blobUrl = `${cfBase}/api/room/${encodeURIComponent(safeRoom)}/blob/${encodeURIComponent(key)}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30000);
+    try {
+      const resp = await doFetch(blobUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': String(fileName || key),
+        },
+        body: buffer,
+        signal: ctrl.signal,
+      });
+      if (!resp || !resp.ok) return null;
+      return blobUrl;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const topic = `sc2lan_map_v1_${safeRoom}`;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 30000);
   try {
-    const resp = await fetch(`${RELAY_BASE}/${topic}`, {
+    const resp = await doFetch(`${RELAY_BASE}/${topic}`, {
       method: 'PUT',
       headers: {
         Filename: fileName,
@@ -46,7 +98,7 @@ async function uploadMapToRelay(lobbyId, fileName, buffer) {
       body: buffer,
       signal: ctrl.signal,
     });
-    if (!resp.ok) return null;
+    if (!resp || !resp.ok) return null;
     const json = await resp.json();
     return json?.attachment?.url || null;
   } catch {
@@ -74,12 +126,13 @@ class RelayPeerSocket extends EventEmitter {
 
   send(data) {
     if (this.closed) return;
-    // Binary TCP chunks should flow over Direct UDP RUDP; ignore raw buffers on HTTP relay
+    // Binary TCP chunks should flow over Direct UDP RUDP; ignore raw buffers on signaling relay
     if (Buffer.isBuffer(data)) return;
     const payload = typeof data === 'string' ? JSON.parse(data) : data;
     this._outQueue.push(payload);
     if (!this._flushTimer) {
-      this._flushTimer = setTimeout(() => this._flush(), 45);
+      const delay = this.relayHost.isCloudflare ? 10 : 45;
+      this._flushTimer = setTimeout(() => this._flush(), delay);
     }
   }
 
@@ -112,17 +165,25 @@ class RelayPeerSocket extends EventEmitter {
  * Host-side Relay Signaling Channel.
  * Runs alongside LobbyHost's local TCP/WS server so guests behind NAT (or joining a NAT-bound host)
  * can connect with ZERO port forwarding.
+ * Uses Cloudflare Worker `/ws/room/:roomId?role=host` when `relayUrl` is configured,
+ * falling back to `ntfy.sh` when empty.
  */
 class RelayLobbyHost extends EventEmitter {
-  constructor(lobbyId) {
+  constructor(lobbyId, { relayUrl = '', wsFactory = null, fetchImpl = null } = {}) {
     super();
     this.lobbyId = lobbyId;
+    this.roomId = sanitizeRoomId(lobbyId);
+    this.relayUrl = normalizeRelayUrl(relayUrl);
+    this.isCloudflare = Boolean(this.relayUrl);
     this.topic = getRoomTopic(lobbyId);
+    this._wsFactory = wsFactory || ((url) => new WebSocket(url));
+    this._fetch = fetchImpl || null;
     this.ws = null;
     this.stopped = false;
     this.reconnectTimer = null;
     this.peers = new Map(); // clientId -> RelayPeerSocket
     this.seenSeq = new Map(); // clientId -> lastSeq
+    this._pendingSends = [];
   }
 
   start() {
@@ -137,24 +198,55 @@ class RelayLobbyHost extends EventEmitter {
       this.ws = null;
     }
 
-    const ws = new WebSocket(`${RELAY_WS_BASE}/${this.topic}/ws`);
+    const wsUrl = this.isCloudflare
+      ? `${toWsBaseUrl(this.relayUrl)}/ws/room/${encodeURIComponent(this.roomId)}?role=host`
+      : `${RELAY_WS_BASE}/${this.topic}/ws`;
+
+    let ws;
+    try {
+      ws = this._wsFactory(wsUrl);
+    } catch {
+      if (!this.stopped) {
+        this.reconnectTimer = setTimeout(() => this._connect(), 2500);
+      }
+      return;
+    }
     this.ws = ws;
 
-    ws.addEventListener('message', (ev) => {
-      let envelope;
-      try {
-        envelope = JSON.parse(ev.data);
-      } catch {
-        return;
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
+      if (this.isCloudflare && this._pendingSends.length) {
+        const queued = this._pendingSends.splice(0, this._pendingSends.length);
+        for (const envelope of queued) {
+          try { ws.send(JSON.stringify(envelope)); } catch { /* ignore */ }
+        }
       }
-      if (envelope.event !== 'message' || !envelope.message) return;
+    });
 
+    ws.addEventListener('message', (ev) => {
+      if (this.ws !== ws) return;
       let msg;
-      try {
-        msg = JSON.parse(envelope.message);
-      } catch {
-        return;
+      if (this.isCloudflare) {
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+      } else {
+        let envelope;
+        try {
+          envelope = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (envelope.event !== 'message' || !envelope.message) return;
+        try {
+          msg = JSON.parse(envelope.message);
+        } catch {
+          return;
+        }
       }
+
       if (!msg || msg.to !== 'host' || !msg.from) return;
 
       const clientId = String(msg.from);
@@ -197,9 +289,27 @@ class RelayLobbyHost extends EventEmitter {
     ws.addEventListener('error', () => {});
   }
 
-  _sendToClient(clientId, batch) {
+  _sendEnvelope(envelope) {
     if (this.stopped) return;
-    publishRoomMessage(this.topic, {
+    if (this.isCloudflare) {
+      if (this.ws && this.ws.readyState === 1) {
+        try {
+          this.ws.send(JSON.stringify(envelope));
+          return;
+        } catch {
+          // queue below
+        }
+      }
+      if (this._pendingSends.length < 100) {
+        this._pendingSends.push(envelope);
+      }
+      return;
+    }
+    publishRoomMessage(this.topic, envelope, this._fetch);
+  }
+
+  _sendToClient(clientId, batch) {
+    this._sendEnvelope({
       from: 'host',
       to: clientId,
       batch,
@@ -209,7 +319,7 @@ class RelayLobbyHost extends EventEmitter {
   _notifyPeerClosed(clientId) {
     this.peers.delete(clientId);
     if (!this.stopped) {
-      publishRoomMessage(this.topic, {
+      this._sendEnvelope({
         from: 'host',
         to: clientId,
         type: 'bye',
@@ -225,6 +335,7 @@ class RelayLobbyHost extends EventEmitter {
 
   close() {
     this.stopped = true;
+    this._pendingSends = [];
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -248,12 +359,19 @@ class RelayLobbyHost extends EventEmitter {
  * Guest-side Relay Signaling Client.
  * Exposes a WebSocket-compatible interface (readyState, send, close, addEventListener)
  * so server.js can treat direct WS and zero-port-forward relay guests identically.
+ * Uses Cloudflare Worker `/ws/room/:roomId?role=peer&peerId=...` when `relayUrl` is configured,
+ * falling back to `ntfy.sh` when empty.
  */
 class RelayLobbyClient {
-  constructor(lobbyId) {
+  constructor(lobbyId, { relayUrl = '', wsFactory = null, fetchImpl = null } = {}) {
     this.lobbyId = lobbyId;
+    this.roomId = sanitizeRoomId(lobbyId);
+    this.relayUrl = normalizeRelayUrl(relayUrl);
+    this.isCloudflare = Boolean(this.relayUrl);
     this.topic = getRoomTopic(lobbyId);
     this.clientId = `g_${crypto.randomBytes(4).toString('hex')}`;
+    this._wsFactory = wsFactory || ((url) => new WebSocket(url));
+    this._fetch = fetchImpl || null;
     this.isRelay = true;
     this.readyState = 0; // 0=CONNECTING, 1=OPEN, 3=CLOSED
     this.ws = null;
@@ -279,31 +397,46 @@ class RelayLobbyClient {
   }
 
   _connect() {
-    const ws = new WebSocket(`${RELAY_WS_BASE}/${this.topic}/ws`);
+    const wsUrl = this.isCloudflare
+      ? `${toWsBaseUrl(this.relayUrl)}/ws/room/${encodeURIComponent(this.roomId)}?role=peer&peerId=${encodeURIComponent(this.clientId)}`
+      : `${RELAY_WS_BASE}/${this.topic}/ws`;
+
+    const ws = this._wsFactory(wsUrl);
     this.ws = ws;
 
     ws.addEventListener('open', () => {
       if (this.closed) return;
       this.readyState = 1; // OPEN
       this._emit('open', {});
+      if (this._outQueue.length) {
+        this._flush();
+      }
     });
 
     ws.addEventListener('message', (ev) => {
       if (this.closed) return;
-      let envelope;
-      try {
-        envelope = JSON.parse(ev.data);
-      } catch {
-        return;
-      }
-      if (envelope.event !== 'message' || !envelope.message) return;
-
       let msg;
-      try {
-        msg = JSON.parse(envelope.message);
-      } catch {
-        return;
+      if (this.isCloudflare) {
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+      } else {
+        let envelope;
+        try {
+          envelope = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (envelope.event !== 'message' || !envelope.message) return;
+        try {
+          msg = JSON.parse(envelope.message);
+        } catch {
+          return;
+        }
       }
+
       if (!msg || msg.from !== 'host' || msg.to !== this.clientId) return;
 
       if (msg.type === 'bye') {
@@ -336,15 +469,27 @@ class RelayLobbyClient {
     const payload = typeof data === 'string' ? JSON.parse(data) : data;
     this._outQueue.push(payload);
     if (!this._flushTimer) {
-      this._flushTimer = setTimeout(() => this._flush(), 45);
+      const delay = this.isCloudflare ? 10 : 45;
+      this._flushTimer = setTimeout(() => this._flush(), delay);
     }
+  }
+
+  _sendEnvelope(envelope) {
+    if (this.isCloudflare) {
+      if (this.ws && this.ws.readyState === 1) {
+        try { this.ws.send(JSON.stringify(envelope)); } catch { /* ignore */ }
+      }
+      return;
+    }
+    publishRoomMessage(this.topic, envelope, this._fetch);
   }
 
   _flush() {
     this._flushTimer = null;
     if (this.closed || !this._outQueue.length) return;
+    if (this.isCloudflare && (!this.ws || this.ws.readyState !== 1)) return;
     const batch = this._outQueue.splice(0, this._outQueue.length);
-    publishRoomMessage(this.topic, {
+    this._sendEnvelope({
       from: this.clientId,
       to: 'host',
       batch,
@@ -361,7 +506,7 @@ class RelayLobbyClient {
       this._flushTimer = null;
     }
     if (notifyHost) {
-      publishRoomMessage(this.topic, {
+      this._sendEnvelope({
         from: this.clientId,
         to: 'host',
         type: 'bye',
@@ -377,6 +522,8 @@ class RelayLobbyClient {
 
 module.exports = {
   getRoomTopic,
+  normalizeRelayUrl,
+  toWsBaseUrl,
   uploadMapToRelay,
   RelayLobbyHost,
   RelayLobbyClient,

@@ -11,6 +11,9 @@ const {
   getLocalNetworkInterfaces,
 } = require('../sc2/detector');
 
+// Paste your deployed https://sc2-lan-relay.<subdomain>.workers.dev URL here
+const DEFAULT_CLOUDFLARE_RELAY_URL = '';
+
 const DEFAULT_CONFIG = {
   playerName: os.userInfo().username || 'Commander',
   sc2Root: '',
@@ -21,6 +24,7 @@ const DEFAULT_CONFIG = {
   preferredIp: '',
   hostMode: 'public', // 'public' (Global Internet IP) | 'lan' (Local LAN / VPN IP)
   customPublicIp: '',
+  relayUrl: DEFAULT_CLOUDFLARE_RELAY_URL,
   directoryUrl: '', // Set to your deployed master-server URL so all players see games globally without IPs
   region: 'Global',
   lobbyPort: 7780,
@@ -137,4 +141,4 @@ class ConfigStore {
   }
 }
 
-module.exports = { ConfigStore };
+module.exports = { ConfigStore, DEFAULT_CLOUDFLARE_RELAY_URL };

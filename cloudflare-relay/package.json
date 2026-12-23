@@ -1,0 +1,7 @@
+{
+  "name": "sc2-lan-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted Cloudflare Worker relay for SC2 LAN Client (SQLite Durable Objects + WebSocket Hibernation)."
+}

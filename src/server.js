@@ -51,7 +51,7 @@ class LocalAppDaemon {
     this.configStore = new ConfigStore(PROJECT_ROOT);
     this.discovery = new LanDiscovery();
     this.directory = new DirectoryClient(this.configStore.get().directoryUrl);
-    this.globalRelay = new GlobalRelay();
+    this.globalRelay = new GlobalRelay(undefined, { relayUrl: this.configStore.get().relayUrl });
     this.uiWs = new SimpleWSServer();
     this.httpServer = null;
     this.upnpState = null; // { service, mapped }
@@ -225,6 +225,8 @@ class LocalAppDaemon {
         effectivePublicIp: config.customPublicIp || this.publicIp || null,
         directoryConnected: this.directory.connected || this.globalRelay.connected,
         directoryUrl: this.directory.directoryUrl,
+        relayUrl: config.relayUrl || '',
+        relayProvider: this.globalRelay.provider,
         replays,
         hotkeysDir,
         hotkeys,
@@ -383,6 +385,9 @@ class LocalAppDaemon {
         if (patch.directoryUrl !== undefined) {
           this.directory.setUrl(updated.directoryUrl);
         }
+        if (patch.relayUrl !== undefined) {
+          this.globalRelay.setRelayUrl(updated.relayUrl);
+        }
         if (patch.hotkeyProfile) {
           try {
             applyHotkeyProfile(patch.hotkeyProfile, PROJECT_ROOT);
@@ -459,9 +464,63 @@ class LocalAppDaemon {
       }
 
       if (req.method === 'POST' && pathname === '/api/lobbies/refresh') {
-        this.globalRelay.requestDiscover();
+        await this.globalRelay.requestDiscover();
         await this.directory.pollNow();
         return this._sendJson(res, 200, { ok: true, lobbies: this._getMergedLobbies() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/relay/test') {
+        const body = await this._readJsonBody(req);
+        const rawUrl = String(body.url !== undefined ? body.url : (this.configStore.get().relayUrl || '')).trim();
+        const cleanUrl = rawUrl.replace(/\/+$/, '');
+        if (!cleanUrl) {
+          return this._sendJson(res, 200, {
+            ok: true,
+            provider: 'ntfy',
+            message: 'Relay URL is empty — using built-in ntfy.sh fallback.',
+          });
+        }
+        if (!/^https?:\/\/[^/\s]+/i.test(cleanUrl)) {
+          return this._sendJson(res, 400, {
+            ok: false,
+            error: 'Relay URL must start with https:// or http://',
+          });
+        }
+        const t0 = Date.now();
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 6000);
+        try {
+          const resp = await fetch(`${cleanUrl}/health`, { signal: ctrl.signal });
+          const latencyMs = Math.max(1, Date.now() - t0);
+          let data = null;
+          try { data = await resp.json(); } catch { data = null; }
+          if (!resp.ok || !data?.ok) {
+            return this._sendJson(res, 200, {
+              ok: false,
+              status: resp.status,
+              latencyMs,
+              error: data?.error || `Health check failed (HTTP ${resp.status})`,
+            });
+          }
+          return this._sendJson(res, 200, {
+            ok: true,
+            provider: 'cloudflare',
+            status: resp.status,
+            latencyMs,
+            service: data.service || 'sc2-lan-relay',
+            version: data.version ?? 1,
+            url: cleanUrl,
+          });
+        } catch (err) {
+          return this._sendJson(res, 200, {
+            ok: false,
+            status: 0,
+            latencyMs: Math.max(1, Date.now() - t0),
+            error: err?.name === 'AbortError' ? 'Timed out reaching /health (6s)' : (err?.message || 'Network error'),
+          });
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
       if (req.method === 'POST' && pathname === '/api/network/refresh-ip') {
@@ -616,6 +675,7 @@ class LocalAppDaemon {
       realtime: realtime !== false,
       hostUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
       hostHelperStatus: this.guestHelperStatus,
+      relayUrl: config.relayUrl || '',
     });
 
     await host.start();
@@ -710,9 +770,9 @@ class LocalAppDaemon {
       }
     }
 
-    // 2. Zero-Port-Forward Relay fallback (uses ntfy.sh room signaling + STUN bidirectional UDP hole-punch)
+    // 2. Zero-Port-Forward Relay fallback (Cloudflare Worker /ws/room when relayUrl is set, else ntfy.sh)
     await this._connectGuestTransport(
-      () => new RelayLobbyClient(resolvedLobbyId),
+      () => new RelayLobbyClient(resolvedLobbyId, { relayUrl: config.relayUrl || '' }),
       config,
       10000,
       ip || 'relay',

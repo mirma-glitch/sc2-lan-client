@@ -370,6 +370,17 @@
                 <select id="set-sc2-version"></select>
               </div>
               <div class="field full">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <label for="set-relay-url" style="margin:0;">Global Relay URL (Cloudflare Worker — Recommended)</label>
+                  <span id="set-relay-status-badge" class="pill pill-warn">ntfy.sh Fallback</span>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <input id="set-relay-url" type="text" placeholder="https://sc2-lan-relay.<your-subdomain>.workers.dev (blank = ntfy.sh fallback)" style="flex:1;" />
+                  <button type="button" id="btn-test-relay" class="btn btn-secondary btn-sm">Test Connection</button>
+                </div>
+                <div id="set-relay-hint" class="field-hint">Powers both the Global Lobby Browser and Zero-Port-Forward NAT Relay. Deploy <code>cloudflare-relay/</code> via <code>npx wrangler deploy</code>, or leave blank for automatic <code>ntfy.sh</code> fallback.</div>
+              </div>
+              <div class="field full">
                 <label for="set-directory-url">Custom Directory Server URL (Optional — Built-in Global Network Already Active)</label>
                 <input id="set-directory-url" type="text" placeholder="Leave blank to use built-in Global Lobby Network" />
                 <div class="field-hint">Leave blank for automatic worldwide lobby discovery out of the box.</div>

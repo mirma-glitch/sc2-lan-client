@@ -255,9 +255,12 @@ function renderGlobalPublishStatus() {
   }
   pill.classList.remove('hidden');
   if (st.publishOk) {
-    pill.textContent = 'Listed on Global Browser ✓';
+    const provLabel = st.provider === 'cloudflare' ? ' (Cloudflare)' : '';
+    pill.textContent = `Listed on Global Browser ✓${provLabel}`;
     pill.className = 'pill pill-ok';
-    pill.title = 'Your lobby beacon is live on the Global Lobby Browser';
+    pill.title = st.provider === 'cloudflare'
+      ? 'Your lobby is live on your Cloudflare Relay Global Browser'
+      : 'Your lobby beacon is live on the Global Lobby Browser';
   } else if (st.privateIpBlocked) {
     pill.textContent = 'NOT listed on Global Browser (Private IP) — refresh Public IP or use LAN mode';
     pill.className = 'pill pill-warn';
@@ -266,7 +269,7 @@ function renderGlobalPublishStatus() {
     const retryNote = st.retryAfterSec ? ` (retrying in ${st.retryAfterSec}s)` : '';
     pill.textContent = `NOT visible on Global list (HTTP 429) — share your IP:Port${retryNote}`;
     pill.className = 'pill pill-danger';
-    pill.title = st.error || 'ntfy.sh rate limit (HTTP 429)';
+    pill.title = st.error || 'Global relay rate limit (HTTP 429)';
   } else {
     pill.textContent = `NOT visible on Global list (${st.statusCode ? `HTTP ${st.statusCode}` : 'offline'}) — share your IP:Port`;
     pill.className = 'pill pill-warn';
@@ -307,9 +310,10 @@ function renderLobbies() {
 
   const statusEl = document.getElementById('directory-status-text');
   if (statusEl && state.env) {
+    const prov = state.env.relayProvider === 'cloudflare' ? 'Cloudflare Relay' : 'Global Relay (ntfy.sh)';
     statusEl.textContent = state.env.directoryConnected
-      ? 'Global Lobby Network + LAN auto-discovery active (no IP needed)'
-      : 'Connecting to Global Lobby Network... • LAN auto-discovery active';
+      ? `${prov} + LAN auto-discovery active (no IP needed)`
+      : `Connecting to ${prov}... • LAN auto-discovery active`;
   }
 
   const list = document.getElementById('lobbies-list');
@@ -897,6 +901,18 @@ function renderSettings() {
     .join('');
   ipSel.value = state.config.preferredIp || '127.0.0.1';
 
+  const relayInput = document.getElementById('set-relay-url');
+  if (relayInput) relayInput.value = state.config.relayUrl || '';
+  const relayBadge = document.getElementById('set-relay-status-badge');
+  if (relayBadge) {
+    if (state.env.relayProvider === 'cloudflare') {
+      relayBadge.textContent = state.env.directoryConnected ? 'Cloudflare Connected ✓' : 'Cloudflare Configured';
+      relayBadge.className = state.env.directoryConnected ? 'pill pill-ok' : 'pill pill-warn';
+    } else {
+      relayBadge.textContent = 'ntfy.sh Fallback';
+      relayBadge.className = 'pill pill-warn';
+    }
+  }
   const dirInput = document.getElementById('set-directory-url');
   if (dirInput) dirInput.value = state.config.directoryUrl || '';
   const hostModeSel = document.getElementById('set-host-mode');
@@ -967,6 +983,52 @@ document.getElementById('btn-refresh-ip').addEventListener('click', async () => 
     toast(res.publicIp ? `Global IP detected: ${res.publicIp}` : 'Could not detect public IP', res.publicIp ? 'info' : 'warn');
   } catch (err) {
     toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-test-relay')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-test-relay');
+  const badge = document.getElementById('set-relay-status-badge');
+  const hint = document.getElementById('set-relay-hint');
+  const url = document.getElementById('set-relay-url')?.value.trim() || '';
+  btn.disabled = true;
+  btn.textContent = 'Testing...';
+  try {
+    const res = await api('/api/relay/test', { url });
+    if (res.ok && res.provider === 'cloudflare') {
+      if (badge) {
+        badge.textContent = `Healthy ✓ (${res.latencyMs}ms)`;
+        badge.className = 'pill pill-ok';
+      }
+      if (hint) {
+        hint.textContent = `Connected to ${res.service || 'sc2-lan-relay'} v${res.version ?? 1} in ${res.latencyMs}ms. Click Save Settings to persist.`;
+      }
+      toast(`Cloudflare Relay healthy (${res.latencyMs}ms)!`);
+    } else if (res.ok && res.provider === 'ntfy') {
+      if (badge) {
+        badge.textContent = 'ntfy.sh Fallback';
+        badge.className = 'pill pill-warn';
+      }
+      toast(res.message || 'Using ntfy.sh fallback');
+    } else {
+      if (badge) {
+        badge.textContent = 'Test Failed';
+        badge.className = 'pill pill-danger';
+      }
+      if (hint) {
+        hint.textContent = `Health check failed: ${res.error || 'Unknown error'}`;
+      }
+      toast(res.error || 'Relay health check failed', 'error');
+    }
+  } catch (err) {
+    if (badge) {
+      badge.textContent = 'Invalid URL';
+      badge.className = 'pill pill-danger';
+    }
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Test Connection';
   }
 });
 
@@ -1103,6 +1165,7 @@ document.getElementById('form-settings').addEventListener('submit', async (e) =>
       sc2Root: document.getElementById('set-sc2-root').value.trim(),
       sc2Version: document.getElementById('set-sc2-version').value,
       preferredIp: document.getElementById('set-preferred-ip').value,
+      relayUrl: document.getElementById('set-relay-url')?.value.trim() || '',
       directoryUrl: document.getElementById('set-directory-url').value.trim(),
       hostMode: document.getElementById('set-host-mode').value,
       customPublicIp: document.getElementById('set-custom-public-ip').value.trim(),

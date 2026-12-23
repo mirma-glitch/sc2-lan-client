@@ -1,0 +1,15 @@
+name = "sc2-lan-relay"
+main = "src/index.js"
+compatibility_date = "2026-03-01"
+
+[[durable_objects.bindings]]
+name = "LOBBY_DIRECTORY"
+class_name = "LobbyDirectoryDO"
+
+[[durable_objects.bindings]]
+name = "RELAY_ROOM"
+class_name = "RelayRoomDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LobbyDirectoryDO", "RelayRoomDO"]
