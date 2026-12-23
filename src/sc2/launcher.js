@@ -390,7 +390,7 @@ class SC2MatchRunner extends EventEmitter {
     initialMatchEnded = false,
     fetchLatestReplay,
     initialSpeed = 1,
-    seamlessDualBuffer = true,
+    seamlessDualBuffer = false,
     hideReplayControls = 'timeline', // 'timeline' (Ctrl+Shift+T) | 'full' (Ctrl+W) | 'none'
     playerMeta = [],
   }) {
@@ -781,7 +781,9 @@ class SC2MatchRunner extends EventEmitter {
       }
 
       try {
-        const nearEnd = st.snapshotLoops > 0 && st.currentLoop >= st.snapshotLoops - 6;
+        const nearEnd =
+          (st.snapshotLoops > 0 && st.currentLoop >= st.snapshotLoops - 6) ||
+          (st.snapshotLoops === 0 && st.latestKnownSeq > st.loadedSeq);
         const hasNewer = st.latestKnownSeq > st.loadedSeq;
 
         // Proactively preload newer snapshot in Standby SC2 so handoff has ZERO loading screen!
@@ -852,9 +854,16 @@ class SC2MatchRunner extends EventEmitter {
               : steps;
             const toStep = Math.min(steps, maxStep, 8);
             if (toStep >= 1) {
-              await this.client.step(toStep);
-              st.currentLoop += toStep;
-              st.loopAccumulator -= toStep;
+              const stepResp = await this.client.step(toStep);
+              const simLoop = stepResp.step?.simulationLoop;
+              if (stepResp.status === Status.ended || (typeof simLoop === 'number' && simLoop <= st.currentLoop)) {
+                // Reached actual end of this replay snapshot (even if replayInfo reported 0 loops)
+                st.snapshotLoops = Math.max(st.snapshotLoops, st.currentLoop, 1);
+                st.loopAccumulator = 0;
+              } else {
+                st.currentLoop = typeof simLoop === 'number' && simLoop > st.currentLoop ? simLoop : st.currentLoop + toStep;
+                st.loopAccumulator -= toStep;
+              }
             }
           }
 

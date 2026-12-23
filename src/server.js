@@ -85,6 +85,7 @@ class LocalAppDaemon {
     this.matchStatus = { phase: 'idle', message: 'Ready' };
     this.publicIp = null;
     this.guestHelperStatus = { allowed: true, checked: false };
+    this._guestHelperProbePromise = null;
   }
 
   async start() {
@@ -127,13 +128,25 @@ class LocalAppDaemon {
     }).catch(() => {});
 
     // Pre-flight check for Windows Smart App Control blocking GuestInputUnlock.exe
-    probeGuestInputHelper().then((status) => {
-      this.guestHelperStatus = { ...status, checked: true };
-      if (!status.allowed) {
-        console.warn(`[SC2 LAN Client] GuestInputUnlock.exe blocked: ${status.error}`);
-      }
-      this._broadcastUi(this._getFullSnapshot());
-    }).catch(() => {});
+    this._guestHelperProbePromise = probeGuestInputHelper()
+      .then((status) => {
+        this.guestHelperStatus = { ...status, checked: true };
+        if (!status.allowed) {
+          console.warn(`[SC2 LAN Client] GuestInputUnlock.exe blocked: ${status.error}`);
+        }
+        // Propagate late probe completion into any active lobby so Auto-Swap is never missed
+        if (this.role === 'host' && this.lobbyHost) {
+          this.lobbyHost.hostUnlockBlocked = status.allowed === false;
+          this.lobbyHost._broadcastState();
+        } else if (this.role === 'guest' && this.guestWs && this.guestWs.readyState === 1) {
+          try {
+            this.guestWs.send(JSON.stringify({ type: 'unlock_status', guestUnlockBlocked: status.allowed === false }));
+          } catch { /* ignore */ }
+        }
+        this._broadcastUi(this._getFullSnapshot());
+        return this.guestHelperStatus;
+      })
+      .catch(() => this.guestHelperStatus);
 
     this.httpServer = http.createServer((req, res) => this._handleHttp(req, res));
     this.uiWs.attach(this.httpServer, '/ws');
@@ -497,8 +510,21 @@ class LocalAppDaemon {
 
   // --- Lobby Host Flow ---
 
+  async _ensureGuestHelperProbed() {
+    if (this.guestHelperStatus?.checked) return this.guestHelperStatus;
+    if (!this._guestHelperProbePromise) return this.guestHelperStatus;
+    try {
+      await Promise.race([
+        this._guestHelperProbePromise,
+        new Promise((r) => setTimeout(r, 8000)),
+      ]);
+    } catch { /* ignore */ }
+    return this.guestHelperStatus;
+  }
+
   async _hostLobby({ name, mapRelativePath, maxPlayers = 2, realtime = true, hostMode, password = '', observerInterfaceName = '' }) {
     this._leaveLobby();
+    await this._ensureGuestHelperProbed();
     const config = this.configStore.get();
     const sc2Root = config.sc2Root || detectSC2Root();
     if (!sc2Root) {
@@ -581,6 +607,7 @@ class LocalAppDaemon {
 
   async _joinLobby({ hostIp, lobbyPort, lobbyId, password = '', preferRole = '' }) {
     this._leaveLobby();
+    await this._ensureGuestHelperProbed();
     const ip = String(hostIp || '').trim();
     const port = parseInt(lobbyPort, 10);
 
@@ -1351,14 +1378,14 @@ class LocalAppDaemon {
         this.lobbyHost.publishLiveReplay(snap.data, { matchEnded: false });
       }
     };
-    // First snapshot 4s into match, then every 8s so Seamless Dual-Buffer stays ~8-12s behind live!
+    // First snapshot 6s into match (ensures non-zero game loops), then every 10s
     this._liveReplayInitialTimer = setTimeout(() => {
       this._liveReplayInitialTimer = null;
       captureOnce().catch(() => {});
       this._liveReplayTimer = setInterval(() => {
         captureOnce().catch(() => {});
-      }, 8000);
-    }, 4000);
+      }, 10000);
+    }, 6000);
   }
 
   _stopHostLiveReplayProducer() {
@@ -1485,7 +1512,7 @@ class LocalAppDaemon {
       initialSeq: initial.seq,
       initialMatchEnded: initial.matchEnded,
       fetchLatestReplay: () => this._fetchLiveReplayFromHost(),
-      seamlessDualBuffer: true,
+      seamlessDualBuffer: false,
       hideReplayControls: 'timeline',
       playerMeta: activePlayers,
     });

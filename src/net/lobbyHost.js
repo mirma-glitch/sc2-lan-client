@@ -381,6 +381,19 @@ class LobbyHost extends EventEmitter {
       } else if (msg.type === 'map_synced') {
         found.entry.mapSynced = true;
         this._broadcastState();
+      } else if (msg.type === 'unlock_status') {
+        const blocked = Boolean(msg.guestUnlockBlocked);
+        if (found.entry.guestUnlockBlocked !== blocked) {
+          found.entry.guestUnlockBlocked = blocked;
+          if (blocked && found.kind === 'slot') {
+            if (!this.hostUnlockBlocked) {
+              this._addSystemChat(`Smart App Control detected on ${found.entry.name} — Auto-Swap enabled: ${found.entry.name} will run as SC2 Match Host so both players get full native controls!`);
+            } else {
+              this._addSystemChat(`Warning: Smart App Control is blocking GuestInputUnlock.exe on BOTH PCs. The Guest player won't be able to click units until GuestInputUnlock.exe is code-signed.`);
+            }
+          }
+          this._broadcastState();
+        }
       } else if (msg.type === 'interface_synced' && found.kind === 'spectator') {
         found.entry.modSynced = true;
         this._broadcastState();

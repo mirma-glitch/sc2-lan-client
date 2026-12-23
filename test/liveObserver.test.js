@@ -254,6 +254,11 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
     } finally {
       try { wsObs2.close(); } catch {}
     }
+
+    // Late SAC unlock_status update from Guest must update slot.guestUnlockBlocked for Auto-Swap
+    wsP2.send(JSON.stringify({ type: 'unlock_status', guestUnlockBlocked: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(host.slots[1].guestUnlockBlocked, true);
   } finally {
     try { wsP2?.close(); } catch {}
     try { wsObs?.close(); } catch {}

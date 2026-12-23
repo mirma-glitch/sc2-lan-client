@@ -1,6 +1,6 @@
 {
   "name": "sc2-lan-client",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Standalone LAN multiplayer client for StarCraft II (inspired by ShieldBattery) using Blizzard's official s2clientprotocol.",
   "main": "src/server.js",
   "scripts": {
