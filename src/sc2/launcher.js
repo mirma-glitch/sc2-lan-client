@@ -6,7 +6,7 @@ const net = require('net');
 const { spawn, execFile } = require('child_process');
 const { EventEmitter } = require('events');
 const { SC2Client } = require('./sc2Client');
-const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile } = require('./detector');
+const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile, applyObserverInterface } = require('./detector');
 const { unlockGuestNativeInput } = require('./guestInputUnlock');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
@@ -116,6 +116,7 @@ class SC2MatchRunner extends EventEmitter {
     realtime = true,
     disableFog = false,
     autoSaveReplay = true,
+    observerInterfaceName = '',
   }) {
     if (this.running) {
       throw new Error('A StarCraft II match is already running.');
@@ -131,6 +132,15 @@ class SC2MatchRunner extends EventEmitter {
     if (this.config.hotkeyProfile) {
       try {
         applyHotkeyProfile(this.config.hotkeyProfile, this.projectRoot);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // Apply Observer/Caster .SC2Interface mod ONLY for Observer/Caster/Referee launches
+    if (mySlot?.type === 'observer') {
+      try {
+        applyObserverInterface(observerInterfaceName || '', this.projectRoot);
       } catch {
         // non-fatal
       }
@@ -297,9 +307,9 @@ class SC2MatchRunner extends EventEmitter {
 
     const myPlayerId = joinResp.joinGame?.playerId || 1;
 
-    // Unlock native 3D world-space mouse input on Guest multiplayer peers
+    // Unlock native 3D world-space mouse input on Guest multiplayer peers (players & observers)
     // (pure `.data` dual-copy bit-10 clear; non-fatal if build is unsupported).
-    if (!isHost && isMultiplayer && mySlot.type !== 'observer' && this.config.guestNativeInput !== false && this.proc?.pid) {
+    if (!isHost && isMultiplayer && this.config.guestNativeInput !== false && this.proc?.pid) {
       const guestPid = this.proc.pid;
       const unlockRes = await unlockGuestNativeInput({ pid: guestPid, baseBuild });
       if (unlockRes.ok) {

@@ -186,6 +186,23 @@ function renderRoomNav() {
   navRoom.classList.toggle('hidden', !state.room);
 }
 
+function formatPingBadge(pingMs, isHost = false) {
+  if (isHost) return '<span class="ping-pill ping-good">HOST</span>';
+  if (pingMs == null || !Number.isFinite(pingMs)) {
+    return '<span class="ping-pill ping-muted">… ms</span>';
+  }
+  const cls = pingMs < 50 ? 'ping-good' : pingMs <= 150 ? 'ping-warn' : 'ping-bad';
+  return `<span class="ping-pill ${cls}">${Math.round(pingMs)} ms</span>`;
+}
+
+function buildObserverInterfaceOptionsHtml() {
+  const mods = state.env?.observerInterfaces || [];
+  return '<option value="">SC2 Default Observer UI</option>' +
+    mods
+      .map((m) => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} [${escapeHtml(m.source)}]</option>`)
+      .join('');
+}
+
 function renderLobbies() {
   const badge = document.getElementById('badge-lobbies');
   if (state.lanLobbies.length > 0) {
@@ -217,32 +234,49 @@ function renderLobbies() {
       <div class="lobby-row">
         <div>
           <div class="lobby-title">
+            ${l.hasPassword ? '<span title="Password Protected" style="margin-right:5px;">🔒</span>' : ''}
             <span class="mini-tag ${l.source === 'global' ? 'syncing' : 'ready'}" style="margin-right:6px;">${l.source === 'global' ? 'GLOBAL' : 'LAN'}</span>
             ${l.upnpOk === true ? '<span class="mini-tag ready" style="margin-right:6px;">OPEN</span>' : ''}
             ${l.upnpOk === false ? '<span class="mini-tag host" style="margin-right:6px;" title="Host behind NAT — Zero-Port-Forward Relay + UDP Hole-Punch enabled">NAT-RELAY</span>' : ''}
             ${escapeHtml(l.name)}
           </div>
-          <div class="lobby-sub">Host: ${escapeHtml(l.hostName)}${l.region ? ` • ${escapeHtml(l.region)}` : ''}</div>
+          <div class="lobby-sub">Host: ${escapeHtml(l.hostName)}${l.region ? ` • ${escapeHtml(l.region)}` : ''}${l.observerInterfaceName ? ` • Mod: ${escapeHtml(l.observerInterfaceName)}` : ''}</div>
         </div>
         <div>
           <div>${escapeHtml(l.mapName)}</div>
           <div class="lobby-sub">${escapeHtml(l.sc2Version || 'Any Base')}</div>
         </div>
-        <div><strong>${l.playerCount} / ${l.maxPlayers}</strong></div>
+        <div>
+          <strong>${l.playerCount} / ${l.maxPlayers}</strong>
+          ${l.spectatorCount ? `<div class="lobby-sub">+${l.spectatorCount} obs</div>` : ''}
+        </div>
         <div><span class="pill ${l.status === 'waiting' ? 'pill-ok' : 'pill-warn'}">${escapeHtml(l.status)}</span></div>
-        <button class="btn btn-primary btn-sm" data-join-ip="${escapeHtml(l.hostIp)}" data-join-port="${l.lobbyPort}" data-join-id="${escapeHtml(l.id || '')}">
-          Join
-        </button>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-primary btn-sm" data-join-ip="${escapeHtml(l.hostIp)}" data-join-port="${l.lobbyPort}" data-join-id="${escapeHtml(l.id || '')}" data-has-pwd="${l.hasPassword ? '1' : '0'}" data-prefer-role="">
+            Join
+          </button>
+          <button class="btn btn-secondary btn-sm" data-join-ip="${escapeHtml(l.hostIp)}" data-join-port="${l.lobbyPort}" data-join-id="${escapeHtml(l.id || '')}" data-has-pwd="${l.hasPassword ? '1' : '0'}" data-prefer-role="observer" title="Join as Spectator / Observer">
+            Obs
+          </button>
+        </div>
       </div>
     `)
     .join('');
 
   list.querySelectorAll('[data-join-ip]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      let password = '';
+      if (btn.dataset.hasPwd === '1') {
+        const entered = window.prompt('This lobby is password-protected. Enter lobby password:');
+        if (entered === null) return;
+        password = entered;
+      }
       const payload = {
         hostIp: btn.dataset.joinIp,
         lobbyPort: parseInt(btn.dataset.joinPort, 10),
         lobbyId: btn.dataset.joinId || '',
+        password,
+        preferRole: btn.dataset.preferRole || '',
       };
       try {
         await api('/api/lobby/join', payload);
@@ -310,6 +344,19 @@ function renderHostForm() {
   if (modeSel && state.config?.hostMode) {
     modeSel.value = state.config.hostMode;
   }
+  const modSel = document.getElementById('host-interface');
+  if (modSel) {
+    const prevMod = modSel.value;
+    modSel.innerHTML = buildObserverInterfaceOptionsHtml();
+    if (prevMod) modSel.value = prevMod;
+  }
+  const modHint = document.getElementById('host-interface-hint');
+  if (modHint && state.env?.interfacesDir) {
+    const count = (state.env.observerInterfaces || []).length;
+    modHint.textContent = count
+      ? `${count} observer mod(s) found. Applied only to Observers/Casters/Referees (auto-synced).`
+      : `Drop .SC2Interface files into ${state.env.interfacesDir} or Documents\\StarCraft II\\Interfaces.`;
+  }
   updateHostPreviewAddr();
 }
 
@@ -324,14 +371,29 @@ function updateHostPreviewAddr() {
   el.textContent = `${ip}:${port}`;
 }
 
+function buildRoleAssignOptionsHtml(slots, currentRoleKey, allowKick) {
+  const playerOpts = slots
+    .map((s) => `<option value="player:${s.index}" ${currentRoleKey === `player:${s.index}` ? 'selected' : ''}>Player ${s.index + 1}</option>`)
+    .join('');
+  return `
+    ${playerOpts}
+    <option value="caster" ${currentRoleKey === 'caster' ? 'selected' : ''}>Caster</option>
+    <option value="observer" ${currentRoleKey === 'observer' ? 'selected' : ''}>Observer</option>
+    <option value="referee" ${currentRoleKey === 'referee' ? 'selected' : ''}>Referee</option>
+    ${allowKick ? '<option value="kick">Kick</option>' : ''}
+  `;
+}
+
 function renderRoom() {
   if (!state.room || !state.room.state) return;
-  const { role, mySlotIndex, state: lobby } = state.room;
+  const { role, myPeerId, mySlotIndex, mySpectatorRole, isAdmin, state: lobby } = state.room;
   const isHost = role === 'host';
+  const canAssignRoles = Boolean(isAdmin || isHost);
 
-  document.getElementById('room-title').textContent = lobby.name;
+  document.getElementById('room-title').textContent = `${lobby.hasPassword ? '🔒 ' : ''}${lobby.name}`;
+  const modNote = lobby.observerInterface ? ` • Obs Mod: ${lobby.observerInterface.name}` : '';
   document.getElementById('room-meta').textContent =
-    `${lobby.hostIp}:${lobby.lobbyPort} • Map: ${lobby.map?.name || 'None'} • ${lobby.sc2Version || 'SC2'}`;
+    `${lobby.hostIp}:${lobby.lobbyPort} • Map: ${lobby.map?.name || 'None'}${modNote} • ${lobby.sc2Version || 'SC2'}`;
 
   // Host controls
   const hostBar = document.getElementById('room-host-controls');
@@ -343,28 +405,39 @@ function renderRoom() {
       .join('');
     if (lobby.map?.relativePath) mapSel.value = lobby.map.relativePath;
   }
+  if (isHost) {
+    const modSel = document.getElementById('room-interface-select');
+    if (modSel) {
+      modSel.innerHTML = buildObserverInterfaceOptionsHtml();
+      modSel.value = lobby.observerInterface?.name || '';
+    }
+  }
 
   const bothBlockedEl = document.getElementById('room-sac-both-banner');
   if (bothBlockedEl) {
     bothBlockedEl.classList.toggle('hidden', !lobby.bothUnlockBlocked);
   }
 
-  // Slots
+  // Players Slots
   const slotsEl = document.getElementById('room-slots');
   slotsEl.innerHTML = lobby.slots
     .map((slot) => {
-      const isMe = slot.index === mySlotIndex;
+      const isMe = slot.peerId && slot.peerId === myPeerId;
       const canChangeRace = isMe || (isHost && slot.type === 'ai');
       const raceOptions = ['Random', 'Terran', 'Zerg', 'Protoss']
         .map((r) => `<option value="${r}" ${slot.race === r ? 'selected' : ''}>${r}</option>`)
         .join('');
 
       let slotTypeControl = '';
-      if (isHost && slot.index > 0) {
+      if (canAssignRoles && slot.type === 'human' && slot.peerId) {
+        slotTypeControl = `
+          <select class="peer-role-sel" data-peer-id="${escapeHtml(slot.peerId)}" title="Assign role or move slot">
+            ${buildRoleAssignOptionsHtml(lobby.slots, `player:${slot.index}`, !slot.isHost)}
+          </select>`;
+      } else if (isHost && !slot.isHost) {
         slotTypeControl = `
           <select class="slot-type-sel" data-slot="${slot.index}">
             <option value="open" ${slot.type === 'open' ? 'selected' : ''}>Open</option>
-            <option value="human" ${slot.type === 'human' ? 'selected' : ''} ${slot.type !== 'human' ? 'disabled' : ''}>Human</option>
             <option value="ai" ${slot.type === 'ai' ? 'selected' : ''}>AI Bot</option>
             <option value="closed" ${slot.type === 'closed' ? 'selected' : ''}>Closed</option>
           </select>`;
@@ -398,19 +471,79 @@ function renderRoom() {
           </div>
           <div>${slotTypeControl}</div>
           <div>
-            ${isHost && slot.type === 'ai'
-              ? `<select class="slot-diff-sel" data-slot="${slot.index}">
-                  ${['VeryEasy', 'Easy', 'Medium', 'Hard', 'VeryHard', 'CheatInsane']
-                    .map((d) => `<option value="${d}" ${slot.difficulty === d ? 'selected' : ''}>${d}</option>`)
-                    .join('')}
-                </select>`
-              : ''
+            ${slot.type === 'human'
+              ? formatPingBadge(slot.pingMs, slot.isHost)
+              : isHost && slot.type === 'ai'
+                ? `<select class="slot-diff-sel" data-slot="${slot.index}">
+                    ${['VeryEasy', 'Easy', 'Medium', 'Hard', 'VeryHard', 'CheatInsane']
+                      .map((d) => `<option value="${d}" ${slot.difficulty === d ? 'selected' : ''}>${d}</option>`)
+                      .join('')}
+                  </select>`
+                : ''
             }
           </div>
         </div>
       `;
     })
     .join('');
+
+  // Spectators (Casters, Observers & Referees)
+  const spectators = lobby.spectators || [];
+  const specCountEl = document.getElementById('room-spectators-count');
+  if (specCountEl) specCountEl.textContent = `${spectators.length} / 6`;
+  const specEl = document.getElementById('room-spectators');
+  if (specEl) {
+    if (!spectators.length) {
+      specEl.innerHTML = '<div class="muted" style="font-size:12px;padding:6px 4px;">No spectators yet — casters, observers, or referees can click <strong>Obs</strong> to join or be moved here by Host/Referee.</div>';
+    } else {
+      specEl.innerHTML = spectators
+        .map((sp, i) => {
+          const isMe = sp.peerId === myPeerId;
+          const roleLabel = (sp.role || 'observer').toUpperCase();
+          const roleClass = `role-${sp.role || 'observer'}`;
+          const badges = [`<span class="mini-tag ${roleClass}">${escapeHtml(roleLabel)}</span>`];
+          if (sp.isHost) badges.push('<span class="mini-tag host">HOST</span>');
+          if (!sp.isHost) {
+            badges.push(sp.mapSynced ? '<span class="mini-tag ready">MAP OK</span>' : '<span class="mini-tag syncing">SYNCING MAP</span>');
+            if (lobby.observerInterface) {
+              badges.push(sp.modSynced ? '<span class="mini-tag ready">MOD OK</span>' : '<span class="mini-tag syncing">SYNCING MOD</span>');
+            }
+          }
+          const roleCtrl = canAssignRoles
+            ? `<select class="peer-role-sel" data-peer-id="${escapeHtml(sp.peerId)}" title="Assign role or move to player slot">
+                ${buildRoleAssignOptionsHtml(lobby.slots, sp.role, !sp.isHost)}
+               </select>`
+            : `<span class="muted">${escapeHtml(roleLabel)}</span>`;
+          return `
+            <div class="spectator-row ${isMe ? 'is-me' : ''}">
+              <div class="slot-num">O${i + 1}</div>
+              <div>
+                <div class="slot-name">${escapeHtml(sp.name)}</div>
+                <div class="slot-badges">${badges.join('')}</div>
+              </div>
+              <div>${roleCtrl}</div>
+              <div>${formatPingBadge(sp.pingMs, sp.isHost)}</div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  // Wire role assignment dropdowns (Host & Referee)
+  document.querySelectorAll('#view-room .peer-role-sel').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      try {
+        await api('/api/lobby/action', {
+          action: 'assign_role',
+          targetPeerId: sel.dataset.peerId,
+          targetRole: sel.value,
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
 
   // Wire slot dropdowns
   slotsEl.querySelectorAll('.slot-race-sel').forEach((sel) => {
@@ -452,19 +585,25 @@ function renderRoom() {
   });
 
   // Footer readiness & buttons
-  const mySlot = lobby.slots[mySlotIndex];
+  const mySlot = mySlotIndex !== null ? lobby.slots[mySlotIndex] : null;
   const readyBtn = document.getElementById('btn-toggle-ready');
+  readyBtn.classList.toggle('hidden', !mySlot);
   readyBtn.textContent = mySlot?.ready ? 'Unready' : 'Ready Up';
 
   const launchBtn = document.getElementById('btn-launch-match');
   launchBtn.classList.toggle('hidden', !isHost);
-  launchBtn.disabled = lobby.status !== 'waiting';
+  const allMapsSynced =
+    lobby.slots.every((s) => s.type !== 'human' || s.isHost || s.mapSynced) &&
+    spectators.every((sp) => sp.isHost || (sp.mapSynced && (!lobby.observerInterface || sp.modSynced)));
+  launchBtn.disabled = lobby.status !== 'waiting' || !allMapsSynced;
 
   const humans = lobby.slots.filter((s) => s.type === 'human');
   const readyHumans = humans.filter((s) => s.ready).length;
   const activeCount = lobby.slots.filter((s) => s.type === 'human' || s.type === 'ai').length;
+  const specTxt = spectators.length ? ` • ${spectators.length} spectator(s)` : '';
+  const syncTxt = allMapsSynced ? '' : ' • Syncing map/mod...';
   document.getElementById('room-readiness').textContent =
-    `${activeCount} active player(s) • ${readyHumans}/${humans.length} human(s) ready`;
+    `${activeCount} player(s) • ${readyHumans}/${humans.length} ready${specTxt}${syncTxt}`;
 
   const roomHk = document.getElementById('room-hotkey-select');
   if (roomHk && state.env) {
@@ -645,6 +784,7 @@ document.getElementById('form-direct-join').addEventListener('submit', async (e)
     await api('/api/lobby/join', {
       hostIp: document.getElementById('direct-ip').value.trim(),
       lobbyPort: parseInt(document.getElementById('direct-port').value, 10),
+      password: document.getElementById('direct-password')?.value || '',
     });
   } catch (err) {
     toast(err.message, 'error');
@@ -660,6 +800,8 @@ document.getElementById('form-host').addEventListener('submit', async (e) => {
       mapRelativePath: document.getElementById('host-map').value,
       realtime: document.getElementById('host-realtime').checked,
       hostMode: document.getElementById('host-mode').value,
+      password: document.getElementById('host-password')?.value || '',
+      observerInterfaceName: document.getElementById('host-interface')?.value || '',
     });
   } catch (err) {
     toast(err.message, 'error');
@@ -707,6 +849,14 @@ document.getElementById('btn-leave-room').addEventListener('click', async () => 
 document.getElementById('room-map-select').addEventListener('change', async (e) => {
   try {
     await api('/api/lobby/action', { action: 'set_map', mapRelativePath: e.target.value });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('room-interface-select')?.addEventListener('change', async (e) => {
+  try {
+    await api('/api/lobby/action', { action: 'set_interface', observerInterfaceName: e.target.value });
   } catch (err) {
     toast(err.message, 'error');
   }

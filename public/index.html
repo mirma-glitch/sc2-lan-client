@@ -115,6 +115,7 @@
             <form id="form-direct-join" class="inline-form">
               <input id="direct-ip" type="text" placeholder="Host IP (e.g. 192.168.1.50 or 127.0.0.1)" required />
               <input id="direct-port" type="number" value="7780" placeholder="Port" required />
+              <input id="direct-password" type="password" placeholder="Password (optional)" />
               <button type="submit" class="btn btn-secondary">Join by IP</button>
             </form>
           </div>
@@ -157,6 +158,17 @@
                 <select id="host-map"></select>
                 <div id="host-map-hint" class="field-hint"></div>
               </div>
+              <div class="field">
+                <label for="host-password">Lobby Password (Optional)</label>
+                <input id="host-password" type="password" placeholder="Leave blank for open lobby" autocomplete="new-password" />
+              </div>
+              <div class="field">
+                <label for="host-interface">Observer / Caster Mod (.SC2Interface)</label>
+                <select id="host-interface">
+                  <option value="">SC2 Default Observer UI</option>
+                </select>
+                <div id="host-interface-hint" class="field-hint">Applied only to Observers, Casters &amp; Referees (auto-synced).</div>
+              </div>
               <div class="field checkbox-field full">
                 <label>
                   <input id="host-realtime" type="checkbox" checked />
@@ -186,10 +198,12 @@
                   </div>
                 </div>
 
-                <!-- Host Map Switcher -->
+                <!-- Host Map & Observer Mod Switcher -->
                 <div id="room-host-controls" class="host-toolbar hidden">
                   <label>Map:</label>
                   <select id="room-map-select"></select>
+                  <label>Obs Mod:</label>
+                  <select id="room-interface-select"></select>
                   <button id="btn-add-slot" class="btn btn-ghost btn-sm">+ Slot</button>
                   <button id="btn-remove-slot" class="btn btn-ghost btn-sm">- Slot</button>
                 </div>
@@ -202,8 +216,18 @@
                   </div>
                 </div>
 
-                <!-- Slots Table -->
+                <!-- Players Section -->
+                <div class="roster-section-title">Players</div>
                 <div id="room-slots" class="slots-list"></div>
+
+                <!-- Spectators Section (Casters, Observers & Referees) -->
+                <div id="room-spectators-section" class="spectators-section">
+                  <div class="roster-section-title">
+                    <span>Spectators (Casters, Observers &amp; Referees)</span>
+                    <span id="room-spectators-count" class="muted">0 / 6</span>
+                  </div>
+                  <div id="room-spectators" class="slots-list"></div>
+                </div>
 
                 <!-- Launch Bar -->
                 <div class="room-footer">

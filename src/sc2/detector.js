@@ -653,6 +653,101 @@ function applyHotkeyProfile(profileName, projectRoot) {
   return true;
 }
 
+function getInterfacesDir(projectRoot) {
+  const dir = path.join(projectRoot, 'interfaces');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+/**
+ * Lists available StarCraft II Observer/Caster interface mods (*.SC2Interface)
+ * from the app's interfaces/ folder and Documents\StarCraft II\Interfaces\.
+ */
+function listObserverInterfaces(projectRoot) {
+  const results = [];
+  const seen = new Set();
+
+  const scanDir = (dir, source) => {
+    if (!dir || !fs.existsSync(dir)) return;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/\.sc2interface$/i.test(name)) continue;
+        const fullPath = path.join(dir, name);
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+        const key = name.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push({
+            name: name.replace(/\.sc2interface$/i, ''),
+            fileName: name,
+            fullPath,
+            size: stat.size,
+            source,
+          });
+        }
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  };
+
+  if (projectRoot) {
+    scanDir(getInterfacesDir(projectRoot), 'App Folder');
+  }
+  const docsDir = detectSC2DocsDir();
+  if (docsDir) {
+    scanDir(path.join(docsDir, 'Interfaces'), 'SC2 Docs');
+  }
+
+  results.sort((a, b) => a.name.localeCompare(b.name));
+  return results;
+}
+
+/**
+ * Applies an Observer/Caster .SC2Interface mod to Documents\StarCraft II\Interfaces\
+ * and sets observerinterface=<Name> in Variables.txt.
+ * Should ONLY be called for Observer/Caster/Referee launches (never Player 1/2).
+ */
+function applyObserverInterface(interfaceName, projectRoot) {
+  const docsDir = detectSC2DocsDir();
+  if (!docsDir) return false;
+
+  const targetName = String(interfaceName || '').trim();
+  if (targetName) {
+    const mods = listObserverInterfaces(projectRoot);
+    const chosen = mods.find((m) => m.name.toLowerCase() === targetName.toLowerCase());
+    if (chosen && fs.existsSync(chosen.fullPath)) {
+      const destDir = path.join(docsDir, 'Interfaces');
+      try {
+        if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+        const destPath = path.join(destDir, chosen.fileName);
+        if (path.resolve(destPath).toLowerCase() !== path.resolve(chosen.fullPath).toLowerCase()) {
+          fs.copyFileSync(chosen.fullPath, destPath);
+        }
+      } catch {
+        // ignore copy errors
+      }
+    }
+  }
+
+  const varsPath = path.join(docsDir, 'Variables.txt');
+  let varsText = '';
+  if (fs.existsSync(varsPath)) {
+    varsText = fs.readFileSync(varsPath, 'utf8');
+  }
+  const value = targetName || 'Default';
+  if (/^observerinterface=.*$/mi.test(varsText)) {
+    varsText = varsText.replace(/^observerinterface=.*$/mi, `observerinterface=${value}`);
+  } else {
+    varsText = varsText.trimEnd() + `\r\nobserverinterface=${value}\r\n`;
+  }
+  fs.writeFileSync(varsPath, varsText, 'utf8');
+  return true;
+}
+
 module.exports = {
   detectSC2Root,
   detectSC2Installation,
@@ -675,4 +770,7 @@ module.exports = {
   getHotkeysDir,
   listHotkeys,
   applyHotkeyProfile,
+  getInterfacesDir,
+  listObserverInterfaces,
+  applyObserverInterface,
 };

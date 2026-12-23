@@ -5,7 +5,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/sc2proto.test.js"
+    "test": "node --test test/sc2proto.test.js test/guestInputUnlock.test.js test/milestone1.test.js"
   },
   "engines": {
     "node": ">=22.0.0"
