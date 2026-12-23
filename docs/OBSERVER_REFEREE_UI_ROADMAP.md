@@ -7,6 +7,10 @@
 - **Smart App Control Resilience** (`src/sc2/guestInputUnlock.js`, `src/net/lobbyHost.js`, `src/server.js`): startup `probeGuestInputHelper()` pre-flight check, **Automatic SC2 Match-Host Swap** in 1v1 when one player has Windows 11 Smart App Control ON, plus in-app warning banners when both players have SAC ON.
 - Clean local SC2 WebSocket shutdown handling (eliminated false `SC2 WebSocket error` status banner on exit).
 - **Milestone 0 — Smart Auto SC2 Installation Folder Detection (`✅ Complete`):** Multi-layer auto-detection (Windows Registry → Battle.net config & `product.db` → all fixed drives `C:`–`Z:`), `Versions\Base*\SC2_x64.exe` validation, automatic `Base98745` preference + config persistence, and `SC2 Detected` UI status with native Windows `Change Folder` / `Auto-Detect` controls.
+- **Pre-Milestone 1 Note — Both-SAC Evaluation & Authenticode Signing Pipeline (`✅ Pipeline Ready / SignPath Applied`):**
+  - Empirically disproved Path B (Dual-Host Node.js lockstep bridge) via live localhost `Base98745` MITM capture (`8` UDP + `241` TCP packets: strictly asymmetric Client–Server handshake + unbridgeable Player-1 slot/unit-tag collision) and ruled out Path C (PowerShell CLM / UMCI blocks unsigned runtime code; `s2clientprotocol` fallbacks non-native). See `docs/GUEST_NATIVE_INPUT_SPEC.md` §9.
+  - Implemented Path A: PE VersionInfo metadata in `GuestInputUnlock.cs`, `scripts/build-and-sign-helper.ps1`, signature-preserving `ensureHelperExe()` + CLM-safe `getHelperSignatureStatus()` in `src/sc2/guestInputUnlock.js`, unit tests (`13/13` passing), public MIT GitHub repo (`https://github.com/mirma-glitch/sc2-lan-client`), and `.github/workflows/sign-helper.yml` submitted to **SignPath Foundation** (`docs/SIGNPATH_SETUP.md`).
+  - **Next up:** Milestone 1 (SC2 Custom Tab Lobby Experience — Password, Observer/Extension Mods, Players/Casters/Observers/Referees Roster, Live Ping, Multi-Client Launch).
 
 ---
 

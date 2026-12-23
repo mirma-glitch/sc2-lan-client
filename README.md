@@ -4,11 +4,20 @@ A standalone, zero-dependency LAN multiplayer client for **StarCraft II** (inspi
 
 ## Features
 
-- **True Local LAN Multiplayer (No Battle.net Required)**: Coordinates multiple `SC2_x64.exe` instances directly over your LAN using Blizzard's official `RequestCreateGame` / `RequestJoinGame` + `PortSet` (`host_ip`, `server_ports`, `client_ports`) protocol.
+- **True Local LAN & Zero-Port-Forward WAN Multiplayer (No Battle.net Required)**: Coordinates multiple `SC2_x64.exe` instances using Blizzard's official `s2clientprotocol` (`RequestCreateGame` / `RequestJoinGame` + `PortSet`), with STUN bidirectional UDP hole-punching, 3x FEC (`SC2R`), Reliable TCP-over-UDP (`SC2T`/`SC2K`), and automatic relay fallback for NAT-bound hosts.
 - **Zero External Dependencies**: Pure Node.js (v22+) — works completely offline on air-gapped LANs with no `npm install` needed.
-- **Auto LAN Lobby Discovery**: Broadcasts & discovers lobbies automatically on your subnet via UDP port `41234`, plus **Direct IP Connect** for ZeroTier, Tailscale, Hamachi, or cross-subnet LANs.
-- **Automatic Map Sync**: Guests who don't have the host's `.SC2Map` file automatically download it from the host over LAN into `StarCraft II\Maps\SC2LAN\`.
+- **Zero-Config SC2 Auto-Detection**: Automatically locates StarCraft II across any Windows drive (Registry → Battle.net config → `C:`–`Z:`) and selects the preferred supported build (`Base98745`).
+- **Native 3D Guest Input & Smart App Control Resilience**: Restores full Host-identical 3D unit clicking, green drag-box selection, and building placement on Guest peers (`src/sc2/native/GuestInputUnlock.cs`), with automatic SC2 Match-Host swap when one peer has Windows 11 Smart App Control enabled.
+- **Auto LAN Lobby Discovery & Automatic Map Sync**: Broadcasts & discovers lobbies on your subnet via UDP port `41234`, plus Direct IP Connect and automatic `.SC2Map` sync into `StarCraft II\Maps\SC2LAN\`.
 - **Full Lobby Experience**: ShieldBattery-inspired dark desktop UI with player slots (Human / AI / Open / Closed), race selection, ready states, live lobby chat, match history, and automatic `.SC2Replay` saving.
+
+## Documentation
+
+- [Architecture & Safety Overview](docs/ARCHITECTURE_AND_SAFETY.md)
+- [Guest Native Input Spec & Both-SAC Matrix](docs/GUEST_NATIVE_INPUT_SPEC.md)
+- [SignPath Foundation Code-Signing Setup](docs/SIGNPATH_SETUP.md)
+- [Custom Lobby, Observers/Referees & Roadmap](docs/OBSERVER_REFEREE_UI_ROADMAP.md)
+- [Global WAN & Cross-Region Latency Optimization Notes](docs/LATENCY_OPTIMIZATION_NOTES.md)
 
 ## Quick Start
 
