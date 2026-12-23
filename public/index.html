@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SC2 LAN Client</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Navigation Rail (ShieldBattery-inspired) -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-emblem">SC2</div>
+        <div class="brand-text">
+          <div class="brand-title">SC2 LAN</div>
+          <div class="brand-sub">LOCAL MULTIPLAYER</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="lobbies">
+          <span class="nav-icon">◈</span>
+          <span>LAN Lobbies</span>
+          <span id="badge-lobbies" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-view="host">
+          <span class="nav-icon">＋</span>
+          <span>Host Game</span>
+        </button>
+        <button id="nav-room" class="nav-item hidden" data-view="room">
+          <span class="nav-icon">⚔</span>
+          <span>Active Lobby</span>
+          <span class="nav-dot"></span>
+        </button>
+        <button class="nav-item" data-view="maps">
+          <span class="nav-icon">▦</span>
+          <span>Maps</span>
+        </button>
+        <button class="nav-item" data-view="replays">
+          <span class="nav-icon">▶</span>
+          <span>Replays & History</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙</span>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="profile-card">
+          <div class="profile-avatar" id="profile-avatar">C</div>
+          <div class="profile-meta">
+            <div class="profile-name" id="profile-name">Commander</div>
+            <div class="profile-ip" id="profile-public-ip" title="Click to copy your Global IP" style="cursor:pointer;color:#38bdf8;">Global: Detecting...</div>
+            <div class="profile-ip" id="profile-ip">Local: Detecting...</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- Top Status Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title">LAN Lobbies</h1>
+          <span id="sc2-status-pill" class="pill pill-warn" style="cursor:pointer;" title="Click to configure StarCraft II folder">Checking SC2...</span>
+        </div>
+        <div class="topbar-right">
+          <div id="match-status-banner" class="match-banner hidden">
+            <span class="pulse-dot"></span>
+            <span id="match-status-text">Ready</span>
+            <button id="btn-stop-sc2" class="btn btn-danger btn-xs">Stop SC2</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Views Container -->
+      <section class="content">
+        <!-- VIEW: LAN LOBBIES -->
+        <div id="view-lobbies" class="view active">
+          <div id="sac-warning-banner" class="sac-banner hidden">
+            <div class="sac-banner-body">
+              <strong>Windows Smart App Control detected — Auto-Swap Enabled</strong>
+              <span class="muted">When you join a 1v1 lobby, the app automatically makes your PC the SC2 Match Host so unit clicking &amp; drag-select work normally without changing Windows settings.</span>
+            </div>
+            <div class="sac-banner-actions">
+              <button id="btn-sac-host" class="btn btn-primary btn-sm">Host Game</button>
+              <button id="btn-sac-details" class="btn btn-secondary btn-sm">Details</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Open Games (Global + LAN)</h2>
+                <span id="directory-status-text" class="muted">Scanning local LAN &amp; Global Directory...</span>
+              </div>
+              <button id="btn-refresh-lobbies" class="btn btn-secondary btn-sm">Refresh</button>
+            </div>
+            <div id="lobbies-list" class="lobbies-list">
+              <div class="empty-state">
+                <div class="empty-title">No open games right now</div>
+                <p>Click <strong>Host Game</strong> to create a match—anyone running the client will see it here automatically and can click <strong>Join</strong>.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="card direct-join-card">
+            <div class="card-header">
+              <h2>Direct IP Connect (Optional Fallback)</h2>
+              <span class="muted">Only needed if a game isn't listed above</span>
+            </div>
+            <form id="form-direct-join" class="inline-form">
+              <input id="direct-ip" type="text" placeholder="Host IP (e.g. 192.168.1.50 or 127.0.0.1)" required />
+              <input id="direct-port" type="number" value="7780" placeholder="Port" required />
+              <button type="submit" class="btn btn-secondary">Join by IP</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- VIEW: HOST GAME -->
+        <div id="view-host" class="view">
+          <div class="card">
+            <div class="card-header">
+              <h2>Host a LAN Match</h2>
+              <span class="muted">Launches local SC2 via Blizzard's official s2clientprotocol</span>
+            </div>
+            <form id="form-host" class="form-grid">
+              <div class="field">
+                <label for="host-name">Lobby Name</label>
+                <input id="host-name" type="text" placeholder="1v1 Ladder Practice" required />
+              </div>
+              <div class="field">
+                <label for="host-slots">Player Slots</label>
+                <select id="host-slots">
+                  <option value="2" selected>2 Players (1v1)</option>
+                  <option value="4">4 Players (2v2 / FFA)</option>
+                  <option value="6">6 Players (3v3 / FFA)</option>
+                  <option value="8">8 Players (4v4 / FFA)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="host-mode">Network Mode</label>
+                <select id="host-mode">
+                  <option value="public" selected>Global Internet (Public IP)</option>
+                  <option value="lan">Local LAN / VPN (ZeroTier, Tailscale, Hamachi)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Shareable Join Address</label>
+                <div id="host-preview-addr" class="field-hint" style="padding:9px 12px;background:#111826;border:1px solid #263552;border-radius:8px;font-family:Consolas,monospace;color:#38bdf8;">Detecting...</div>
+              </div>
+              <div class="field full">
+                <label for="host-map">Map (.SC2Map)</label>
+                <select id="host-map"></select>
+                <div id="host-map-hint" class="field-hint"></div>
+              </div>
+              <div class="field checkbox-field full">
+                <label>
+                  <input id="host-realtime" type="checkbox" checked />
+                  <span>Real-time gameplay (Required for Human vs Human)</span>
+                </label>
+              </div>
+              <div class="form-actions full">
+                <button type="submit" class="btn btn-primary btn-lg">Create LAN Lobby</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- VIEW: ACTIVE LOBBY ROOM -->
+        <div id="view-room" class="view">
+          <div class="room-layout">
+            <div class="room-main">
+              <div class="card">
+                <div class="card-header room-header">
+                  <div>
+                    <h2 id="room-title">Lobby</h2>
+                    <div class="muted" id="room-meta">Host IP • Map</div>
+                  </div>
+                  <div class="room-header-actions">
+                    <button id="btn-copy-addr" class="btn btn-ghost btn-sm">Copy Join Address</button>
+                    <button id="btn-leave-room" class="btn btn-danger btn-sm">Leave Lobby</button>
+                  </div>
+                </div>
+
+                <!-- Host Map Switcher -->
+                <div id="room-host-controls" class="host-toolbar hidden">
+                  <label>Map:</label>
+                  <select id="room-map-select"></select>
+                  <button id="btn-add-slot" class="btn btn-ghost btn-sm">+ Slot</button>
+                  <button id="btn-remove-slot" class="btn btn-ghost btn-sm">- Slot</button>
+                </div>
+
+                <!-- Both-Players SAC Warning -->
+                <div id="room-sac-both-banner" class="sac-banner hidden" style="margin-bottom:12px;">
+                  <div class="sac-banner-body">
+                    <strong>Both players have Windows Smart App Control blocking GuestInputUnlock.exe</strong>
+                    <span class="muted">Auto-Swap needs at least one PC without Smart App Control blocking the helper. The Guest player will not be able to click units or drag-box until <code>GuestInputUnlock.exe</code> is code-signed (e.g. SignPath / Azure Trusted Signing).</span>
+                  </div>
+                </div>
+
+                <!-- Slots Table -->
+                <div id="room-slots" class="slots-list"></div>
+
+                <!-- Launch Bar -->
+                <div class="room-footer">
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <div id="room-readiness" class="muted">Waiting for players...</div>
+                    <select id="room-hotkey-select" title="Active SC2 Hotkey Profile" style="padding:5px 8px;font-size:12px;"></select>
+                  </div>
+                  <div class="room-footer-actions">
+                    <button id="btn-toggle-ready" class="btn btn-secondary">Ready Up</button>
+                    <button id="btn-launch-match" class="btn btn-primary btn-lg hidden">Launch Match</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Lobby Chat -->
+            <div class="room-chat card">
+              <div class="card-header">
+                <h2>Lobby Chat</h2>
+              </div>
+              <div id="chat-messages" class="chat-messages"></div>
+              <form id="form-chat" class="chat-form">
+                <input id="chat-input" type="text" placeholder="Type a message..." autocomplete="off" />
+                <button type="submit" class="btn btn-primary btn-sm">Send</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW: MAPS -->
+        <div id="view-maps" class="view">
+          <div class="card">
+            <div class="card-header">
+              <h2>Installed Maps</h2>
+              <input id="maps-search" class="search-input" type="text" placeholder="Filter maps..." />
+            </div>
+            <div id="maps-list" class="maps-grid"></div>
+          </div>
+        </div>
+
+        <!-- VIEW: REPLAYS & HISTORY -->
+        <div id="view-replays" class="view">
+          <div class="split-grid">
+            <div class="card">
+              <div class="card-header">
+                <h2>Match History</h2>
+              </div>
+              <div id="history-list" class="simple-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>Saved Replays</h2>
+                <span class="muted">replays/ folder</span>
+              </div>
+              <div id="replays-list" class="simple-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW: SETTINGS -->
+        <div id="view-settings" class="view">
+          <div class="card">
+            <div class="card-header">
+              <h2>Client Settings</h2>
+              <span class="muted">Saved locally to data/config.json</span>
+            </div>
+            <form id="form-settings" class="form-grid">
+              <div class="field">
+                <label for="set-player-name">Player Handle</label>
+                <input id="set-player-name" type="text" required />
+              </div>
+              <div class="field">
+                <label for="set-default-race">Default Race</label>
+                <select id="set-default-race">
+                  <option value="Random">Random</option>
+                  <option value="Terran">Terran</option>
+                  <option value="Zerg">Zerg</option>
+                  <option value="Protoss">Protoss</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label for="set-hotkey-profile">SC2 Hotkey Profile (.SC2Hotkeys)</label>
+                <div style="display:flex;gap:8px;">
+                  <select id="set-hotkey-profile" style="flex:1;"></select>
+                  <button type="button" id="btn-refresh-hotkeys" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+                <div id="hotkeys-dir-hint" class="field-hint">Copy any .SC2Hotkeys files into the app's hotkeys/ folder to select them here.</div>
+              </div>
+              <div class="field full">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <label for="set-sc2-root" style="margin:0;">StarCraft II Installation Folder</label>
+                  <span id="set-sc2-status-badge" class="pill pill-warn">Checking...</span>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <input id="set-sc2-root" type="text" placeholder="Auto-detected on launch (e.g. C:\Program Files (x86)\StarCraft II)" style="flex:1;" />
+                  <button type="button" id="btn-browse-sc2" class="btn btn-secondary btn-sm">Change Folder</button>
+                  <button type="button" id="btn-autodetect-sc2" class="btn btn-ghost btn-sm">Auto-Detect</button>
+                </div>
+                <div id="set-sc2-detect-hint" class="field-hint">Automatically scans Windows Registry, Battle.net config, and all local drives.</div>
+              </div>
+              <div class="field">
+                <label for="set-sc2-version">SC2 Base Version</label>
+                <select id="set-sc2-version"></select>
+              </div>
+              <div class="field full">
+                <label for="set-directory-url">Custom Directory Server URL (Optional — Built-in Global Network Already Active)</label>
+                <input id="set-directory-url" type="text" placeholder="Leave blank to use built-in Global Lobby Network" />
+                <div class="field-hint">Leave blank for automatic worldwide lobby discovery out of the box.</div>
+              </div>
+              <div class="field">
+                <label for="set-host-mode">Default Host Mode</label>
+                <select id="set-host-mode">
+                  <option value="public">Global Internet (Public IP)</option>
+                  <option value="lan">Local LAN / VPN</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="set-custom-public-ip">Global / Public IP (Optional Override)</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="set-custom-public-ip" type="text" placeholder="Auto-detected public IP" style="flex:1;" />
+                  <button type="button" id="btn-refresh-ip" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="set-preferred-ip">Local LAN / VPN Adapter IP</label>
+                <select id="set-preferred-ip"></select>
+              </div>
+              <div class="field">
+                <label for="set-display-mode">Display Mode</label>
+                <select id="set-display-mode">
+                  <option value="2">Windowed Fullscreen</option>
+                  <option value="1">Fullscreen</option>
+                  <option value="0">Windowed</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="set-resolution">Windowed Resolution</label>
+                <select id="set-resolution">
+                  <option value="1280x720">1280 × 720</option>
+                  <option value="1600x900">1600 × 900</option>
+                  <option value="1920x1080">1920 × 1080</option>
+                </select>
+              </div>
+              <div class="field checkbox-field full">
+                <label>
+                  <input id="set-auto-replay" type="checkbox" checked />
+                  <span>Automatically save replays after each match</span>
+                </label>
+              </div>
+              <div class="form-actions full">
+                <button type="submit" class="btn btn-primary">Save Settings</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Global Play &amp; Router Port Forwarding</h2>
+              <span class="muted">Play with friends anywhere in the world</span>
+            </div>
+            <p class="muted" style="margin-bottom:10px;line-height:1.5;">
+              <strong>Option A — Direct Public IP:</strong> Forward these ports on the Host's router to your Local LAN IP, then share your Global IP &amp; port (e.g. <code>YOUR_PUBLIC_IP:7780</code>):<br/>
+              • <strong>TCP 7780</strong> (Lobby &amp; Map Sync)<br/>
+              • <strong>TCP &amp; UDP 5677–5695</strong> (SC2 Direct Match)<br/>
+              <strong>Option B — Zero Port Forwarding:</strong> Install <strong>ZeroTier</strong>, <strong>Tailscale</strong>, or <strong>Radmin VPN</strong> with your friends, switch Host Mode to <em>Local LAN / VPN</em>, and pick that adapter above.
+            </p>
+            <pre class="code-box">netsh advfirewall firewall add rule name="SC2 LAN Client" dir=in action=allow protocol=TCP localport=5677-7900
+netsh advfirewall firewall add rule name="SC2 LAN Match UDP" dir=in action=allow protocol=UDP localport=5677-5695
+netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow protocol=UDP localport=41234</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Smart App Control Workaround Prompt Modal -->
+  <div id="sac-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Windows Smart App Control Detected</h3>
+        <button id="btn-sac-close" class="btn btn-ghost btn-xs">✕</button>
+      </div>
+      <div class="modal-body">
+        <p>Windows 11 <strong>Smart App Control</strong> blocked <code>GuestInputUnlock.exe</code> on this PC.</p>
+        <div class="sac-tip-box">
+          <strong>Automatic Workaround Active (No Windows Changes Needed):</strong>
+          <ul>
+            <li><strong>Auto-Swap in 1v1:</strong> When you join a friend's lobby, the app automatically swaps your PC to be the <strong>SC2 Match Host</strong> (which never needs <code>GuestInputUnlock.exe</code>), while your friend runs as SC2 Guest.</li>
+            <li><strong>Host Directly Anytime:</strong> Built-in <strong>Zero-Port-Forward Relay + UDP Hole-Punching</strong> also lets you host from behind any router.</li>
+          </ul>
+        </div>
+        <p class="muted" style="font-size:12px;">Note: Both players only run into trouble if <em>both</em> PCs have Smart App Control blocking the helper at the same time.</p>
+        <p id="sac-error-detail" class="muted" style="font-size:11px;font-family:Consolas,monospace;margin-top:4px;"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-sac-modal-host" class="btn btn-primary">Host Game Instead</button>
+        <button id="btn-sac-modal-join" class="btn btn-secondary hidden">Join Anyway (No Unit Click)</button>
+        <button id="btn-sac-modal-dismiss" class="btn btn-ghost">Dismiss</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

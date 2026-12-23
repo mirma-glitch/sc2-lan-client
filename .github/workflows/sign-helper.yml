@@ -1,0 +1,68 @@
+name: Build and Sign GuestInputUnlock.exe (SignPath)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sign:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run unit tests
+        shell: pwsh
+        run: node --test test/guestInputUnlock.test.js test/sc2proto.test.js
+
+      - name: Build GuestInputUnlock.exe (unsigned)
+        shell: pwsh
+        run: .\scripts\build-and-sign-helper.ps1 -NoSign
+
+      - name: Stage unsigned helper for SignPath
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\unsigned | Out-Null
+          Copy-Item src\sc2\native\GuestInputUnlock.exe dist\unsigned\GuestInputUnlock.exe
+
+      - name: Upload unsigned artifact (required by SignPath CI verification)
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-helper
+          path: dist/unsigned/GuestInputUnlock.exe
+          if-no-files-found: error
+
+      - name: Submit signing request to SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}'
+          github-artifact-id: '${{ steps.upload-unsigned.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'dist/signed'
+
+      - name: Verify signed GuestInputUnlock.exe
+        shell: pwsh
+        run: |
+          Copy-Item dist\signed\GuestInputUnlock.exe src\sc2\native\GuestInputUnlock.exe -Force
+          .\scripts\build-and-sign-helper.ps1 -VerifyOnly
+
+      - name: Upload signed GuestInputUnlock.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-GuestInputUnlock
+          path: dist/signed/GuestInputUnlock.exe
+          if-no-files-found: error

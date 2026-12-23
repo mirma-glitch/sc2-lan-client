@@ -1,0 +1,14 @@
+# Local user config, history, and replays
+data/config.json
+data/history.json
+replays/*.SC2Replay
+
+# Large Blizzard map files & release archives
+maps/
+*.SC2Map
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+node_modules/

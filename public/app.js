@@ -1,0 +1,873 @@
+'use strict';
+
+const state = {
+  config: null,
+  env: null,
+  lanLobbies: [],
+  room: null,
+  matchStatus: { phase: 'idle', message: 'Ready' },
+  activeView: 'lobbies',
+  mapFilter: '',
+};
+
+// --- Helpers ---
+
+async function api(path, body) {
+  const opts = body !== undefined
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : { method: 'GET' };
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+function toast(message, level = 'info') {
+  const container = document.getElementById('toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${level}`;
+  el.textContent = message;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// --- Navigation ---
+
+const VIEW_TITLES = {
+  lobbies: 'LAN Lobbies',
+  host: 'Host Game',
+  room: 'Active Lobby',
+  maps: 'Maps',
+  replays: 'Replays & History',
+  settings: 'Settings',
+};
+
+function switchView(viewName) {
+  state.activeView = viewName;
+  document.getElementById('view-title').textContent = VIEW_TITLES[viewName] || 'SC2 LAN';
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === viewName);
+  });
+  document.querySelectorAll('.view').forEach((v) => {
+    v.classList.toggle('active', v.id === `view-${viewName}`);
+  });
+}
+
+document.querySelectorAll('.nav-item').forEach((btn) => {
+  btn.addEventListener('click', () => switchView(btn.dataset.view));
+});
+
+// --- WebSocket Connection to Local Daemon ---
+
+function connectWs() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.addEventListener('message', (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'snapshot') {
+      state.config = msg.config;
+      state.env = msg.env;
+      state.lanLobbies = msg.lanLobbies || [];
+      state.room = msg.room;
+      state.matchStatus = msg.matchStatus || { phase: 'idle', message: 'Ready' };
+      renderAll();
+    } else if (msg.type === 'lan_lobbies') {
+      state.lanLobbies = msg.lobbies || [];
+      if (msg.directoryConnected !== undefined && state.env) {
+        state.env.directoryConnected = msg.directoryConnected;
+      }
+      renderLobbies();
+    } else if (msg.type === 'room_update') {
+      const wasInRoom = Boolean(state.room);
+      state.room = msg.room;
+      renderRoomNav();
+      renderRoom();
+      if (!wasInRoom && state.room) {
+        switchView('room');
+      } else if (wasInRoom && !state.room && state.activeView === 'room') {
+        switchView('lobbies');
+      }
+    } else if (msg.type === 'match_status') {
+      state.matchStatus = msg.matchStatus;
+      renderMatchStatus();
+    } else if (msg.type === 'toast') {
+      toast(msg.message, msg.level || 'info');
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    setTimeout(connectWs, 2000);
+  });
+}
+
+// --- Renderers ---
+
+function renderAll() {
+  renderSidebarAndHeader();
+  renderLobbies();
+  renderHostForm();
+  renderRoomNav();
+  renderRoom();
+  renderMaps();
+  renderReplaysAndHistory();
+  renderSettings();
+  renderMatchStatus();
+}
+
+const SC2_SOURCE_LABELS = {
+  registry: 'Windows Registry',
+  'battlenet-config': 'Battle.net Config',
+  'product-db': 'Battle.net Agent DB',
+  'drive-scan': 'All-Drive Scan',
+  env: 'SC2PATH Env',
+  custom: 'Custom Folder',
+  saved: 'Saved Config',
+  auto: 'Auto-Detected',
+};
+
+function renderSidebarAndHeader() {
+  if (!state.config || !state.env) return;
+  const name = state.config.playerName || 'Commander';
+  document.getElementById('profile-name').textContent = name;
+  document.getElementById('profile-avatar').textContent = name[0].toUpperCase();
+  const pubIp = state.env.effectivePublicIp;
+  document.getElementById('profile-public-ip').textContent = pubIp ? `Global: ${pubIp}` : 'Global: Offline / Unknown';
+  document.getElementById('profile-ip').textContent = `Local: ${state.config.preferredIp || '127.0.0.1'}`;
+
+  const pill = document.getElementById('sc2-status-pill');
+  if (state.env.sc2Found) {
+    const ver = state.config.sc2Version || state.env.preferredVersion || state.env.versions[0]?.name || 'Detected';
+    const srcLabel = SC2_SOURCE_LABELS[state.env.sc2DetectSource] || 'Auto-Detected';
+    pill.textContent = `SC2 Detected (${ver})`;
+    pill.className = 'pill pill-ok';
+    pill.title = `${state.env.sc2Root} • ${srcLabel} (click to change folder)`;
+  } else {
+    pill.textContent = 'SC2 Not Found — Set Folder';
+    pill.className = 'pill pill-danger';
+    pill.title = 'StarCraft II installation not found — click to select folder in Settings';
+  }
+}
+
+function renderMatchStatus() {
+  const banner = document.getElementById('match-status-banner');
+  const text = document.getElementById('match-status-text');
+  const phase = state.matchStatus?.phase || 'idle';
+  if (phase === 'idle') {
+    banner.classList.add('hidden');
+  } else {
+    banner.classList.remove('hidden');
+    text.textContent = state.matchStatus.message || phase;
+  }
+}
+
+function renderRoomNav() {
+  const navRoom = document.getElementById('nav-room');
+  navRoom.classList.toggle('hidden', !state.room);
+}
+
+function renderLobbies() {
+  const badge = document.getElementById('badge-lobbies');
+  if (state.lanLobbies.length > 0) {
+    badge.textContent = String(state.lanLobbies.length);
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  const statusEl = document.getElementById('directory-status-text');
+  if (statusEl && state.env) {
+    statusEl.textContent = state.env.directoryConnected
+      ? 'Global Lobby Network + LAN auto-discovery active (no IP needed)'
+      : 'Connecting to Global Lobby Network... • LAN auto-discovery active';
+  }
+
+  const list = document.getElementById('lobbies-list');
+  if (!state.lanLobbies.length) {
+    list.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-title">No open games right now</div>
+        <p>Click <strong>Host Game</strong> to create a match—anyone on your LAN or Global Directory will see it here and can click <strong>Join</strong>.</p>
+      </div>`;
+    return;
+  }
+
+  list.innerHTML = state.lanLobbies
+    .map((l) => `
+      <div class="lobby-row">
+        <div>
+          <div class="lobby-title">
+            <span class="mini-tag ${l.source === 'global' ? 'syncing' : 'ready'}" style="margin-right:6px;">${l.source === 'global' ? 'GLOBAL' : 'LAN'}</span>
+            ${l.upnpOk === true ? '<span class="mini-tag ready" style="margin-right:6px;">OPEN</span>' : ''}
+            ${l.upnpOk === false ? '<span class="mini-tag host" style="margin-right:6px;" title="Host behind NAT — Zero-Port-Forward Relay + UDP Hole-Punch enabled">NAT-RELAY</span>' : ''}
+            ${escapeHtml(l.name)}
+          </div>
+          <div class="lobby-sub">Host: ${escapeHtml(l.hostName)}${l.region ? ` • ${escapeHtml(l.region)}` : ''}</div>
+        </div>
+        <div>
+          <div>${escapeHtml(l.mapName)}</div>
+          <div class="lobby-sub">${escapeHtml(l.sc2Version || 'Any Base')}</div>
+        </div>
+        <div><strong>${l.playerCount} / ${l.maxPlayers}</strong></div>
+        <div><span class="pill ${l.status === 'waiting' ? 'pill-ok' : 'pill-warn'}">${escapeHtml(l.status)}</span></div>
+        <button class="btn btn-primary btn-sm" data-join-ip="${escapeHtml(l.hostIp)}" data-join-port="${l.lobbyPort}" data-join-id="${escapeHtml(l.id || '')}">
+          Join
+        </button>
+      </div>
+    `)
+    .join('');
+
+  list.querySelectorAll('[data-join-ip]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const payload = {
+        hostIp: btn.dataset.joinIp,
+        lobbyPort: parseInt(btn.dataset.joinPort, 10),
+        lobbyId: btn.dataset.joinId || '',
+      };
+      try {
+        await api('/api/lobby/join', payload);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  renderSacBanner();
+}
+
+let pendingSacJoinPayload = null;
+
+function renderSacBanner() {
+  const banner = document.getElementById('sac-warning-banner');
+  if (!banner) return;
+  const blocked = state.env?.guestHelperStatus?.allowed === false;
+  banner.classList.toggle('hidden', !blocked);
+}
+
+function openSacModal(joinPayload = null) {
+  pendingSacJoinPayload = joinPayload;
+  const modal = document.getElementById('sac-modal');
+  const joinBtn = document.getElementById('btn-sac-modal-join');
+  const errEl = document.getElementById('sac-error-detail');
+  if (!modal) return;
+  joinBtn.classList.toggle('hidden', !joinPayload);
+  errEl.textContent = state.env?.guestHelperStatus?.error
+    ? `Details: ${state.env.guestHelperStatus.error}`
+    : '';
+  modal.classList.remove('hidden');
+}
+
+function closeSacModal() {
+  pendingSacJoinPayload = null;
+  document.getElementById('sac-modal')?.classList.add('hidden');
+}
+
+function renderHostForm() {
+  if (!state.env) return;
+  const select = document.getElementById('host-map');
+  const hint = document.getElementById('host-map-hint');
+  const maps = state.env.maps || [];
+
+  if (!maps.length) {
+    select.innerHTML = '<option value="">No .SC2Map files found in StarCraft II/Maps</option>';
+    hint.textContent = 'Tip: Download Melee maps into C:\\Program Files (x86)\\StarCraft II\\Maps\\ to host matches.';
+  } else {
+    const prev = select.value;
+    select.innerHTML = maps
+      .map((m) => `<option value="${escapeHtml(m.relativePath)}">${escapeHtml(m.name)} (${escapeHtml(m.folder)} • ${formatBytes(m.size)})</option>`)
+      .join('');
+    if (prev && maps.some((m) => m.relativePath === prev)) {
+      select.value = prev;
+    }
+    hint.textContent = `${maps.length} map(s) detected. Guests without the map will auto-download it over LAN.`;
+  }
+
+  const nameInput = document.getElementById('host-name');
+  if (!nameInput.value && state.config?.playerName) {
+    nameInput.value = `${state.config.playerName}'s Game`;
+  }
+  const modeSel = document.getElementById('host-mode');
+  if (modeSel && state.config?.hostMode) {
+    modeSel.value = state.config.hostMode;
+  }
+  updateHostPreviewAddr();
+}
+
+function updateHostPreviewAddr() {
+  const el = document.getElementById('host-preview-addr');
+  if (!el || !state.config || !state.env) return;
+  const mode = document.getElementById('host-mode')?.value || state.config.hostMode || 'public';
+  const port = state.config.lobbyPort || 7780;
+  const ip = mode === 'public'
+    ? (state.env.effectivePublicIp || state.config.preferredIp || '127.0.0.1')
+    : (state.config.preferredIp || '127.0.0.1');
+  el.textContent = `${ip}:${port}`;
+}
+
+function renderRoom() {
+  if (!state.room || !state.room.state) return;
+  const { role, mySlotIndex, state: lobby } = state.room;
+  const isHost = role === 'host';
+
+  document.getElementById('room-title').textContent = lobby.name;
+  document.getElementById('room-meta').textContent =
+    `${lobby.hostIp}:${lobby.lobbyPort} • Map: ${lobby.map?.name || 'None'} • ${lobby.sc2Version || 'SC2'}`;
+
+  // Host controls
+  const hostBar = document.getElementById('room-host-controls');
+  hostBar.classList.toggle('hidden', !isHost);
+  if (isHost && state.env?.maps) {
+    const mapSel = document.getElementById('room-map-select');
+    mapSel.innerHTML = state.env.maps
+      .map((m) => `<option value="${escapeHtml(m.relativePath)}">${escapeHtml(m.name)}</option>`)
+      .join('');
+    if (lobby.map?.relativePath) mapSel.value = lobby.map.relativePath;
+  }
+
+  const bothBlockedEl = document.getElementById('room-sac-both-banner');
+  if (bothBlockedEl) {
+    bothBlockedEl.classList.toggle('hidden', !lobby.bothUnlockBlocked);
+  }
+
+  // Slots
+  const slotsEl = document.getElementById('room-slots');
+  slotsEl.innerHTML = lobby.slots
+    .map((slot) => {
+      const isMe = slot.index === mySlotIndex;
+      const canChangeRace = isMe || (isHost && slot.type === 'ai');
+      const raceOptions = ['Random', 'Terran', 'Zerg', 'Protoss']
+        .map((r) => `<option value="${r}" ${slot.race === r ? 'selected' : ''}>${r}</option>`)
+        .join('');
+
+      let slotTypeControl = '';
+      if (isHost && slot.index > 0) {
+        slotTypeControl = `
+          <select class="slot-type-sel" data-slot="${slot.index}">
+            <option value="open" ${slot.type === 'open' ? 'selected' : ''}>Open</option>
+            <option value="human" ${slot.type === 'human' ? 'selected' : ''} ${slot.type !== 'human' ? 'disabled' : ''}>Human</option>
+            <option value="ai" ${slot.type === 'ai' ? 'selected' : ''}>AI Bot</option>
+            <option value="closed" ${slot.type === 'closed' ? 'selected' : ''}>Closed</option>
+          </select>`;
+      } else {
+        slotTypeControl = `<span class="muted">${escapeHtml(slot.type.toUpperCase())}</span>`;
+      }
+
+      const badges = [];
+      if (slot.isHost) badges.push('<span class="mini-tag host">HOST</span>');
+      if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
+      if (slot.type === 'human' && !slot.isHost) {
+        badges.push(
+          slot.mapSynced
+            ? '<span class="mini-tag ready">MAP OK</span>'
+            : '<span class="mini-tag syncing">SYNCING MAP</span>'
+        );
+      }
+
+      return `
+        <div class="slot-row ${isMe ? 'is-me' : ''}">
+          <div class="slot-num">${slot.index + 1}</div>
+          <div>
+            <div class="slot-name">${escapeHtml(slot.name)}</div>
+            <div class="slot-badges">${badges.join('')}</div>
+          </div>
+          <div>
+            ${canChangeRace
+              ? `<select class="slot-race-sel" data-slot="${slot.index}" data-is-me="${isMe}">${raceOptions}</select>`
+              : `<span class="race-${escapeHtml(slot.race)}">${slot.type === 'open' || slot.type === 'closed' ? '—' : escapeHtml(slot.race)}</span>`
+            }
+          </div>
+          <div>${slotTypeControl}</div>
+          <div>
+            ${isHost && slot.type === 'ai'
+              ? `<select class="slot-diff-sel" data-slot="${slot.index}">
+                  ${['VeryEasy', 'Easy', 'Medium', 'Hard', 'VeryHard', 'CheatInsane']
+                    .map((d) => `<option value="${d}" ${slot.difficulty === d ? 'selected' : ''}>${d}</option>`)
+                    .join('')}
+                </select>`
+              : ''
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  // Wire slot dropdowns
+  slotsEl.querySelectorAll('.slot-race-sel').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const idx = parseInt(sel.dataset.slot, 10);
+      const isMe = sel.dataset.isMe === 'true';
+      try {
+        if (isMe) {
+          await api('/api/lobby/action', { action: 'set_race', race: sel.value });
+        } else {
+          await api('/api/lobby/action', { action: 'configure_slot', index: idx, type: 'ai', race: sel.value });
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  slotsEl.querySelectorAll('.slot-type-sel').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const idx = parseInt(sel.dataset.slot, 10);
+      try {
+        await api('/api/lobby/action', { action: 'configure_slot', index: idx, type: sel.value });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  slotsEl.querySelectorAll('.slot-diff-sel').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const idx = parseInt(sel.dataset.slot, 10);
+      try {
+        await api('/api/lobby/action', { action: 'configure_slot', index: idx, type: 'ai', difficulty: sel.value });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  // Footer readiness & buttons
+  const mySlot = lobby.slots[mySlotIndex];
+  const readyBtn = document.getElementById('btn-toggle-ready');
+  readyBtn.textContent = mySlot?.ready ? 'Unready' : 'Ready Up';
+
+  const launchBtn = document.getElementById('btn-launch-match');
+  launchBtn.classList.toggle('hidden', !isHost);
+  launchBtn.disabled = lobby.status !== 'waiting';
+
+  const humans = lobby.slots.filter((s) => s.type === 'human');
+  const readyHumans = humans.filter((s) => s.ready).length;
+  const activeCount = lobby.slots.filter((s) => s.type === 'human' || s.type === 'ai').length;
+  document.getElementById('room-readiness').textContent =
+    `${activeCount} active player(s) • ${readyHumans}/${humans.length} human(s) ready`;
+
+  const roomHk = document.getElementById('room-hotkey-select');
+  if (roomHk && state.env) {
+    roomHk.innerHTML = buildHotkeyOptionsHtml();
+    roomHk.value = state.config?.hotkeyProfile || '';
+  }
+
+  // Chat
+  const chatEl = document.getElementById('chat-messages');
+  chatEl.innerHTML = (lobby.chat || [])
+    .map((m) =>
+      m.isSystem
+        ? `<div class="chat-msg system"><span class="chat-time">${escapeHtml(m.time)}</span>${escapeHtml(m.text)}</div>`
+        : `<div class="chat-msg"><span class="chat-time">${escapeHtml(m.time)}</span><span class="chat-sender">${escapeHtml(m.sender)}:</span>${escapeHtml(m.text)}</div>`
+    )
+    .join('');
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+function renderMaps() {
+  if (!state.env) return;
+  const el = document.getElementById('maps-list');
+  const q = state.mapFilter.toLowerCase();
+  const maps = (state.env.maps || []).filter(
+    (m) => m.name.toLowerCase().includes(q) || m.folder.toLowerCase().includes(q)
+  );
+
+  if (!maps.length) {
+    el.innerHTML = '<div class="empty-state"><div class="empty-title">No maps found</div><p>Place .SC2Map files inside your StarCraft II\\Maps folder.</p></div>';
+    return;
+  }
+
+  el.innerHTML = maps
+    .map((m) => `
+      <div class="map-card">
+        <div class="map-card-title">${escapeHtml(m.name)}</div>
+        <div class="muted">${escapeHtml(m.folder)} • ${formatBytes(m.size)}</div>
+        <button class="btn btn-secondary btn-sm" data-quick-host="${escapeHtml(m.relativePath)}">Host This Map</button>
+      </div>
+    `)
+    .join('');
+
+  el.querySelectorAll('[data-quick-host]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.getElementById('host-map').value = btn.dataset.quickHost;
+      switchView('host');
+    });
+  });
+}
+
+function renderReplaysAndHistory() {
+  if (!state.env) return;
+  const histEl = document.getElementById('history-list');
+  const history = state.env.history || [];
+  if (!history.length) {
+    histEl.innerHTML = '<div class="empty-state"><p>No matches recorded yet.</p></div>';
+  } else {
+    histEl.innerHTML = history
+      .map((h) => `
+        <div class="list-item">
+          <div>
+            <div><strong>${escapeHtml(h.mapName)}</strong></div>
+            <div class="muted">${(h.players || []).map((p) => `${p.name} (${p.race})`).join(' vs ')}</div>
+          </div>
+          <span class="pill ${h.outcome === 'Victory' ? 'pill-ok' : 'pill-warn'}">${escapeHtml(h.outcome)}</span>
+        </div>
+      `)
+      .join('');
+  }
+
+  const repEl = document.getElementById('replays-list');
+  const replays = state.env.replays || [];
+  if (!replays.length) {
+    repEl.innerHTML = '<div class="empty-state"><p>No saved replays yet.</p></div>';
+  } else {
+    repEl.innerHTML = replays
+      .map((r) => `
+        <div class="list-item">
+          <div>
+            <div><strong>${escapeHtml(r.name)}</strong></div>
+            <div class="muted">${new Date(r.createdAt).toLocaleString()}</div>
+          </div>
+          <span class="muted">${formatBytes(r.size)}</span>
+        </div>
+      `)
+      .join('');
+  }
+}
+
+function buildHotkeyOptionsHtml() {
+  const list = state.env?.hotkeys || [];
+  return '<option value="">Hotkeys: SC2 Default</option>' +
+    list
+      .map((h) => `<option value="${escapeHtml(h.name)}">${escapeHtml(h.name)} [${escapeHtml(h.source)}]</option>`)
+      .join('');
+}
+
+function renderSettings() {
+  if (!state.config || !state.env) return;
+  document.getElementById('set-player-name').value = state.config.playerName || '';
+  document.getElementById('set-default-race').value = state.config.defaultRace || 'Random';
+  document.getElementById('set-sc2-root').value = state.config.sc2Root || '';
+
+  const hkSel = document.getElementById('set-hotkey-profile');
+  if (hkSel) {
+    hkSel.innerHTML = buildHotkeyOptionsHtml();
+    hkSel.value = state.config.hotkeyProfile || '';
+  }
+  const hkHint = document.getElementById('hotkeys-dir-hint');
+  if (hkHint && state.env.hotkeysDir) {
+    hkHint.textContent = `Copy any .SC2Hotkeys files into ${state.env.hotkeysDir} (or SC2 Documents) and click Refresh.`;
+  }
+  document.getElementById('set-display-mode').value = String(state.config.displayMode ?? 2);
+  document.getElementById('set-resolution').value = `${state.config.windowWidth || 1280}x${state.config.windowHeight || 720}`;
+  document.getElementById('set-auto-replay').checked = state.config.autoSaveReplay !== false;
+
+  const sc2Badge = document.getElementById('set-sc2-status-badge');
+  const sc2Hint = document.getElementById('set-sc2-detect-hint');
+  if (sc2Badge) {
+    if (state.env.sc2Found) {
+      const ver = state.config.sc2Version || state.env.preferredVersion || state.env.versions[0]?.name || '';
+      sc2Badge.textContent = ver ? `SC2 Detected • ${ver}` : 'SC2 Detected';
+      sc2Badge.className = 'pill pill-ok';
+    } else {
+      sc2Badge.textContent = 'SC2 Not Found';
+      sc2Badge.className = 'pill pill-danger';
+    }
+  }
+  if (sc2Hint) {
+    if (state.env.sc2Found) {
+      const srcLabel = SC2_SOURCE_LABELS[state.env.sc2DetectSource] || 'Auto-Detected';
+      const count = (state.env.versions || []).length;
+      sc2Hint.textContent = `Verified SC2_x64.exe (${count} build${count === 1 ? '' : 's'} found • Source: ${srcLabel}). Click Change Folder to override.`;
+    } else {
+      sc2Hint.textContent = 'No valid Versions\\Base*\\SC2_x64.exe found. Click Auto-Detect or Change Folder to pick your StarCraft II directory.';
+    }
+  }
+
+  const verSel = document.getElementById('set-sc2-version');
+  const prefName = state.env.preferredVersion || state.env.versions?.[0]?.name || '';
+  verSel.innerHTML = `<option value="">Auto (${prefName ? `Recommended: ${escapeHtml(prefName)}` : 'Latest'})</option>` +
+    (state.env.versions || [])
+      .map((v) => `<option value="${escapeHtml(v.name)}">${escapeHtml(v.name)}${v.supported ? ' (Supported)' : ''}</option>`)
+      .join('');
+  verSel.value = state.config.sc2Version || '';
+
+  const ipSel = document.getElementById('set-preferred-ip');
+  ipSel.innerHTML = (state.env.interfaces || [])
+    .map((i) => `<option value="${escapeHtml(i.address)}">${escapeHtml(i.address)} — ${escapeHtml(i.name)}</option>`)
+    .join('');
+  ipSel.value = state.config.preferredIp || '127.0.0.1';
+
+  const dirInput = document.getElementById('set-directory-url');
+  if (dirInput) dirInput.value = state.config.directoryUrl || '';
+  const hostModeSel = document.getElementById('set-host-mode');
+  if (hostModeSel) hostModeSel.value = state.config.hostMode || 'public';
+  const pubInput = document.getElementById('set-custom-public-ip');
+  if (pubInput) {
+    pubInput.value = state.config.customPublicIp || '';
+    pubInput.placeholder = state.env.publicIp ? `Auto: ${state.env.publicIp}` : 'Auto-detected public IP';
+  }
+}
+
+// --- Event Listeners ---
+
+document.getElementById('btn-refresh-lobbies').addEventListener('click', async () => {
+  try {
+    await api('/api/lobbies/refresh', {});
+    toast('Refreshed open games');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('form-direct-join').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/lobby/join', {
+      hostIp: document.getElementById('direct-ip').value.trim(),
+      lobbyPort: parseInt(document.getElementById('direct-port').value, 10),
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('form-host').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/lobby/host', {
+      name: document.getElementById('host-name').value.trim(),
+      maxPlayers: parseInt(document.getElementById('host-slots').value, 10),
+      mapRelativePath: document.getElementById('host-map').value,
+      realtime: document.getElementById('host-realtime').checked,
+      hostMode: document.getElementById('host-mode').value,
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('host-mode').addEventListener('change', updateHostPreviewAddr);
+
+document.getElementById('profile-public-ip').addEventListener('click', () => {
+  const pubIp = state.env?.effectivePublicIp;
+  if (!pubIp) return;
+  const addr = `${pubIp}:${state.config?.lobbyPort || 7780}`;
+  navigator.clipboard?.writeText(addr).then(
+    () => toast(`Copied Global Address: ${addr}`),
+    () => toast(`Global Address: ${addr}`)
+  );
+});
+
+document.getElementById('btn-refresh-ip').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/network/refresh-ip', {});
+    toast(res.publicIp ? `Global IP detected: ${res.publicIp}` : 'Could not detect public IP', res.publicIp ? 'info' : 'warn');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-copy-addr').addEventListener('click', () => {
+  if (!state.room?.state) return;
+  const addr = `${state.room.state.hostIp}:${state.room.state.lobbyPort}`;
+  navigator.clipboard?.writeText(addr).then(
+    () => toast(`Copied ${addr} to clipboard`),
+    () => toast(`Join address: ${addr}`)
+  );
+});
+
+document.getElementById('btn-leave-room').addEventListener('click', async () => {
+  try {
+    await api('/api/lobby/leave', {});
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('room-map-select').addEventListener('change', async (e) => {
+  try {
+    await api('/api/lobby/action', { action: 'set_map', mapRelativePath: e.target.value });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-add-slot').addEventListener('click', () => {
+  api('/api/lobby/action', { action: 'add_slot' }).catch((e) => toast(e.message, 'error'));
+});
+
+document.getElementById('btn-remove-slot').addEventListener('click', () => {
+  api('/api/lobby/action', { action: 'remove_slot' }).catch((e) => toast(e.message, 'error'));
+});
+
+document.getElementById('btn-toggle-ready').addEventListener('click', async () => {
+  const mySlot = state.room?.state?.slots?.[state.room.mySlotIndex];
+  try {
+    await api('/api/lobby/action', { action: 'set_ready', ready: !mySlot?.ready });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-launch-match').addEventListener('click', async () => {
+  try {
+    await api('/api/lobby/launch', {});
+    toast('Launching StarCraft II match...');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-stop-sc2').addEventListener('click', async () => {
+  try {
+    await api('/api/match/stop', {});
+    toast('Stopped StarCraft II match', 'warn');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('form-chat').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = document.getElementById('chat-input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  try {
+    await api('/api/lobby/action', { action: 'chat', text });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('maps-search').addEventListener('input', (e) => {
+  state.mapFilter = e.target.value;
+  renderMaps();
+});
+
+document.getElementById('btn-refresh-hotkeys').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/hotkeys/refresh', {});
+    toast(`Found ${(res.hotkeys || []).length} hotkey profile(s)`);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('room-hotkey-select').addEventListener('change', async (e) => {
+  try {
+    await api('/api/config', { hotkeyProfile: e.target.value });
+    toast(e.target.value ? `Hotkey profile set to ${e.target.value}` : 'Using SC2 default hotkeys');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('form-settings').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const [w, h] = document.getElementById('set-resolution').value.split('x').map(Number);
+  try {
+    await api('/api/config', {
+      playerName: document.getElementById('set-player-name').value.trim() || 'Commander',
+      defaultRace: document.getElementById('set-default-race').value,
+      hotkeyProfile: document.getElementById('set-hotkey-profile').value,
+      sc2Root: document.getElementById('set-sc2-root').value.trim(),
+      sc2Version: document.getElementById('set-sc2-version').value,
+      preferredIp: document.getElementById('set-preferred-ip').value,
+      directoryUrl: document.getElementById('set-directory-url').value.trim(),
+      hostMode: document.getElementById('set-host-mode').value,
+      customPublicIp: document.getElementById('set-custom-public-ip').value.trim(),
+      displayMode: parseInt(document.getElementById('set-display-mode').value, 10),
+      windowWidth: w || 1280,
+      windowHeight: h || 720,
+      autoSaveReplay: document.getElementById('set-auto-replay').checked,
+    });
+    toast('Settings saved!');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+// Smart App Control prompt handlers
+document.getElementById('btn-sac-host')?.addEventListener('click', () => switchView('host'));
+document.getElementById('btn-sac-details')?.addEventListener('click', () => openSacModal(null));
+document.getElementById('btn-sac-close')?.addEventListener('click', closeSacModal);
+document.getElementById('btn-sac-modal-dismiss')?.addEventListener('click', closeSacModal);
+document.getElementById('btn-sac-modal-host')?.addEventListener('click', () => {
+  closeSacModal();
+  switchView('host');
+});
+document.getElementById('btn-sac-modal-join')?.addEventListener('click', async () => {
+  const payload = pendingSacJoinPayload;
+  closeSacModal();
+  if (!payload) return;
+  try {
+    await api('/api/lobby/join', payload);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('sc2-status-pill')?.addEventListener('click', () => {
+  switchView('settings');
+});
+
+document.getElementById('btn-browse-sc2')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-browse-sc2');
+  btn.disabled = true;
+  btn.textContent = 'Opening...';
+  try {
+    const res = await api('/api/sc2/browse', {});
+    if (!res.cancelled) {
+      toast(`SC2 Detected: ${res.sc2Root} (${res.sc2Version || 'OK'})`);
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Change Folder';
+  }
+});
+
+document.getElementById('btn-autodetect-sc2')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-autodetect-sc2');
+  btn.disabled = true;
+  btn.textContent = 'Scanning...';
+  try {
+    const res = await api('/api/sc2/detect', {});
+    if (res.found) {
+      const srcLabel = SC2_SOURCE_LABELS[res.source] || res.source || 'Auto';
+      toast(`SC2 Detected (${res.sc2Version || 'OK'}) via ${srcLabel}`);
+    } else {
+      toast(res.error || 'Could not auto-detect StarCraft II', 'error');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Auto-Detect';
+  }
+});
+
+// Boot
+connectWs();

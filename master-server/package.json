@@ -1,0 +1,12 @@
+{
+  "name": "sc2-lan-directory",
+  "version": "1.0.0",
+  "description": "Zero-dependency Global Lobby Directory server for SC2 LAN Client",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

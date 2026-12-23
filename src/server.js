@@ -1,0 +1,1111 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { SimpleWSServer } = require('./net/wsServer');
+const { LanDiscovery } = require('./net/discovery');
+const { DirectoryClient } = require('./net/directoryClient');
+const { GlobalRelay } = require('./net/globalRelay');
+const { RelayLobbyClient } = require('./net/relayLobby');
+const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
+const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
+const { LobbyHost } = require('./net/lobbyHost');
+const { ConfigStore } = require('./store/config');
+const {
+  detectSC2Root,
+  detectSC2Installation,
+  listBaseVersions,
+  pickPreferredBaseVersion,
+  browseForFolder,
+  listMaps,
+  hashFileSha256,
+  getLocalNetworkInterfaces,
+  detectPublicIp,
+  listReplays,
+  getHotkeysDir,
+  listHotkeys,
+  applyHotkeyProfile,
+} = require('./sc2/detector');
+const { SC2MatchRunner } = require('./sc2/launcher');
+const { probeGuestInputHelper } = require('./sc2/guestInputUnlock');
+
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
+const UI_PORT = parseInt(process.env.SC2LAN_PORT || '7777', 10);
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+class LocalAppDaemon {
+  constructor() {
+    this.configStore = new ConfigStore(PROJECT_ROOT);
+    this.discovery = new LanDiscovery();
+    this.directory = new DirectoryClient(this.configStore.get().directoryUrl);
+    this.globalRelay = new GlobalRelay();
+    this.uiWs = new SimpleWSServer();
+    this.httpServer = null;
+    this.upnpState = null; // { service, mapped }
+
+    // Active lobby state (either hosting OR joined as guest)
+    this.role = null; // 'host' | 'guest' | null
+    this.lobbyHost = null;
+    this.guestWs = null;
+    this.guestPeerId = null;
+    this.guestSlotIndex = null;
+    this.guestLobbyState = null;
+    this.guestRemoteBaseUrl = null;
+    this.guestSyncedMapPath = null;
+    this.guestTunnel = null;
+    this.guestPendingTunnelMsgs = [];
+    this._pendingRelayMapResolver = null;
+
+    // Active SC2 match runner
+    this.matchRunner = null;
+    this.matchStatus = { phase: 'idle', message: 'Ready' };
+    this.publicIp = null;
+    this.guestHelperStatus = { allowed: true, checked: false };
+  }
+
+  async start() {
+    this.discovery.on('update', () => {
+      this._broadcastUi({ type: 'lan_lobbies', lobbies: this._getMergedLobbies() });
+    });
+    this.discovery.start();
+
+    this.directory.on('update', () => {
+      this._broadcastUi({
+        type: 'lan_lobbies',
+        lobbies: this._getMergedLobbies(),
+        directoryConnected: this.directory.connected || this.globalRelay.connected,
+      });
+    });
+    this.directory.start();
+
+    this.globalRelay.on('update', () => {
+      this._broadcastUi({
+        type: 'lan_lobbies',
+        lobbies: this._getMergedLobbies(),
+        directoryConnected: this.directory.connected || this.globalRelay.connected,
+      });
+    });
+    this.globalRelay.on('status', () => {
+      this._broadcastUi({
+        type: 'lan_lobbies',
+        lobbies: this._getMergedLobbies(),
+        directoryConnected: this.directory.connected || this.globalRelay.connected,
+      });
+    });
+    this.globalRelay.start();
+
+    // Detect global/public IPv4 asynchronously (non-blocking if offline)
+    detectPublicIp().then((ip) => {
+      if (ip) {
+        this.publicIp = ip;
+        this._broadcastUi(this._getFullSnapshot());
+      }
+    }).catch(() => {});
+
+    // Pre-flight check for Windows Smart App Control blocking GuestInputUnlock.exe
+    probeGuestInputHelper().then((status) => {
+      this.guestHelperStatus = { ...status, checked: true };
+      if (!status.allowed) {
+        console.warn(`[SC2 LAN Client] GuestInputUnlock.exe blocked: ${status.error}`);
+      }
+      this._broadcastUi(this._getFullSnapshot());
+    }).catch(() => {});
+
+    this.httpServer = http.createServer((req, res) => this._handleHttp(req, res));
+    this.uiWs.attach(this.httpServer, '/ws');
+    this.uiWs.on('connection', (ws) => {
+      ws.send(this._getFullSnapshot());
+    });
+
+    await new Promise((resolve, reject) => {
+      this.httpServer.once('error', reject);
+      this.httpServer.listen(UI_PORT, '127.0.0.1', () => resolve());
+    });
+
+    console.log(`[SC2 LAN Client] Running at http://127.0.0.1:${UI_PORT}`);
+    return UI_PORT;
+  }
+
+  _getFullSnapshot() {
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root() || '';
+    const versions = sc2Root ? listBaseVersions(sc2Root) : [];
+    const preferredVersion = pickPreferredBaseVersion(versions);
+    const maps = listMaps(sc2Root, PROJECT_ROOT);
+    const interfaces = getLocalNetworkInterfaces();
+    const replays = listReplays(PROJECT_ROOT);
+    const hotkeysDir = getHotkeysDir(PROJECT_ROOT);
+    const hotkeys = listHotkeys(PROJECT_ROOT);
+    const history = this.configStore.getHistory();
+
+    return {
+      type: 'snapshot',
+      config,
+      env: {
+        sc2Root,
+        sc2Found: Boolean(sc2Root && versions.length),
+        sc2DetectSource: this.configStore.sc2DetectSource || null,
+        preferredVersion: preferredVersion?.name || '',
+        versions,
+        maps,
+        interfaces,
+        publicIp: this.publicIp,
+        effectivePublicIp: config.customPublicIp || this.publicIp || null,
+        directoryConnected: this.directory.connected || this.globalRelay.connected,
+        directoryUrl: this.directory.directoryUrl,
+        replays,
+        hotkeysDir,
+        hotkeys,
+        history,
+        guestHelperStatus: this.guestHelperStatus,
+      },
+      lanLobbies: this._getMergedLobbies(),
+      room: this._getRoomView(),
+      matchStatus: this.matchStatus,
+    };
+  }
+
+  _getMergedLobbies() {
+    const byId = new Map();
+    for (const l of this.globalRelay.getLobbies()) {
+      byId.set(l.id, { ...l, source: 'global' });
+    }
+    for (const l of this.directory.getLobbies()) {
+      byId.set(l.id, { ...l, source: 'global' });
+    }
+    for (const l of this.discovery.getLobbies()) {
+      // Prefer LAN entry if the host is on our same subnet (lower latency / works behind NAT)
+      byId.set(l.id, { ...l, source: 'lan' });
+    }
+    return Array.from(byId.values());
+  }
+
+  _getRoomView() {
+    if (this.role === 'host' && this.lobbyHost) {
+      return {
+        role: 'host',
+        mySlotIndex: 0,
+        state: this.lobbyHost.getState(),
+      };
+    }
+    if (this.role === 'guest' && this.guestLobbyState) {
+      return {
+        role: 'guest',
+        mySlotIndex: this.guestSlotIndex,
+        state: this.guestLobbyState,
+      };
+    }
+    return null;
+  }
+
+  _broadcastUi(payload) {
+    this.uiWs.broadcast(payload);
+  }
+
+  _setMatchStatus(phase, message, extra = {}) {
+    this.matchStatus = { phase, message, ...extra };
+    console.log(`[SC2 Match] [${phase}] ${message}`);
+    this._broadcastUi({ type: 'match_status', matchStatus: this.matchStatus });
+    if (phase === 'error') {
+      this._broadcastUi({ type: 'toast', level: 'error', message });
+    }
+  }
+
+  async _handleHttp(req, res) {
+    const urlObj = new URL(req.url, `http://127.0.0.1:${UI_PORT}`);
+    const pathname = urlObj.pathname;
+
+    if (pathname.startsWith('/api/')) {
+      return this._handleApi(req, res, pathname);
+    }
+
+    // Serve static files from public/
+    const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    const filePath = path.resolve(PUBLIC_DIR, rel);
+    if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    fs.createReadStream(filePath).pipe(res);
+  }
+
+  _readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (!chunks.length) return resolve({});
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch (err) {
+          reject(new Error('Invalid JSON body'));
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  _sendJson(res, status, data) {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(data));
+  }
+
+  async _handleApi(req, res, pathname) {
+    try {
+      if (req.method === 'GET' && pathname === '/api/state') {
+        return this._sendJson(res, 200, this._getFullSnapshot());
+      }
+
+      if (req.method === 'POST' && pathname === '/api/config') {
+        const body = await this._readJsonBody(req);
+        const patch = { ...body };
+        if (patch.sc2Root !== undefined) {
+          const trimmedRoot = String(patch.sc2Root || '').trim();
+          patch.sc2Root = trimmedRoot;
+          if (trimmedRoot) {
+            const versions = listBaseVersions(trimmedRoot);
+            if (versions.length) {
+              this.configStore.setSc2DetectSource('custom');
+              const validVer = patch.sc2Version && versions.some((v) => v.name === patch.sc2Version);
+              if (!validVer) {
+                const pref = pickPreferredBaseVersion(versions);
+                if (pref) patch.sc2Version = pref.name;
+              }
+            } else {
+              this.configStore.setSc2DetectSource(null);
+            }
+          }
+        }
+        const updated = this.configStore.update(patch);
+        if (patch.directoryUrl !== undefined) {
+          this.directory.setUrl(updated.directoryUrl);
+        }
+        if (patch.hotkeyProfile) {
+          try {
+            applyHotkeyProfile(patch.hotkeyProfile, PROJECT_ROOT);
+          } catch {
+            // ignore
+          }
+        }
+        this._broadcastUi(this._getFullSnapshot());
+        return this._sendJson(res, 200, { ok: true, config: updated });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sc2/detect') {
+        const detected = detectSC2Installation();
+        if (detected.sc2Root) {
+          this.configStore.setSc2DetectSource(detected.source);
+          this.configStore.update({
+            sc2Root: detected.sc2Root,
+            sc2Version: detected.preferredVersion?.name || '',
+          });
+          this._broadcastUi(this._getFullSnapshot());
+          return this._sendJson(res, 200, {
+            ok: true,
+            found: true,
+            sc2Root: detected.sc2Root,
+            sc2Version: detected.preferredVersion?.name || '',
+            source: detected.source,
+            versions: detected.versions,
+          });
+        }
+        this._broadcastUi(this._getFullSnapshot());
+        return this._sendJson(res, 200, {
+          ok: true,
+          found: false,
+          error: 'Could not auto-detect StarCraft II on any drive. Use Change Folder to select it manually.',
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sc2/browse') {
+        const currentRoot = this.configStore.get().sc2Root || '';
+        const picked = await browseForFolder(currentRoot);
+        if (!picked) {
+          return this._sendJson(res, 200, { ok: true, cancelled: true });
+        }
+        const versions = listBaseVersions(picked);
+        if (!versions.length) {
+          return this._sendJson(res, 400, {
+            ok: false,
+            cancelled: false,
+            valid: false,
+            picked,
+            error: `No SC2_x64.exe found in "${picked}\\Versions\\Base*". Select the main StarCraft II folder.`,
+          });
+        }
+        const preferred = pickPreferredBaseVersion(versions);
+        this.configStore.setSc2DetectSource('custom');
+        this.configStore.update({
+          sc2Root: picked,
+          sc2Version: preferred?.name || '',
+        });
+        this._broadcastUi(this._getFullSnapshot());
+        return this._sendJson(res, 200, {
+          ok: true,
+          cancelled: false,
+          valid: true,
+          sc2Root: picked,
+          sc2Version: preferred?.name || '',
+          versions,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/hotkeys/refresh') {
+        this._broadcastUi(this._getFullSnapshot());
+        return this._sendJson(res, 200, { ok: true, hotkeys: listHotkeys(PROJECT_ROOT) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobbies/refresh') {
+        this.globalRelay.requestDiscover();
+        await this.directory.pollNow();
+        return this._sendJson(res, 200, { ok: true, lobbies: this._getMergedLobbies() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/network/refresh-ip') {
+        this.publicIp = await detectPublicIp(4000);
+        this._broadcastUi(this._getFullSnapshot());
+        return this._sendJson(res, 200, { ok: true, publicIp: this.publicIp });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobby/host') {
+        const body = await this._readJsonBody(req);
+        await this._hostLobby(body);
+        return this._sendJson(res, 200, { ok: true, room: this._getRoomView() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobby/join') {
+        const body = await this._readJsonBody(req);
+        await this._joinLobby(body);
+        return this._sendJson(res, 200, { ok: true, room: this._getRoomView() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobby/leave') {
+        this._leaveLobby();
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobby/action') {
+        const body = await this._readJsonBody(req);
+        await this._handleLobbyAction(body);
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobby/launch') {
+        await this._hostLaunchMatch();
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/match/stop') {
+        if (this.matchRunner) {
+          await this.matchRunner.stop();
+          this.matchRunner = null;
+        }
+        this._setMatchStatus('idle', 'Match stopped');
+        if (this.role === 'host' && this.lobbyHost) {
+          this.lobbyHost.resetToWaiting('Match ended by host.');
+        }
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      return this._sendJson(res, 404, { error: 'Unknown API endpoint' });
+    } catch (err) {
+      return this._sendJson(res, 400, { error: err.message || String(err) });
+    }
+  }
+
+  // --- Lobby Host Flow ---
+
+  async _hostLobby({ name, mapRelativePath, maxPlayers = 2, realtime = true, hostMode }) {
+    this._leaveLobby();
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root();
+    if (!sc2Root) {
+      throw new Error('StarCraft II installation not found. Set your SC2 folder in Settings.');
+    }
+    const maps = listMaps(sc2Root, PROJECT_ROOT);
+    const chosenMap = maps.find((m) => m.relativePath === mapRelativePath) || maps[0] || null;
+    const versions = listBaseVersions(sc2Root);
+    const sc2Version = config.sc2Version || versions[0]?.name || '';
+
+    const mode = hostMode || config.hostMode || 'public';
+    const localIp = config.preferredIp || '127.0.0.1';
+    const resolvedPublicIp = config.customPublicIp || this.publicIp;
+    const advertiseIp = mode === 'public' && resolvedPublicIp ? resolvedPublicIp : localIp;
+
+    const host = new LobbyHost({
+      name: name || `${config.playerName}'s Game`,
+      hostName: config.playerName || 'Commander',
+      hostIp: advertiseIp,
+      localIp,
+      lobbyPort: config.lobbyPort || 7780,
+      baseGamePort: config.baseGamePort || 5677,
+      map: chosenMap,
+      sc2Version,
+      maxPlayers: parseInt(maxPlayers, 10) || 2,
+      realtime: realtime !== false,
+      hostUnlockBlocked: this.guestHelperStatus?.allowed === false,
+    });
+
+    await host.start();
+    this.role = 'host';
+    this.lobbyHost = host;
+
+    host.on('state', () => {
+      this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+    });
+    host.on('tunnel_stats', (st) => {
+      if (this.matchStatus.phase === 'in_game') {
+        const pingTxt = st.pingMs != null ? `${st.pingMs}ms` : 'measuring...';
+        const recTxt = st.recoveredPackets > 0 ? ` • ${st.recoveredPackets} lost pkt recovered` : '';
+        this._setMatchStatus('in_game', `In-Game • Direct UDP+FEC (${pingTxt}${recTxt})`);
+      }
+    });
+
+    this.discovery.advertise(() => ({ ...host.getSummary(), hostIp: localIp }));
+    this.directory.advertise(() => ({ ...host.getSummary(), region: config.region || 'Global' }));
+    this.globalRelay.advertise(() => ({ ...host.getSummary(), region: config.region || 'Global' }));
+    this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+
+    // Automatically forward ports on the host's router via UPnP when hosting globally
+    if (mode === 'public' && localIp && localIp !== '127.0.0.1') {
+      autoForwardPorts({
+        localIp,
+        lobbyPort: host.port,
+        baseGamePort: config.baseGamePort || 5677,
+        gamePortCount: 10,
+      })
+        .then((res) => {
+          if (this.lobbyHost !== host) return;
+          if (res.ok || res.partial) {
+            this.upnpState = { service: res.service, mapped: res.mapped };
+            host.upnpOk = true;
+            host.addChat('SYSTEM', `UPnP: Auto-forwarded ${res.mapped.length} ports on router (${host.port} + 5677-5686). Friends can join directly!`, true);
+          } else {
+            host.upnpOk = false;
+            host.addChat('SYSTEM', `UPnP unavailable (${res.reason}). Zero-Port-Forward Relay + STUN UDP Hole-Punching is active — friends can join from the Global Lobby list without port forwarding!`, true);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  // --- Lobby Guest Flow ---
+
+  async _joinLobby({ hostIp, lobbyPort, lobbyId }) {
+    this._leaveLobby();
+    const ip = String(hostIp || '').trim();
+    const port = parseInt(lobbyPort, 10);
+
+    // Resolve lobbyId from discovered lobbies if caller only passed IP + port
+    let resolvedLobbyId = lobbyId ? String(lobbyId).trim() : '';
+    if (!resolvedLobbyId && ip && port) {
+      const matched = this._getMergedLobbies().find(
+        (l) => l.hostIp === ip && Number(l.lobbyPort) === port
+      );
+      if (matched?.id) resolvedLobbyId = matched.id;
+    }
+
+    if ((!ip || !port) && !resolvedLobbyId) {
+      throw new Error('Host IP and port are required.');
+    }
+
+    const config = this.configStore.get();
+    this.guestRemoteBaseUrl = ip && port ? `http://${ip}:${port}` : null;
+
+    // 1. Try direct WebSocket connection first (fast 3s timeout if relay fallback is available)
+    if (ip && port) {
+      const directTimeout = resolvedLobbyId ? 3000 : 8000;
+      try {
+        await this._connectGuestTransport(() => {
+          const ws = new WebSocket(`ws://${ip}:${port}`);
+          ws.binaryType = 'arraybuffer';
+          return ws;
+        }, config, directTimeout, ip, port);
+        return;
+      } catch (directErr) {
+        if (!resolvedLobbyId) {
+          throw directErr;
+        }
+        // Direct port blocked by host router/CGNAT — fall back seamlessly to Zero-Port-Forward Relay!
+        console.log(`[SC2 LAN] Direct join to ${ip}:${port} failed; falling back to Zero-Port-Forward Relay (${resolvedLobbyId})...`);
+      }
+    }
+
+    // 2. Zero-Port-Forward Relay fallback (uses ntfy.sh room signaling + STUN bidirectional UDP hole-punch)
+    await this._connectGuestTransport(
+      () => new RelayLobbyClient(resolvedLobbyId),
+      config,
+      10000,
+      ip || 'relay',
+      port || 0
+    );
+    this._broadcastUi({
+      type: 'toast',
+      level: 'info',
+      message: 'Connected via Zero-Port-Forward Relay + UDP Hole-Punching!',
+    });
+  }
+
+  _connectGuestTransport(createSocketFn, config, timeoutMs, ip, port) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const ws = createSocketFn();
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { ws.close(); } catch { /* ignore */ }
+        reject(new Error(`Timed out connecting to ${ip}:${port} — host's router/CGNAT or firewall is blocking port ${port}.`));
+      }, timeoutMs);
+
+      ws.addEventListener('open', () => {
+        ws.send(JSON.stringify({
+          type: 'hello',
+          name: config.playerName || 'Guest',
+          race: config.defaultRace || 'Random',
+          hasMap: false,
+          guestUnlockBlocked: this.guestHelperStatus?.allowed === false,
+        }));
+      });
+
+      ws.addEventListener('message', async (ev) => {
+        if (ev.data instanceof ArrayBuffer || Buffer.isBuffer(ev.data)) {
+          const frame = decodeBinaryTcpFrame(Buffer.from(ev.data));
+          if (frame && this.guestTunnel) {
+            this.guestTunnel.handleBinaryTcpData(frame.connId, frame.data);
+          }
+          return;
+        }
+
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+
+        if (msg.type && msg.type.startsWith('tunnel_')) {
+          if (this.guestTunnel) {
+            this.guestTunnel.handleMessage(msg);
+          } else {
+            this.guestPendingTunnelMsgs.push(msg);
+          }
+          return;
+        }
+
+        if (msg.type === 'map_relay_url') {
+          if (this._pendingRelayMapResolver) {
+            const fn = this._pendingRelayMapResolver;
+            this._pendingRelayMapResolver = null;
+            fn(msg);
+          }
+          return;
+        }
+
+        if (msg.type === 'welcome') {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.role = 'guest';
+          this.guestWs = ws;
+          this.guestPeerId = msg.peerId;
+          this.guestSlotIndex = msg.slotIndex;
+          this.guestLobbyState = msg.state;
+          this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+          this._syncGuestMap(msg.state.map).catch(() => {});
+          resolve();
+        } else if (msg.type === 'state') {
+          const prevSha = this.guestLobbyState?.map?.sha256;
+          this.guestLobbyState = msg.state;
+          this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+          if (msg.state.map && msg.state.map.sha256 !== prevSha) {
+            this._syncGuestMap(msg.state.map).catch(() => {});
+          }
+        } else if (msg.type === 'chat_message') {
+          if (this.guestLobbyState) {
+            this.guestLobbyState.chat = [...(this.guestLobbyState.chat || []), msg.entry];
+            this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+          }
+        } else if (msg.type === 'launch_prepare') {
+          this._setMatchStatus('preparing', `Host is launching ${msg.map.name}...`);
+          // Pre-warm Direct UDP hole-punching while Host creates the game!
+          if (msg.useTunnel && msg.portConfig) {
+            this._ensureGuestTunnel(msg).catch(() => {});
+          }
+          await this._syncGuestMap(msg.map).catch(() => {});
+          // Auto-Swap: if this Guest has Smart App Control blocking GuestInputUnlock.exe,
+          // this PC acts as SC2 Match Host (calls CreateGame) so no GuestInputUnlock is needed!
+          if (msg.swapSc2Host) {
+            this._guestLaunchAsSc2Host(msg).catch((err) => {
+              this._setMatchStatus('error', err.message || 'Failed to launch SC2 as swapped match host');
+            });
+          }
+        } else if (msg.type === 'launch_join') {
+          this._guestLaunchMatch(msg).catch((err) => {
+            this._setMatchStatus('error', err.message || 'Failed to join match');
+          });
+        } else if (msg.type === 'kicked' || msg.type === 'lobby_closed') {
+          this._broadcastUi({ type: 'toast', level: 'warn', message: msg.message || 'Disconnected from lobby.' });
+          this._leaveLobby();
+        } else if (msg.type === 'error') {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(msg.message || 'Failed to join lobby'));
+          }
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        if (this.guestWs === ws) {
+          this._leaveLobby();
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`Could not reach ${ip}:${port} — host's router/CGNAT or firewall is blocking port ${port}.`));
+      });
+    });
+  }
+
+  async _syncGuestMap(mapMeta) {
+    if (!mapMeta || !mapMeta.fileName) return null;
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root();
+    if (!sc2Root) return null;
+
+    const safeFileName = path.basename(mapMeta.fileName);
+    const sc2StageDir = path.join(sc2Root, 'Maps', 'SC2LAN');
+    const sc2StagePath = path.join(sc2StageDir, safeFileName);
+
+    const stageIntoSC2Maps = (sourcePath) => {
+      try {
+        if (!fs.existsSync(sc2StageDir)) fs.mkdirSync(sc2StageDir, { recursive: true });
+        if (path.resolve(sourcePath).toLowerCase() !== path.resolve(sc2StagePath).toLowerCase()) {
+          fs.copyFileSync(sourcePath, sc2StagePath);
+        }
+        return sc2StagePath;
+      } catch {
+        return sourcePath;
+      }
+    };
+
+    // 1. Check if we already have a matching map locally (in app maps/ or SC2/Maps/)
+    const localMaps = listMaps(sc2Root, PROJECT_ROOT);
+    for (const m of localMaps) {
+      if (m.fileName.toLowerCase() === safeFileName.toLowerCase()) {
+        if (!mapMeta.sha256 || hashFileSha256(m.fullPath) === mapMeta.sha256) {
+          this.guestSyncedMapPath = stageIntoSC2Maps(m.fullPath);
+          if (this.guestWs && this.guestWs.readyState === 1) {
+            this.guestWs.send(JSON.stringify({ type: 'map_synced' }));
+          }
+          return this.guestSyncedMapPath;
+        }
+      }
+    }
+
+    // 2. Download .SC2Map from Host (over HTTP directly, or via Relay upload if host is behind NAT)
+    const fallbackDir = path.join(PROJECT_ROOT, 'maps', 'SC2LAN');
+    let destPath = sc2StagePath;
+    try {
+      if (!fs.existsSync(sc2StageDir)) fs.mkdirSync(sc2StageDir, { recursive: true });
+    } catch {
+      if (!fs.existsSync(fallbackDir)) fs.mkdirSync(fallbackDir, { recursive: true });
+      destPath = path.join(fallbackDir, safeFileName);
+    }
+
+    let downloadUrl = this.guestRemoteBaseUrl ? `${this.guestRemoteBaseUrl}/map` : null;
+    if (this.guestWs?.isRelay) {
+      this._setMatchStatus('syncing', `Requesting map ${safeFileName} via relay...`);
+      const relayInfo = await new Promise((resolve) => {
+        const t = setTimeout(() => {
+          this._pendingRelayMapResolver = null;
+          resolve({ error: 'Timed out waiting for host map upload' });
+        }, 30000);
+        this._pendingRelayMapResolver = (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        };
+        this.guestWs.send(JSON.stringify({ type: 'request_map_relay' }));
+      });
+      if (!relayInfo?.url) {
+        throw new Error(relayInfo?.error || 'Failed to obtain relay map URL');
+      }
+      downloadUrl = relayInfo.url;
+    }
+
+    if (!downloadUrl) return null;
+    this._setMatchStatus('syncing', `Downloading map ${safeFileName}...`);
+    const resp = await fetch(downloadUrl);
+    if (!resp.ok) {
+      throw new Error(`Failed to download map (${resp.status})`);
+    }
+    const arrayBuf = await resp.arrayBuffer();
+    fs.writeFileSync(destPath, Buffer.from(arrayBuf));
+    this.guestSyncedMapPath = destPath;
+    this._setMatchStatus('idle', `Map synced: ${safeFileName}`);
+
+    if (this.guestWs && this.guestWs.readyState === 1) {
+      this.guestWs.send(JSON.stringify({ type: 'map_synced' }));
+    }
+    return destPath;
+  }
+
+  _leaveLobby() {
+    if (this.role === 'host' && this.lobbyHost) {
+      this.discovery.stopAdvertising(this.lobbyHost.id);
+      this.directory.stopAdvertising(this.lobbyHost.id);
+      this.globalRelay.stopAdvertising(this.lobbyHost.id);
+      this.lobbyHost.close();
+      this.lobbyHost = null;
+    }
+    if (this.upnpState) {
+      const { service, mapped } = this.upnpState;
+      this.upnpState = null;
+      removeForwardedPorts(service, mapped).catch(() => {});
+    }
+    if (this.guestTunnel) {
+      try { this.guestTunnel.stop(); } catch { /* ignore */ }
+      this.guestTunnel = null;
+    }
+    if (this.guestWs) {
+      try { this.guestWs.close(); } catch { /* ignore */ }
+      this.guestWs = null;
+    }
+    this.role = null;
+    this.guestPeerId = null;
+    this.guestSlotIndex = null;
+    this.guestLobbyState = null;
+    this.guestRemoteBaseUrl = null;
+    this.guestSyncedMapPath = null;
+    this.guestTunnel = null;
+    this.guestPendingTunnelMsgs = [];
+    this._pendingRelayMapResolver = null;
+    this._broadcastUi({ type: 'room_update', room: null });
+  }
+
+  async _handleLobbyAction(body) {
+    if (this.role === 'host' && this.lobbyHost) {
+      const { action } = body;
+      if (action === 'set_race') {
+        this.lobbyHost.updateHostSlot({ race: body.race });
+      } else if (action === 'set_ready') {
+        this.lobbyHost.updateHostSlot({ ready: body.ready });
+      } else if (action === 'configure_slot') {
+        this.lobbyHost.configureSlot(body.index, body);
+      } else if (action === 'add_slot') {
+        this.lobbyHost.addSlot();
+      } else if (action === 'remove_slot') {
+        this.lobbyHost.removeSlot();
+      } else if (action === 'set_map') {
+        const config = this.configStore.get();
+        const maps = listMaps(config.sc2Root || detectSC2Root(), PROJECT_ROOT);
+        const found = maps.find((m) => m.relativePath === body.mapRelativePath);
+        if (!found) throw new Error('Selected map not found.');
+        this.lobbyHost.setMap(found);
+      } else if (action === 'chat' && body.text) {
+        const hostName = this.configStore.get().playerName || 'Host';
+        this.lobbyHost.addChat(hostName, String(body.text).slice(0, 300));
+      }
+      return;
+    }
+
+    if (this.role === 'guest' && this.guestWs && this.guestWs.readyState === 1) {
+      const { action } = body;
+      if (action === 'set_race') {
+        this.guestWs.send(JSON.stringify({ type: 'set_race', race: body.race }));
+      } else if (action === 'set_ready') {
+        this.guestWs.send(JSON.stringify({ type: 'set_ready', ready: body.ready }));
+      } else if (action === 'chat' && body.text) {
+        this.guestWs.send(JSON.stringify({ type: 'chat', text: body.text }));
+      }
+      return;
+    }
+
+    throw new Error('Not currently in a lobby.');
+  }
+
+  // --- Match Launch Orchestration ---
+
+  async _hostLaunchMatch() {
+    if (this.role !== 'host' || !this.lobbyHost) {
+      throw new Error('Only the lobby host can launch the match.');
+    }
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root();
+    if (!sc2Root) throw new Error('StarCraft II installation not found.');
+
+    const launchPayload = this.lobbyHost.prepareLaunch();
+    const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    this.matchRunner = runner;
+
+    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    runner.on('ended', (info) => {
+      this._onMatchEnded(launchPayload.map.name, launchPayload.slots, info);
+      this.lobbyHost?.resetToWaiting('Match finished. Returned to lobby.');
+    });
+    runner.on('error', (err) => {
+      this._setMatchStatus('error', err.message || 'SC2 launch error');
+      this.lobbyHost?.resetToWaiting(`Launch error: ${err.message}`);
+    });
+
+    if (launchPayload.swapSc2Host) {
+      // Auto-Swap mode: wait for the SAC-protected Guest to call CreateGame, then we join as SC2 Guest!
+      this._setMatchStatus('preparing', 'Auto-Swap: waiting for opponent to create SC2 match...');
+      this.lobbyHost.once('sc2_host_created', () => {
+        if (this.matchRunner !== runner) return;
+        runner
+          .launchMatch({
+            isHost: false,
+            mapFullPath: this.lobbyHost.map.fullPath,
+            mapName: this.lobbyHost.map.name,
+            slots: launchPayload.slots,
+            mySlot: launchPayload.slots[0],
+            hostIp: '127.0.0.1',
+            portConfig: launchPayload.portConfig,
+            realtime: launchPayload.realtime,
+            autoSaveReplay: config.autoSaveReplay,
+          })
+          .catch((err) => {
+            this._setMatchStatus('error', err.message || 'Failed to launch SC2');
+            this.lobbyHost?.resetToWaiting(`Launch failed: ${err.message}`);
+          });
+      });
+      return;
+    }
+
+    runner.on('created', () => {
+      // Now that Host SC2 has created the game, signal all LAN guests to JoinGame!
+      this.lobbyHost?.signalJoinGame(launchPayload);
+    });
+
+    // Run async so HTTP response returns immediately while UI tracks live status over WS
+    runner
+      .launchMatch({
+        isHost: true,
+        mapFullPath: this.lobbyHost.map.fullPath,
+        mapName: this.lobbyHost.map.name,
+        slots: launchPayload.slots,
+        mySlot: launchPayload.slots[0],
+        // Always bind SC2 to 127.0.0.1; remote guests are bridged via SC2Tunnel over the Lobby WS!
+        hostIp: '127.0.0.1',
+        portConfig: launchPayload.portConfig,
+        realtime: launchPayload.realtime,
+        autoSaveReplay: config.autoSaveReplay,
+      })
+      .catch((err) => {
+        this._setMatchStatus('error', err.message || 'Failed to launch SC2');
+        this.lobbyHost?.resetToWaiting(`Launch failed: ${err.message}`);
+      });
+  }
+
+  async _ensureGuestTunnel(launchMsg) {
+    if (this.guestTunnel && !this.guestTunnel.closed) {
+      return this.guestTunnel;
+    }
+    if (!launchMsg.useTunnel || !launchMsg.portConfig || !this.guestWs) return null;
+    const isRelay = Boolean(launchMsg.relayMode || this.guestWs?.isRelay);
+    this.guestTunnel = new SC2Tunnel({
+      role: 'guest',
+      sc2Role: launchMsg.swapSc2Host ? 'host' : 'guest',
+      portConfig: launchMsg.portConfig,
+      clientIndex: launchMsg.clientIndex || 0,
+      remoteHostIp: launchMsg.hostIp,
+      wanUdpPort: launchMsg.wanUdpPort || 5685,
+      relayMode: isRelay,
+      sendControl: (m) => {
+        if (this.guestWs && this.guestWs.readyState === 1) {
+          this.guestWs.send(JSON.stringify(m));
+        }
+      },
+      sendBinary: isRelay
+        ? null
+        : (buf) => {
+            if (this.guestWs && this.guestWs.readyState === 1) {
+              this.guestWs.send(buf);
+            }
+          },
+      onStats: (st) => {
+        if (this.matchStatus.phase === 'in_game') {
+          const pingTxt = st.pingMs != null ? `${st.pingMs}ms` : 'measuring...';
+          const recTxt = st.recoveredPackets > 0 ? ` • ${st.recoveredPackets} lost pkt recovered` : '';
+          this._setMatchStatus('in_game', `In-Game • Direct UDP+FEC (${pingTxt}${recTxt})`);
+        }
+      },
+    });
+    await this.guestTunnel.start();
+    if (this.guestPendingTunnelMsgs.length) {
+      const queued = this.guestPendingTunnelMsgs.splice(0, this.guestPendingTunnelMsgs.length);
+      for (const m of queued) {
+        this.guestTunnel.handleMessage(m);
+      }
+    }
+    return this.guestTunnel;
+  }
+
+  async _guestLaunchAsSc2Host(launchMsg) {
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root();
+    if (!sc2Root) throw new Error('StarCraft II installation not found.');
+
+    const mapPath = this.guestSyncedMapPath || (await this._syncGuestMap(launchMsg.map));
+    const mySlot = launchMsg.slots[this.guestSlotIndex] || {
+      type: 'human',
+      name: config.playerName,
+      race: config.defaultRace || 'Random',
+    };
+    // Put mySlot first in playerSetup so SC2 Player 1 matches this instance
+    const orderedSlots = [
+      mySlot,
+      ...launchMsg.slots.filter((s, idx) => idx !== this.guestSlotIndex),
+    ];
+
+    await this._ensureGuestTunnel(launchMsg);
+
+    const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    this.matchRunner = runner;
+
+    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    runner.on('created', () => {
+      if (this.guestWs && this.guestWs.readyState === 1) {
+        this.guestWs.send(JSON.stringify({ type: 'sc2_game_created' }));
+      }
+    });
+    runner.on('ended', (info) => {
+      if (this.guestTunnel) {
+        try { this.guestTunnel.stop(); } catch { /* ignore */ }
+        this.guestTunnel = null;
+      }
+      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info);
+    });
+    runner.on('error', (err) => {
+      if (this.guestTunnel) {
+        try { this.guestTunnel.stop(); } catch { /* ignore */ }
+        this.guestTunnel = null;
+      }
+      this._setMatchStatus('error', err.message || 'SC2 error');
+    });
+
+    await runner.launchMatch({
+      isHost: true,
+      mapFullPath: mapPath,
+      mapName: launchMsg.map.name,
+      slots: orderedSlots,
+      mySlot,
+      hostIp: '127.0.0.1',
+      portConfig: launchMsg.portConfig,
+      realtime: launchMsg.realtime,
+      autoSaveReplay: config.autoSaveReplay,
+    });
+  }
+
+  async _guestLaunchMatch(launchMsg) {
+    const config = this.configStore.get();
+    const sc2Root = config.sc2Root || detectSC2Root();
+    if (!sc2Root) throw new Error('StarCraft II installation not found.');
+
+    const mapPath = this.guestSyncedMapPath || (await this._syncGuestMap(launchMsg.map));
+    const mySlot = launchMsg.slots[this.guestSlotIndex] || {
+      type: 'human',
+      name: config.playerName,
+      race: config.defaultRace || 'Random',
+    };
+
+    // Reuse pre-warmed direct UDP tunnel (or start it now if not already running)
+    await this._ensureGuestTunnel(launchMsg);
+
+    const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    this.matchRunner = runner;
+
+    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    runner.on('ended', (info) => {
+      if (this.guestTunnel) {
+        try { this.guestTunnel.stop(); } catch { /* ignore */ }
+        this.guestTunnel = null;
+      }
+      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info);
+    });
+    runner.on('error', (err) => {
+      if (this.guestTunnel) {
+        try { this.guestTunnel.stop(); } catch { /* ignore */ }
+        this.guestTunnel = null;
+      }
+      this._setMatchStatus('error', err.message || 'SC2 error');
+    });
+
+    await runner.launchMatch({
+      isHost: false,
+      mapFullPath: mapPath,
+      mapName: launchMsg.map.name,
+      slots: launchMsg.slots,
+      mySlot,
+      // Always bind SC2 to 127.0.0.1; SC2Tunnel bridges it to the remote host!
+      hostIp: '127.0.0.1',
+      portConfig: launchMsg.portConfig,
+      realtime: launchMsg.realtime,
+      autoSaveReplay: config.autoSaveReplay,
+    });
+  }
+
+  _onMatchEnded(mapName, slots, info) {
+    this.matchRunner = null;
+    const myResult = (info.results || []).find((r) => r.playerId === info.myPlayerId);
+    const outcome = myResult?.resultName || (info.reason === 'process_exit' ? 'Closed' : 'Completed');
+
+    this.configStore.addMatchRecord({
+      mapName,
+      outcome,
+      players: slots
+        .filter((s) => s.type === 'human' || s.type === 'ai')
+        .map((s) => ({ name: s.name, race: s.race, type: s.type })),
+      replayPath: info.replayPath || null,
+    });
+
+    this._setMatchStatus('idle', `Match ended (${outcome})`);
+    this._broadcastUi(this._getFullSnapshot());
+  }
+
+  stop() {
+    this._leaveLobby();
+    this.discovery.stop();
+    this.directory.stop();
+    this.globalRelay.stop();
+    if (this.matchRunner) {
+      this.matchRunner.stop().catch(() => {});
+    }
+    this.uiWs.closeAll();
+    if (this.httpServer) {
+      try { this.httpServer.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
+if (require.main === module) {
+  const daemon = new LocalAppDaemon();
+  daemon.start().catch((err) => {
+    console.error('[SC2 LAN Client] Fatal startup error:', err);
+    process.exit(1);
+  });
+
+  process.on('SIGINT', () => {
+    daemon.stop();
+    process.exit(0);
+  });
+}
+
+module.exports = { LocalAppDaemon };
