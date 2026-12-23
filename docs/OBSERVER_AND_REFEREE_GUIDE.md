@@ -35,7 +35,7 @@ All design decisions are backed by live multi-instance tests on `SC2_x64.exe` `5
 3. **Engine Quirks Handled Automatically:**
    - **`realtime: true` on `RequestStartReplay` does not auto-advance loops on `Base98745`:** Playback is driven by a drift-compensated paced `RequestStep` loop (`22.4` loops/sec at `1x` Faster speed; `RequestStep(500)` fast-forwards at ~39x speed in ~573 ms).
    - **`replayInfo.gameDurationLoops` can report `0` on very early snapshots:** The observer loop checks `ResponseStep.simulationLoop` and `Status.ended` so reaching the end of any snapshot always triggers a clean reload instead of stalling.
-   - **DirectX 11 GPU contention on 2 local SC2 instances:** Running two `SC2_x64.exe` windows simultaneously in Windowed Fullscreen (`displayMode: 2`) can trigger `"Graphics device is not available at this time"`. Single-SC2 in-place reload is therefore the safe default (`seamlessDualBuffer: false`).
+   - **DirectX 11 GPU contention on 2 local SC2 instances:** Running two `SC2_x64.exe` windows simultaneously in Windowed Fullscreen (`displayMode: 2`) can trigger `"Graphics device is not available at this time"`. Single-SC2 in-place reload (`seamlessDualBuffer: false` in both `src/sc2/launcher.js` and `src/server.js`) is therefore the active safe default, while dual-buffer Standby SC2 swapping is opt-in/experimental.
    - **`-listen` `RequestStartReplay` ignores `Variables.txt` `observerinterface=`:** SC2's offline API always renders the Default Observer/Replay HUD in `-listen` mode. To give casters true `Observer++` / `WCS 3.0` / `Minimal` layouts with **zero replay controls**, SC2 LAN Client includes a built-in transparent **Pro Caster HUD** (`/caster-hud`) powered by live 2 Hz `ObservationRaw` telemetry.
 
 ---
@@ -111,6 +111,17 @@ In tournament casts, a dedicated **Observer** controls the camera while one or m
   - Players with an active `SC2Tunnel` Direct UDP link automatically switch to true peer-to-peer UDP RTT (`MAGIC_PING`/`MAGIC_PONG`), shown in both the Lobby Roster and Top Status Bar (`In-Game • Direct UDP+FEC (XXms)`).
   - Spectators and non-tunnel peers continue lightweight `lobby_ping` updates during `in_game` so their ping stays live.
   - *(Note: SC2's own in-game `Ctrl+Alt+F` only displays Battle.net server ping, so in offline `-listen` LAN mode SC2's built-in overlay only shows FPS — the real P2P ping is always in SC2 LAN Client.)*
+
+---
+
+### Known GOTV Limitations & Planned Robustness Pass
+
+The current single-SC2 GOTV implementation is live-verified and safe for short-to-medium games, with the following known limitations slated for a future robustness pass:
+
+1. **Late-Game O(N) Catch-Up Scaling:** On single-SC2 in-place reloads, `RequestStep(500)` fast-forward (~873 loops/sec on `Base98745`) grows linearly with match time (~15s at 10:00, ~30s+ at 20:00), which will outgrow short reload intervals in long macro games.
+2. **DX11-Safe Dual-Buffering Path:** Re-enabling seamless Standby SC2 swapping requires forcing Observer instances to `displayMode: 0` (Windowed) with borderless Win32 styling (`WS_POPUP` + monitor rect) and serializing startup (do not spawn Standby until Active passes `RequestPing` and renders its first frame) to avoid DX11 `"Graphics device is not available"` errors.
+3. **Adaptive GOTV Chunk Preloading:** Keep Host snapshot saves frequent (~10–15s), but trigger Standby preloads adaptively based on remaining playback buffer (`max(15s, 1.5 * lastCatchupMs)`) rather than reloading on every snapshot.
+4. **Catch-Up Throughput & Hotkey Idempotency:** Benchmark larger catch-up steps (`RequestStep(2000–4000)`) with telemetry polling paused during catch-up, and track `Ctrl+Shift+T` / `Ctrl+W` toggle state per `SC2_x64.exe` PID so reloads never invert UI visibility.
 
 ---
 
