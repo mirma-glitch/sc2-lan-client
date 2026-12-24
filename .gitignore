@@ -9,12 +9,15 @@ maps/
 *.SC2Map
 *.zip
 
-# Do not track unsigned locally-compiled GuestInputUnlock.exe (avoids Windows Mark-of-the-Web
-# SmartScreen popups on GitHub Download ZIP; compiled locally via csc.exe on first run.
-# A future SignPath Authenticode-signed binary can be committed explicitly with `git add -f`.)
-src/sc2/native/GuestInputUnlock.exe
-
 # OS & editor files
 .DS_Store
 Thumbs.db
 node_modules/
+
+# Wrangler local cache (account info) & scratch probe scripts
+.wrangler/
+probes/
+
+# Portable Python for the memory helper (downloaded on first run, or dropped in as a zip)
+data/python/
+__pycache__/

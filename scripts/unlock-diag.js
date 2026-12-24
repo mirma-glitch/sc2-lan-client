@@ -3,7 +3,7 @@
 /**
  * Standalone diagnostic script for Guest Native 3D Input Unlock.
  * Finds running SC2_x64.exe processes launched with `-listen`, verifies SHA-256
- * against BUILD_PROFILES[98745], and runs GuestInputUnlock.exe --dry-run to print
+ * against BUILD_PROFILES[98745], and runs the Python helper's guest-unlock --dry-run to print
  * decoded Bit 10 (world-input lock) and Bit 6 (human-command auth) flag states.
  *
  * Usage: node scripts/unlock-diag.js [--build 98745]

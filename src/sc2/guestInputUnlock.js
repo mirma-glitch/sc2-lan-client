@@ -4,11 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const { ensurePythonRuntime, PythonRuntimeError, UNKNOWN_SIGNATURE } = require('./pythonRuntime');
+const { runHelper: runPythonHelper } = require('./helperRunner');
 
-const NATIVE_DIR = path.join(__dirname, 'native');
-const CS_PATH = path.join(NATIVE_DIR, 'GuestInputUnlock.cs');
-const EXE_PATH = path.join(NATIVE_DIR, 'GuestInputUnlock.exe');
-const CSC_PATH = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
 const DEFAULT_UNLOCK_LOG_PATH = path.join(__dirname, '..', '..', 'data', 'guest-unlock.log');
 
 // Post-JoinGame watchdog schedule: +1s, +3s, +10s, +30s, then every 10s up to 3 minutes
@@ -17,22 +15,10 @@ const WATCHDOG_PERIODIC_INTERVAL_MS = 10000;
 const WATCHDOG_TOTAL_DURATION_MS = 180000;
 
 /**
- * Verified per-build `.data` RVA profiles for SC2_x64.exe.
+ * Verified per-build `.data` RVA profiles for SC2_x64.exe, shared with the Python helper.
  * All values are pure `.data` (PAGE_READWRITE) offsets verified via Phase 1/2 RE.
  */
-const BUILD_PROFILES = {
-  98745: {
-    version: '5.0.17.98745',
-    sha256: '2400f6a90e082320238c01c9f812649366b6597ea528cd4c79372eade5fd5aa8',
-    rvaSwitch: '0x03B6E648',
-    rvaTable: '0x03A8A2E0',
-    rvaShadow: '0x0405604C',
-    rvaPrimary: '0x03B6ECB0',
-    rvaAuthPrimary: '0x03B6ECBC',
-    rvaAuthShadow: '0x04056048',
-    slot: 6,
-  },
-};
+const BUILD_PROFILES = require('./helper/profiles.json');
 
 const _sha256Cache = new Map(); // resolvedPath -> { size, mtimeMs, sha256 }
 
@@ -125,154 +111,10 @@ function formatUnlockResultPayload(res) {
   };
 }
 
-function buildHelperArgs({ pid, profile, dryRun = false }) {
-  const args = [
-    '--pid', String(pid),
-    '--rva-switch', profile.rvaSwitch,
-    '--rva-table', profile.rvaTable,
-    '--rva-shadow', profile.rvaShadow,
-    '--rva-primary', profile.rvaPrimary,
-    '--rva-auth-primary', profile.rvaAuthPrimary,
-    '--rva-auth-shadow', profile.rvaAuthShadow,
-    '--slot', String(profile.slot),
-  ];
+function buildHelperArgs({ pid, baseBuild, dryRun = false }) {
+  const args = ['--pid', String(pid), '--build', String(baseBuild)];
   if (dryRun) args.push('--dry-run');
   return args;
-}
-
-async function ensureHelperExe({
-  exePath = EXE_PATH,
-  csPath = CS_PATH,
-  cscPath = CSC_PATH,
-  getSig = getHelperSignatureStatus,
-  forceRebuild = false,
-} = {}) {
-  if (fs.existsSync(exePath)) {
-    // Always preserve a valid Authenticode-signed GuestInputUnlock.exe without overwriting it.
-    let sig = { signed: false };
-    try {
-      sig = await getSig(exePath);
-    } catch {
-      sig = { signed: false };
-    }
-    if (sig && sig.signed) {
-      return exePath;
-    }
-
-    // For an unsigned binary, auto-rebuild if forced or if GuestInputUnlock.cs is newer.
-    let csNewer = false;
-    if (fs.existsSync(csPath)) {
-      try {
-        csNewer = fs.statSync(csPath).mtimeMs > fs.statSync(exePath).mtimeMs;
-      } catch {
-        csNewer = false;
-      }
-    }
-    if (!forceRebuild && !csNewer) {
-      return exePath;
-    }
-  }
-
-  if (!fs.existsSync(csPath)) {
-    throw new Error(`Missing GuestInputUnlock.cs at ${csPath}`);
-  }
-  if (!fs.existsSync(cscPath)) {
-    throw new Error(`Windows .NET csc.exe not found at ${cscPath}`);
-  }
-
-  await new Promise((resolve, reject) => {
-    execFile(
-      cscPath,
-      ['/nologo', '/platform:x64', '/optimize+', `/out:${exePath}`, csPath],
-      { windowsHide: true, timeout: 15000 },
-      (err, stdout, stderr) => {
-        if (err || !fs.existsSync(exePath)) {
-          return reject(new Error(`Failed to compile GuestInputUnlock.exe: ${(stderr || stdout || err?.message || '').trim()}`));
-        }
-        resolve(exePath);
-      }
-    );
-  });
-  return exePath;
-}
-
-/**
- * Inspects the Authenticode code-signing status of GuestInputUnlock.exe using
- * Microsoft's built-in PowerShell Get-AuthenticodeSignature cmdlet (safe under
- * Windows 11 Smart App Control / Constrained Language Mode).
- * Never throws — returns a structured status object.
- */
-function getHelperSignatureStatus(exePath = EXE_PATH) {
-  if (process.platform !== 'win32') {
-    return Promise.resolve({ exists: fs.existsSync(exePath), signed: false, status: 'NonWindows', subject: null, thumbprint: null, timestamped: false });
-  }
-  if (!fs.existsSync(exePath)) {
-    return Promise.resolve({ exists: false, signed: false, status: 'Missing', subject: null, thumbprint: null, timestamped: false });
-  }
-  return new Promise((resolve) => {
-    const escapedPath = exePath.replace(/'/g, "''");
-    const psCmd = `$s = Get-AuthenticodeSignature -LiteralPath '${escapedPath}'; [pscustomobject]@{ status = $s.Status.ToString(); subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { $null }; thumbprint = if ($s.SignerCertificate) { $s.SignerCertificate.Thumbprint } else { $null }; timestamped = [bool]$s.TimeStamperCertificate } | ConvertTo-Json -Compress`;
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-      { encoding: 'utf8', windowsHide: true, timeout: 5000 },
-      (err, stdout) => {
-        const raw = (stdout || '').trim();
-        if (!err && raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            return resolve({
-              exists: true,
-              signed: parsed.status === 'Valid',
-              status: parsed.status || 'Unknown',
-              subject: parsed.subject || null,
-              thumbprint: parsed.thumbprint || null,
-              timestamped: Boolean(parsed.timestamped),
-            });
-          } catch {
-            // fall through to Unknown
-          }
-        }
-        resolve({ exists: true, signed: false, status: 'Unknown', subject: null, thumbprint: null, timestamped: false });
-      }
-    );
-  });
-}
-
-function runHelperOnce(exePath, args) {
-  const t0 = Date.now();
-  return new Promise((resolve) => {
-    execFile(exePath, args, { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, stdout, stderr) => {
-      const elapsedMs = Date.now() - t0;
-      const raw = (stdout || '').trim();
-      const stderrText = (stderr || '').trim();
-      let parsed = null;
-      if (raw) {
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          parsed = null;
-        }
-      }
-      const exitCode = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
-      const errorCode = err && typeof err.code === 'string' ? err.code : (err && typeof err.code === 'number' ? String(err.code) : null);
-      const errno = err && typeof err.errno === 'number' ? err.errno : null;
-      if (parsed && typeof parsed === 'object') {
-        resolve({ exitCode, errorCode, errno, stderr: stderrText, elapsedMs, parsedJson: parsed, ...parsed });
-      } else {
-        resolve({
-          ok: false,
-          exitCode: err ? exitCode : 1,
-          errorCode,
-          errno,
-          stderr: stderrText,
-          elapsedMs,
-          parsedJson: null,
-          error: err?.message || stderrText || raw || 'GuestInputUnlock.exe returned no valid JSON output',
-        });
-      }
-    });
-  });
 }
 
 /**
@@ -329,8 +171,9 @@ function isSacBlockError(res) {
 /**
  * Unlocks native 3D world-space mouse input on a Guest SC2_x64.exe process.
  * Pure `.data` (PAGE_READWRITE) dual-copy bit-10 clear + bit-6 set; zero `.text` writes.
- * Verifies SC2_x64.exe SHA-256 against BUILD_PROFILES when sc2ExePath is supplied,
- * logs every invocation as NDJSON to data/guest-unlock.log, and never throws.
+ * The Python helper always verifies the SHA-256 of the running process's own SC2_x64.exe;
+ * when sc2ExePath is supplied, a (cached) check here also refuses before starting it.
+ * Logs every invocation as NDJSON to data/guest-unlock.log, and never throws.
  */
 async function unlockGuestNativeInput({
   pid,
@@ -338,8 +181,9 @@ async function unlockGuestNativeInput({
   sc2ExePath = null,
   dryRun = false,
   logPath = DEFAULT_UNLOCK_LOG_PATH,
-  ensureExe = ensureHelperExe,
-  runHelper = runHelperOnce,
+  // Never download during a match: the startup probe has already tried.
+  ensureRuntime = () => ensurePythonRuntime({ allowDownload: false }),
+  runHelper = runPythonHelper,
   computeHash = computeFileSha256Cached,
 } = {}) {
   const ts = new Date().toISOString();
@@ -384,10 +228,10 @@ async function unlockGuestNativeInput({
     }
   }
 
-  const args = buildHelperArgs({ pid, profile, dryRun });
+  const args = buildHelperArgs({ pid, baseBuild, dryRun });
   try {
-    const exePath = await ensureExe();
-    const res = await runHelper(exePath, args);
+    const { pythonExe } = await ensureRuntime();
+    const res = await runHelper(pythonExe, 'guest-unlock', args);
     const elapsedMs = typeof res.elapsedMs === 'number' ? res.elapsedMs : (Date.now() - t0);
     const parsedJson = res.parsedJson !== undefined
       ? res.parsedJson
@@ -565,18 +409,14 @@ class GuestUnlockWatchdog {
 }
 
 /**
- * Fail-closed two-signal probe for GuestInputUnlock.exe + Windows 11 Smart App Control:
- * 1. Read-only Registry check (VerifiedAndReputablePolicyState).
- * 2. Authoritative execution probe (`GuestInputUnlock.exe --probe` must exit 0 with `{"ok":true}`).
- *
- * Fail-closed: `canRunHelper` is ONLY true if the process exits 0 with valid JSON `ok === true`
- * AND it is not an unsigned binary under `sacState === 'on'`.
+ * Fail-closed startup probe: installs/verifies the signed portable Python, then runs the
+ * helper's `probe` subcommand. `canRunHelper` is ONLY true if both succeed. The read-only
+ * Smart App Control registry state tells a SAC block from any other failure.
  */
 async function probeGuestInputHelper({
   querySac = querySmartAppControlState,
-  ensureExe = ensureHelperExe,
-  getSig = getHelperSignatureStatus,
-  runProbe = runHelperOnce,
+  ensureRuntime = ensurePythonRuntime,
+  runHelper = runPythonHelper,
 } = {}) {
   if (process.platform !== 'win32') {
     return {
@@ -592,95 +432,40 @@ async function probeGuestInputHelper({
   }
 
   const sacState = await querySac().catch(() => 'unknown');
-
+  let signature = UNKNOWN_SIGNATURE;
+  let res;
+  let runtimeFailed = false;
   try {
-    let exePath = await ensureExe({ getSig });
-    let [res, signature] = await Promise.all([
-      runProbe(exePath, ['--probe']),
-      getSig(exePath),
-    ]);
-
-    // If an older unsigned binary doesn't recognize --probe (non-policy Usage exit), rebuild once and re-probe
-    const legacyFlagMismatch =
-      res &&
-      res.exitCode === 1 &&
-      !isSacBlockError(res) &&
-      typeof res.error === 'string' &&
-      /Usage:/i.test(res.error);
-    if (legacyFlagMismatch && !signature?.signed && sacState !== 'on') {
-      exePath = await ensureExe({ getSig, forceRebuild: true });
-      [res, signature] = await Promise.all([
-        runProbe(exePath, ['--probe']),
-        getSig(exePath),
-      ]);
-    }
-
-    const unsignedUnderSac = sacState === 'on' && !signature?.signed;
-    const probeSucceeded = Boolean(res && res.exitCode === 0 && res.ok === true);
-    const canRunHelper = probeSucceeded && !unsignedUnderSac;
-    const blockedBySac = Boolean(!canRunHelper && (sacState === 'on' || isSacBlockError(res)));
-    const helperState = canRunHelper ? 'ok' : (blockedBySac ? 'blocked_sac' : 'blocked_other');
-
-    if (canRunHelper) {
-      return {
-        allowed: true,
-        canRunHelper: true,
-        blockedBySac: false,
-        blockedByPolicy: false,
-        helperState,
-        sacState,
-        signature,
-        errorCode: null,
-        errno: null,
-        stderr: res.stderr || '',
-        checked: true,
-      };
-    }
-
-    const errText = unsignedUnderSac && probeSucceeded
-      ? 'Windows 11 Smart App Control is ON and GuestInputUnlock.exe is unsigned'
-      : String(res?.error || 'GuestInputUnlock.exe failed execution probe');
-    const sigHint = signature && !signature.signed
-      ? ` (unsigned: ${signature.status})`
-      : '';
-
-    return {
-      allowed: false,
-      canRunHelper: false,
-      blockedBySac,
-      blockedByPolicy: true,
-      helperState,
-      sacState,
-      signature,
-      errorCode: res?.errorCode || null,
-      errno: res?.errno ?? null,
-      stderr: res?.stderr || '',
-      error: `${errText}${sigHint}`,
-      checked: true,
-    };
+    const runtime = await ensureRuntime();
+    signature = runtime.signature;
+    res = await runHelper(runtime.pythonExe, 'probe');
   } catch (err) {
-    const fallbackRes = {
+    runtimeFailed = err instanceof PythonRuntimeError;
+    signature = err?.signature || signature;
+    res = {
+      ok: false,
       error: err?.message || String(err),
       errorCode: err?.code ? String(err.code) : null,
       errno: typeof err?.errno === 'number' ? err.errno : null,
-      stderr: '',
-    };
-    const blockedBySac = sacState === 'on' || isSacBlockError(fallbackRes);
-    return {
-      allowed: false,
-      canRunHelper: false,
-      blockedBySac,
-      blockedByPolicy: true,
-      helperState: blockedBySac ? 'blocked_sac' : 'blocked_other',
-      sacState,
-      signature: { exists: fs.existsSync(EXE_PATH), signed: false, status: 'Unknown', subject: null, thumbprint: null, timestamped: false },
-      errorCode: fallbackRes.errorCode,
-      errno: fallbackRes.errno,
-      stderr: '',
-      error: fallbackRes.error,
-      checked: true,
     };
   }
+
+  const canRunHelper = Boolean(res?.ok === true && res.exitCode === 0 && signature?.signed);
+  const blockedBySac = !canRunHelper && !runtimeFailed && (sacState === 'on' || isSacBlockError(res));
+  return {
+    allowed: canRunHelper,
+    canRunHelper,
+    blockedBySac,
+    blockedByPolicy: !canRunHelper,
+    helperState: canRunHelper ? 'ok' : (blockedBySac ? 'blocked_sac' : 'blocked_other'),
+    sacState,
+    signature,
+    errorCode: res?.errorCode || null,
+    errno: res?.errno ?? null,
+    stderr: res?.stderr || '',
+    ...(canRunHelper ? {} : { error: String(res?.error || 'The Guest unlock helper failed its startup probe') }),
+    checked: true,
+  };
 }
 
 module.exports = {
@@ -696,8 +481,6 @@ module.exports = {
   appendUnlockLog,
   formatUnlockResultPayload,
   buildHelperArgs,
-  ensureHelperExe,
-  getHelperSignatureStatus,
   parseSmartAppControlRegOutput,
   querySmartAppControlState,
   isSacBlockError,

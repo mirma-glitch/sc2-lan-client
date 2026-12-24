@@ -377,7 +377,7 @@ class LobbyHost extends EventEmitter {
             const hostEntry = this._findPeerEntry(assign.sc2MatchHostPeerId)?.entry;
             this._addSystemChat(`Smart App Control detected — Auto-Swap active: ${hostEntry?.name || playerName} will run as SC2 Match Host (CreateGame) so both players get full native 3D controls!`);
           } else if (assign.bothBlocked) {
-            this._addSystemChat(`Warning: Smart App Control is blocking GuestInputUnlock.exe on BOTH PCs. The SC2 Guest won't be able to click 3D units until GuestInputUnlock.exe is code-signed or SAC is off on one PC.`);
+            this._addSystemChat(`Warning: the Guest unlock helper can't run on EITHER PC. The SC2 Guest won't be able to click 3D units until it works on one PC (see Details on the home screen).`);
           }
           this._broadcastState();
           return;
@@ -491,7 +491,7 @@ class LobbyHost extends EventEmitter {
           if (blocked && found.kind === 'slot') {
             const assign = this.computeSc2MatchHost();
             if (assign.bothBlocked) {
-              this._addSystemChat(`Warning: Smart App Control is blocking GuestInputUnlock.exe on BOTH PCs. The SC2 Guest won't be able to click 3D units until GuestInputUnlock.exe is code-signed or SAC is off on one PC.`);
+              this._addSystemChat(`Warning: the Guest unlock helper can't run on EITHER PC. The SC2 Guest won't be able to click 3D units until it works on one PC (see Details on the home screen).`);
             } else if (assign.autoSwapped && assign.swapReason === 'sac_auto_swap') {
               const hostEntry = this._findPeerEntry(assign.sc2MatchHostPeerId)?.entry;
               this._addSystemChat(`Smart App Control detected — Auto-Swap active: ${hostEntry?.name || found.entry.name} will run as SC2 Match Host (CreateGame) so both players get full native 3D controls!`);
@@ -694,7 +694,7 @@ class LobbyHost extends EventEmitter {
 
   /**
    * Computes which Player peer actually runs SC2 `RequestCreateGame` (`sc2MatchHostPeerId`)
-   * vs `RequestJoinGame` + `GuestInputUnlock.exe` (`sc2MatchGuestPeerId`), completely
+   * vs `RequestJoinGame` + the Guest unlock helper (`sc2MatchGuestPeerId`), completely
    * decoupled from who owns the Lobby WebSocket server (`peerId === 'host'`).
    *
    * Rules for 2 human players (p1, p2):

@@ -85,7 +85,7 @@
         <div id="view-lobbies" class="view active">
           <div id="sac-warning-banner" class="sac-banner hidden">
             <div class="sac-banner-body">
-              <strong>Windows Smart App Control detected — Auto-Swap Enabled</strong>
+              <strong>Guest unlock helper unavailable — Auto-Swap Enabled</strong>
               <span class="muted">When you join a 1v1 lobby, the app automatically makes your PC the SC2 Match Host so unit clicking &amp; drag-select work normally without changing Windows settings.</span>
             </div>
             <div class="sac-banner-actions">
@@ -217,8 +217,8 @@
                 <!-- Both-Players SAC Warning -->
                 <div id="room-sac-both-banner" class="sac-banner hidden" style="margin-bottom:12px;">
                   <div class="sac-banner-body">
-                    <strong>Both players have Windows Smart App Control blocking GuestInputUnlock.exe</strong>
-                    <span class="muted">The SC2 Guest will not have 3D unit control until <code>GuestInputUnlock.exe</code> is code-signed or Smart App Control is off on one PC.</span>
+                    <strong>The Guest unlock helper can't run on either player's PC</strong>
+                    <span class="muted">The SC2 Guest will not have 3D unit control until the helper works on one PC.</span>
                   </div>
                 </div>
 
@@ -458,19 +458,19 @@ netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow
   <div id="sac-modal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Windows Smart App Control Detected</h3>
+        <h3>Guest Unlock Helper Unavailable</h3>
         <button id="btn-sac-close" class="btn btn-ghost btn-xs">✕</button>
       </div>
       <div class="modal-body">
-        <p>Windows 11 <strong>Smart App Control</strong> blocked <code>GuestInputUnlock.exe</code> on this PC.</p>
+        <p>The helper that gives the SC2 Guest 3D unit control can't run on this PC. Usual causes: the first-run download of portable Python did not finish, or Windows blocked it. See Details below.</p>
         <div class="sac-tip-box">
           <strong>Automatic Workaround Active (No Windows Changes Needed):</strong>
           <ul>
-            <li><strong>Auto-Swap in 1v1:</strong> When you join a friend's lobby, the app automatically swaps your PC to be the <strong>SC2 Match Host</strong> (which never needs <code>GuestInputUnlock.exe</code>), while your friend runs as SC2 Guest.</li>
+            <li><strong>Auto-Swap in 1v1:</strong> When you join a friend's lobby, the app automatically swaps your PC to be the <strong>SC2 Match Host</strong> (which never needs the helper), while your friend runs as SC2 Guest.</li>
             <li><strong>Host Directly Anytime:</strong> Built-in <strong>Zero-Port-Forward Relay + UDP Hole-Punching</strong> also lets you host from behind any router.</li>
           </ul>
         </div>
-        <p class="muted" style="font-size:12px;">Note: Both players only run into trouble if <em>both</em> PCs have Smart App Control blocking the helper at the same time.</p>
+        <p class="muted" style="font-size:12px;">Note: Both players only run into trouble if <em>both</em> PCs can't run the helper.</p>
         <p id="sac-error-detail" class="muted" style="font-size:11px;font-family:Consolas,monospace;margin-top:4px;"></p>
       </div>
       <div class="modal-footer">

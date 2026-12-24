@@ -13,13 +13,12 @@ const {
   getBuildProfile,
   verifySc2BinaryHash,
   buildHelperArgs,
-  ensureHelperExe,
-  getHelperSignatureStatus,
   parseSmartAppControlRegOutput,
   probeGuestInputHelper,
   unlockGuestNativeInput,
   GuestUnlockWatchdog,
 } = require('../src/sc2/guestInputUnlock');
+const { PythonRuntimeError } = require('../src/sc2/pythonRuntime');
 const { LobbyHost } = require('../src/net/lobbyHost');
 
 test('getBuildProfile returns verified Base98745 profile and null for unknown builds', () => {
@@ -32,102 +31,16 @@ test('getBuildProfile returns verified Base98745 profile and null for unknown bu
   assert.equal(getBuildProfile(null), null);
 });
 
-test('buildHelperArgs formats expected CLI flags for GuestInputUnlock.exe', () => {
-  const profile = BUILD_PROFILES[98745];
-  const args = buildHelperArgs({ pid: 4321, profile, dryRun: true });
-  assert.deepEqual(args, [
-    '--pid', '4321',
-    '--rva-switch', '0x03B6E648',
-    '--rva-table', '0x03A8A2E0',
-    '--rva-shadow', '0x0405604C',
-    '--rva-primary', '0x03B6ECB0',
-    '--rva-auth-primary', '0x03B6ECBC',
-    '--rva-auth-shadow', '0x04056048',
-    '--slot', '6',
-    '--dry-run',
-  ]);
+test('buildHelperArgs passes only PID and build; RVAs come from profiles.json', () => {
+  assert.deepEqual(buildHelperArgs({ pid: 4321, baseBuild: 98745, dryRun: true }), ['--pid', '4321', '--build', '98745', '--dry-run']);
+  assert.deepEqual(buildHelperArgs({ pid: 4321, baseBuild: 98745 }), ['--pid', '4321', '--build', '98745']);
 });
 
 test('unlockGuestNativeInput cleanly skips unsupported builds without throwing', async () => {
-  const res = await unlockGuestNativeInput({ pid: 999999, baseBuild: 11111 });
+  const res = await unlockGuestNativeInput({ pid: 999999, baseBuild: 11111, logPath: null });
   assert.equal(res.ok, false);
   assert.equal(res.skipped, true);
   assert.match(res.reason, /Unsupported SC2 baseBuild 11111/);
-});
-
-test('ensureHelperExe preserves a valid Authenticode-signed exe even when .cs is newer', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-helper-test-'));
-  const fakeExe = path.join(tmpDir, 'GuestInputUnlock.exe');
-  const fakeCs = path.join(tmpDir, 'GuestInputUnlock.cs');
-  const sentinel = Buffer.from('SIGNED_EXE_SENTINEL_BYTES');
-  fs.writeFileSync(fakeExe, sentinel);
-  fs.writeFileSync(fakeCs, 'class Dummy { static void Main() {} }');
-  // Make .cs newer than .exe
-  const future = new Date(Date.now() + 60000);
-  fs.utimesSync(fakeCs, future, future);
-  try {
-    const resolved = await ensureHelperExe({
-      exePath: fakeExe,
-      csPath: fakeCs,
-      cscPath: 'Z:\\nonexistent\\csc.exe',
-      getSig: async () => ({ exists: true, signed: true, status: 'Valid', subject: 'CN=SignPath', thumbprint: 'ABC', timestamped: true }),
-    });
-    assert.equal(resolved, fakeExe);
-    assert.deepEqual(fs.readFileSync(fakeExe), sentinel);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('ensureHelperExe auto-rebuilds an unsigned exe when .cs is newer', async () => {
-  if (process.platform !== 'win32') return;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-rebuild-test-'));
-  const fakeExe = path.join(tmpDir, 'GuestInputUnlock.exe');
-  const fakeCs = path.join(tmpDir, 'GuestInputUnlock.cs');
-  fs.writeFileSync(fakeExe, Buffer.from('STALE_UNSIGNED_EXE'));
-  const past = new Date(Date.now() - 60000);
-  fs.utimesSync(fakeExe, past, past);
-  fs.writeFileSync(fakeCs, 'using System; class P { static int Main() { Console.WriteLine("{\\"ok\\":true}"); return 0; } }');
-  try {
-    const resolved = await ensureHelperExe({
-      exePath: fakeExe,
-      csPath: fakeCs,
-      getSig: async () => ({ exists: true, signed: false, status: 'NotSigned', subject: null, thumbprint: null, timestamped: false }),
-    });
-    assert.equal(resolved, fakeExe);
-    const bytes = fs.readFileSync(fakeExe);
-    // Recompiled PE starts with MZ header (0x4D 0x5A)
-    assert.equal(bytes[0], 0x4d);
-    assert.equal(bytes[1], 0x5a);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('getHelperSignatureStatus reports Missing for nonexistent path and structured status for helper exe', async () => {
-  const missing = await getHelperSignatureStatus(path.join(os.tmpdir(), 'definitely-missing-helper.exe'));
-  assert.equal(missing.exists, false);
-  assert.equal(missing.signed, false);
-  assert.equal(missing.status, 'Missing');
-
-  const sig = await getHelperSignatureStatus();
-  assert.equal(sig.exists, true);
-  assert.equal(typeof sig.signed, 'boolean');
-  assert.equal(typeof sig.status, 'string');
-  assert.equal(typeof sig.timestamped, 'boolean');
-});
-
-test('probeGuestInputHelper returns structured execution and Authenticode signature status', async () => {
-  const res = await probeGuestInputHelper();
-  assert.equal(typeof res.allowed, 'boolean');
-  assert.equal(typeof res.canRunHelper, 'boolean');
-  assert.equal(typeof res.sacState, 'string');
-  if (process.platform === 'win32') {
-    assert.ok(res.signature);
-    assert.equal(res.signature.exists, true);
-    assert.equal(typeof res.signature.signed, 'boolean');
-    assert.equal(typeof res.signature.status, 'string');
-  }
 });
 
 test('parseSmartAppControlRegOutput parses VerifiedAndReputablePolicyState DWORD values', () => {
@@ -137,67 +50,43 @@ test('parseSmartAppControlRegOutput parses VerifiedAndReputablePolicyState DWORD
   assert.equal(parseSmartAppControlRegOutput('ERROR: The system was unable to find the specified registry key'), 'unknown');
 });
 
-test('probeGuestInputHelper fails closed on Win32 4551, EPERM, non-JSON output, and unsigned under SAC ON', async () => {
-  const fakeEnsure = async () => 'C:\\fake\\GuestInputUnlock.exe';
-  const unsignedSig = async () => ({ exists: true, signed: false, status: 'NotSigned', subject: null, thumbprint: null, timestamped: false });
-
-  // 1. Win32 Error 4551 (Application Control policy blocked this file)
-  const r4551 = await probeGuestInputHelper({
-    querySac: async () => 'on',
-    ensureExe: fakeEnsure,
-    getSig: unsignedSig,
-    runProbe: async () => ({ ok: false, exitCode: 1, errorCode: 'UNKNOWN', errno: -4094, stderr: '', error: 'spawn UNKNOWN (Win32 error 4551)' }),
+test('probeGuestInputHelper allows only a verified runtime with a successful probe, and classifies failures', async () => {
+  if (process.platform !== 'win32') return;
+  const signature = { exists: true, signed: true, status: 'Valid', subject: 'O=Python Software Foundation', thumbprint: 'AB', timestamped: true };
+  const ok = { ok: true, exitCode: 0, probe: true, stderr: '' };
+  const probe = (sac, { runtime = async () => ({ pythonExe: 'fake', signature }), result = ok } = {}) => probeGuestInputHelper({
+    querySac: async () => sac,
+    ensureRuntime: runtime,
+    runHelper: async (exe, command) => { assert.equal(command, 'probe'); return result; },
   });
-  assert.equal(r4551.canRunHelper, false);
-  assert.equal(r4551.allowed, false);
-  assert.equal(r4551.blockedBySac, true);
-  assert.equal(r4551.helperState, 'blocked_sac');
-  assert.equal(r4551.sacState, 'on');
+  const check = (res, helperState) => {
+    assert.equal(res.helperState, helperState);
+    assert.equal(res.canRunHelper, helperState === 'ok');
+    assert.equal(res.allowed, helperState === 'ok');
+    assert.equal(res.blockedBySac, helperState === 'blocked_sac');
+    assert.equal(res.checked, true);
+  };
 
-  // 2. EPERM spawn failure even if registry is unknown
-  const rEperm = await probeGuestInputHelper({
-    querySac: async () => 'unknown',
-    ensureExe: fakeEnsure,
-    getSig: unsignedSig,
-    runProbe: async () => ({ ok: false, exitCode: 1, errorCode: 'EPERM', errno: -4048, stderr: '', error: 'spawn EPERM' }),
-  });
-  assert.equal(rEperm.canRunHelper, false);
-  assert.equal(rEperm.blockedBySac, true);
-  assert.equal(rEperm.helperState, 'blocked_sac');
-  assert.equal(rEperm.errorCode, 'EPERM');
+  for (const sac of ['on', 'off', 'unknown']) check(await probe(sac), 'ok');
 
-  // 3. Non-JSON / non-zero output fails closed
-  const rBadOut = await probeGuestInputHelper({
-    querySac: async () => 'off',
-    ensureExe: fakeEnsure,
-    getSig: unsignedSig,
-    runProbe: async () => ({ ok: false, exitCode: 1, errorCode: null, errno: null, stderr: 'bad', error: 'GuestInputUnlock.exe returned no valid JSON output' }),
-  });
-  assert.equal(rBadOut.canRunHelper, false);
-  assert.equal(rBadOut.blockedBySac, false);
-  assert.equal(rBadOut.helperState, 'blocked_other');
+  // Windows refused to start python.exe
+  const r4551 = { ok: false, exitCode: 1, errorCode: 'UNKNOWN', errno: -4094, stderr: '', error: 'spawn UNKNOWN (Win32 error 4551)' };
+  check(await probe('on', { result: r4551 }), 'blocked_sac');
+  const eperm = await probe('unknown', { result: { ok: false, exitCode: 1, errorCode: 'EPERM', errno: -4048, stderr: '', error: 'spawn EPERM' } });
+  check(eperm, 'blocked_sac');
+  assert.equal(eperm.errorCode, 'EPERM');
 
-  // 4. VerifiedAndReputablePolicyState = 1 (SAC ON) + unsigned helper fails closed even if probe mock returned ok
-  const rSacUnsigned = await probeGuestInputHelper({
-    querySac: async () => 'on',
-    ensureExe: fakeEnsure,
-    getSig: unsignedSig,
-    runProbe: async () => ({ ok: true, exitCode: 0, probe: true, stderr: '' }),
-  });
-  assert.equal(rSacUnsigned.canRunHelper, false);
-  assert.equal(rSacUnsigned.blockedBySac, true);
-  assert.equal(rSacUnsigned.helperState, 'blocked_sac');
+  // Helper ran but failed
+  check(await probe('off', { result: { ok: false, exitCode: 1, error: 'returned no result' } }), 'blocked_other');
 
-  // 5. SAC ON with no pre-bundled exe (compile/ensure throws) still fails closed cleanly
-  const rSacMissing = await probeGuestInputHelper({
-    querySac: async () => 'on',
-    ensureExe: async () => { throw new Error('Failed to compile GuestInputUnlock.exe: access denied'); },
-    getSig: unsignedSig,
-    runProbe: async () => ({ ok: false, exitCode: 1 }),
-  });
-  assert.equal(rSacMissing.canRunHelper, false);
-  assert.equal(rSacMissing.blockedBySac, true);
-  assert.equal(rSacMissing.helperState, 'blocked_sac');
+  // Missing or untrusted Python is not a SAC block, even with SAC on
+  const missing = await probe('on', { runtime: async () => { throw new PythonRuntimeError('download failed'); } });
+  check(missing, 'blocked_other');
+  assert.match(missing.error, /download failed/);
+  assert.equal(missing.signature.signed, false);
+
+  // A runtime without a valid signature is never used
+  check(await probe('off', { runtime: async () => ({ pythonExe: 'fake', signature: { ...signature, signed: false } }) }), 'blocked_other');
 });
 
 test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap combinations', async () => {
@@ -364,7 +253,7 @@ test('BUILD_PROFILES[98745] pins SHA-256 and rejects hash_mismatch with expected
       baseBuild: 98745,
       sc2ExePath: fakeSc2,
       logPath,
-      ensureExe: async () => { helperCalled = true; return 'fake.exe'; },
+      ensureRuntime: async () => { helperCalled = true; return { pythonExe: 'fake.exe' }; },
       runHelper: async () => { helperCalled = true; return { ok: true }; },
     });
     assert.equal(helperCalled, false, 'Must refuse to invoke helper on hash_mismatch');
@@ -395,7 +284,7 @@ test('unlockGuestNativeInput logs every helper invocation as NDJSON to guest-unl
       sc2ExePath: 'C:\\fake\\SC2_x64.exe',
       logPath,
       computeHash: () => BUILD_PROFILES[98745].sha256,
-      ensureExe: async () => 'C:\\fake\\GuestInputUnlock.exe',
+      ensureRuntime: async () => ({ pythonExe: 'C:\\fake\\python.exe' }),
       runHelper: async () => ({
         ok: true,
         exitCode: 0,

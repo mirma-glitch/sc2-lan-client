@@ -80,7 +80,7 @@ You cannot beat the speed of light in fiber (~180–210 ms RTT for KR↔EU), **b
 
 ### C. Move the UDP Hot-Path Out of Node.js Into a Native High-Priority Bridge (Eliminates Lockstep Over-Buffering: 45–135 ms Saved!)
 - **Why this matters massively for SC2:** SC2's adaptive lockstep turn-buffer measures **peak jitter / worst-case RTT**, not average RTT. A single 40–80 ms V8 garbage-collection pause or Windows 15.6 ms default timer tick in Node.js causes SC2 to bump its command delay up by **+1 to +3 full game loops (+45 to +135 ms!)** for every command!
-- **How to implement (Zero external deps — reuse our `csc.exe` C# native helper pattern!):**
+- **How to implement (Zero external deps — note: the C# helper pattern was retired; an unsigned `.exe` is blocked by Smart App Control):**
   - Build a tiny native x64 UDP forwarder (`SC2UdpBridge.exe`) launched only during a match:
     - Calls `timeBeginPeriod(1)` (1 ms OS timer resolution instead of 15.6 ms).
     - Sets `HIGH_PRIORITY_CLASS` + dedicated socket thread (`ThreadPriority.Highest`).

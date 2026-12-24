@@ -4,6 +4,8 @@
 **Target Project:** SC2 LAN Client (`e:\sc2 lan`, zero-dependency Node.js v22+ on Windows)  
 **Selected Architecture:** **Rank #1 — One-Shot Runtime Patch of the Guest `CGameUI` World-Input Gate (`WriteProcessMemory` + AOB Signature)**
 
+> **Update (2026-12-25):** the C# `GuestInputUnlock.exe`, its build script and the SignPath workflow were removed. The unlock is now `src/sc2/helper/guest_unlock.py` on PSF-signed portable Python (§9.3). It uses the same RVAs, codecs and checks. Mentions of the `.exe` or `.cs` in §§4-10 describe the retired version.
+
 ---
 
 ## 1. Problem Statement & Goal
@@ -258,7 +260,7 @@ Before considering the feature complete, run all checks below:
   1. **Startup Pre-Flight Probe (`probeGuestInputHelper()` in `src/sc2/guestInputUnlock.js`):** Detects on startup whether Windows allows running `GuestInputUnlock.exe` and surfaces `env.guestHelperStatus` to the UI.
   2. **Automatic SC2 Match-Host Swap (`swapSc2Host` / `SC2Tunnel.sc2Role`):** In 1v1 lobbies where one player has Smart App Control blocking the helper and the other does not, `LobbyHost` automatically assigns the Smart App Control peer to run `RequestCreateGame` (SC2 Match Host — never needs `GuestInputUnlock.exe`) while the other peer joins as SC2 Guest and runs `GuestInputUnlock.exe`. Combined with **Zero-Port-Forwarding Relay + STUN UDP Hole-Punching**, either player can host the lobby with zero router setup.
   3. **Both-SAC Warning Banner:** If *both* players have Smart App Control blocking the helper, the Active Lobby displays a clear warning before launch.
-- **Permanent Fix for All Users (Including Both-SAC Matches):** Code-sign `src/sc2/native/GuestInputUnlock.exe` with a Microsoft-trusted certificate (**SignPath Foundation** free OSS signing, **Microsoft Azure Trusted Signing**, or **Certum OSS SimplySign**). `ensureHelperExe()` already uses a pre-built signed `.exe` without recompiling it.
+- **Permanent Fix for All Users (Including Both-SAC Matches):** Run the unlock on PSF-signed portable Python (§9.3).
 
 ---
 
@@ -297,9 +299,10 @@ When **both** players have Windows 11 Smart App Control (SAC) enabled, auto-swap
 
 | Path | Approach | Native 3D Feel | SAC / WDAC Compliant | Feasibility & Maintenance | Verdict |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **Path A** | **Authenticode Code-Signed `GuestInputUnlock.exe`** (SignPath Foundation OSS / Azure Trusted Signing / Certum) | **100% Native** | **100% Compliant** (trusted PE signature + RFC 3161 timestamp) | **High / Minimal** (`ensureHelperExe()` preserves pre-built signed `.exe`; deterministic build + signing script in `scripts/build-and-sign-helper.ps1`) | **#1 WINNER (Implemented)** |
+| **Path A** | **Authenticode Code-Signed `GuestInputUnlock.exe`** (SignPath Foundation OSS / Azure Trusted Signing / Certum) | **100% Native** | **100% Compliant** (trusted PE signature + RFC 3161 timestamp) | **High / Minimal** (`ensureHelperExe()` preserves pre-built signed `.exe`; deterministic build + signing script in `scripts/build-and-sign-helper.ps1`) | **Replaced by Path D** (SignPath declined until the project has public traction) |
 | **Path B** | **Dual-Host Node.js Lockstep Bridge** (both peers run `RequestCreateGame` + `RequestJoinGame`, bridged by `SC2Tunnel`) | N/A | 100% Compliant | **Infeasible** (empirically disproven via live localhost capture below) | **Rejected** |
 | **Path C** | **OS-Sanctioned Zero-Unsigned-Binary Runtime / `s2clientprotocol` Fallback** | Degraded (no native 3D picking) | PowerShell CLM & UMCI block `Add-Type`/P/Invoke/`.node` DLLs; LOLBins violate SAC | **Not viable for native input** (only 2D HUD / minimap / hotkeys work without helper) | **Rejected** |
+| **Path D** | **Python `ctypes` helper on the official signed Python embeddable package** | **100% Native** | PSF-signed Python with `ctypes` ran with SAC on; memory writes with SAC on not yet tested | **High** (plain source, no build or signing step) | **WINNER (Implemented)** |
 
 ### 9.1 Path B Empirical Disproof (Live Localhost Lockstep Capture on `Base98745`)
 A full-duplex localhost MITM proxy was placed between two live `SC2_x64.exe` (`Base98745`) instances on `AcropolisLE.SC2Map`, capturing `8` UDP handshake packets and `241` TCP packets (`120` H→G, `121` G→H) over 6 seconds of live gameplay:
@@ -312,14 +315,16 @@ A full-duplex localhost MITM proxy was placed between two live `SC2_x64.exe` (`B
    - Both Hosts calling `RequestCreateGame(2 humans)` + `RequestJoinGame` claim **Player ID 1 (`userId 0`)** in their own simulation.
    - Even if a Node.js proxy impersonated a fake Guest to *both* Hosts and implemented a full build-specific bit-packed `NNet::Game` codec, swapping slot order on Host B inverts spawn locations, entity creation order, unit tags (breaking every `SCmdEvent` / `SSelectionDeltaEvent`), and lockstep sync hashes (`0x0b`), causing immediate tick-1 desync.
 
-### 9.2 Path A — Minimal Authenticode Signing Workflow (`scripts/build-and-sign-helper.ps1`)
-1. **Clean Build with PE Metadata:** `GuestInputUnlock.cs` embeds standard `AssemblyTitle` / `AssemblyDescription` / `AssemblyProduct` / `AssemblyVersion` attributes and builds cleanly via `csc.exe /platform:x64 /optimize+`.
-2. **Sign with a Microsoft-Trusted Certificate + RFC 3161 SHA-256 Timestamp:**
-   - **SignPath Foundation (Free OSS):** Build deterministically with `.\scripts\build-and-sign-helper.ps1 -NoSign`, sign `src\sc2\native\GuestInputUnlock.exe` via SignPath CI, and commit/ship the signed binary.
-   - **Microsoft Azure Trusted Signing:** `.\scripts\build-and-sign-helper.ps1 -TrustedSigningMetadataJson .\metadata.json -DlibPath .\Azure.CodeSigning.Dlib.dll`
-   - **Certum OSS / EV / OV Token or PFX:** `.\scripts\build-and-sign-helper.ps1 -CertThumbprint <THUMBPRINT>` or `-PfxPath <PATH> -PfxPassword <PASS>`
-3. **Verify Signature:** `.\scripts\build-and-sign-helper.ps1 -VerifyOnly` (checks SHA-256, VersionInfo, `Get-AuthenticodeSignature`, and `signtool verify /pa`).
-4. **Runtime Preservation & Telemetry:** `ensureHelperExe()` in `src/sc2/guestInputUnlock.js` **never** overwrites an existing Authenticode-signed `GuestInputUnlock.exe`, preserving the shipped signature. `probeGuestInputHelper()` reports `signature` (`signed`, `status`, `subject`, `thumbprint`, `timestamped`) via CLM-safe `Get-AuthenticodeSignature`.
+### 9.2 Path A (retired)
+Signing our own `GuestInputUnlock.exe` is no longer needed. The build script and SignPath workflow are in git history at `aef6eb9`.
+
+### 9.3 Path D: signed portable Python helper
+- **Runtime (`src/sc2/pythonRuntime.js`):** nine files of `python-3.14.11-embed-amd64.zip` in `data/python/3.14.11/`, downloaded once or taken from a zip placed in `data/python/`. At each app start every file must match its pinned SHA-256, extra files are refused, and every PE file must be signed by the PSF or Microsoft. System Python is never used.
+- **Call:** `python.exe -I -S -B src/sc2/helper/main.py <probe|guest-unlock> --pid N --build 98745 [--dry-run]`. RVAs come only from `profiles.json`.
+- **Output:** JSON lines: optional `{"type":"event",...}`, then one `{"type":"result","ok":...}`.
+- **Exit codes:** 0 ok; 1 refused (arguments, build, process name or no `-listen`); 2 slot mismatch; 3 flag copies disagree; 4 SHA-256 mismatch; 5 Win32 error; 70 helper bug.
+- **Stricter than the C# version:** the SHA-256 check is on the running process's own exe and cannot be skipped; nothing is written if SC2 cannot be suspended; a failed write is rolled back.
+- **New subcommand:** add a module with `add_arguments(parser)` and `run(args, emit)`, and one line in `COMMANDS` in `main.py`. Get process access only through `sc2mem.open_sc2()`.
 
 ---
 

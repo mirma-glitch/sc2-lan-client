@@ -200,8 +200,8 @@ function renderSidebarAndHeader() {
 function formatSacStatusPillHtml(slot) {
   const sac = String(slot.sacState || 'unknown').toLowerCase();
   const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
-  const signedTxt = slot.helperSigned ? 'Signed' : 'Unsigned';
-  const detail = `Windows Smart App Control: ${sac.toUpperCase()} | Helper probe: ${hs} | Binary: ${signedTxt}`;
+  const signedTxt = slot.helperSigned ? 'Signed' : 'Not verified';
+  const detail = `Windows Smart App Control: ${sac.toUpperCase()} | Helper probe: ${hs} | Portable Python: ${signedTxt}`;
   if (sac === 'off') {
     return `<span class="mini-tag ready" title="${escapeHtml(detail)}">SAC: OFF</span>`;
   }
@@ -235,7 +235,7 @@ async function copyUnlockLogToClipboard() {
 function formatUnlockLiveBadgeHtml(res, inMatch) {
   if (!res && !inMatch) return '';
   if (!res || res.ok === null || res.status === 'pending') {
-    return '<span class="mini-tag syncing" title="Waiting for GuestInputUnlock.exe after JoinGame">UNLOCK PENDING</span>';
+    return '<span class="mini-tag syncing" title="Waiting for the Guest unlock after JoinGame">UNLOCK PENDING</span>';
   }
   if (res.ok === true) {
     const title = `Guest native 3D input unlocked (${res.status || 'ok'}, ${res.bytesWritten || 0}B written)`;
@@ -605,7 +605,7 @@ function renderRoom() {
         if (slot.peerId === lobby.sc2MatchHostPeerId) {
           badges.push('<span class="mini-tag sc2-host" title="Runs SC2 RequestCreateGame (no unlock helper needed)">SC2 HOST</span>');
         } else if (slot.peerId === lobby.sc2MatchGuestPeerId) {
-          badges.push('<span class="mini-tag sc2-guest" title="Runs SC2 RequestJoinGame + GuestInputUnlock.exe">SC2 GUEST</span>');
+          badges.push('<span class="mini-tag sc2-guest" title="Runs SC2 RequestJoinGame + Guest unlock helper">SC2 GUEST</span>');
         }
       }
       if (slot.type === 'human' && slot.peerId) {

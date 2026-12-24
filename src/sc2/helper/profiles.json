@@ -1,0 +1,13 @@
+{
+  "98745": {
+    "version": "5.0.17.98745",
+    "sha256": "2400f6a90e082320238c01c9f812649366b6597ea528cd4c79372eade5fd5aa8",
+    "rvaSwitch": "0x03B6E648",
+    "rvaTable": "0x03A8A2E0",
+    "rvaShadow": "0x0405604C",
+    "rvaPrimary": "0x03B6ECB0",
+    "rvaAuthPrimary": "0x03B6ECBC",
+    "rvaAuthShadow": "0x04056048",
+    "slot": 6
+  }
+}

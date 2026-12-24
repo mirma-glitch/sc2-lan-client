@@ -145,7 +145,7 @@ class LocalAppDaemon {
       }
     }).catch(() => {});
 
-    // Pre-flight check for Windows Smart App Control blocking GuestInputUnlock.exe
+    // Pre-flight check of the Guest unlock helper (installs/verifies portable Python on first run)
     this._guestHelperProbePromise = probeGuestInputHelper()
       .then((status) => {
         this.guestHelperStatus = { ...status, checked: true };
@@ -153,7 +153,7 @@ class LocalAppDaemon {
           `[SC2 LAN Client] Helper probe: helperState=${status.helperState}, canRunHelper=${status.canRunHelper}, blockedBySac=${status.blockedBySac}, sacState=${status.sacState}, signed=${Boolean(status.signature?.signed)}, errorCode=${status.errorCode || 'none'}, errno=${status.errno ?? 'none'}`
         );
         if (!status.canRunHelper) {
-          console.warn(`[SC2 LAN Client] GuestInputUnlock.exe blocked: ${status.error || 'unknown'}`);
+          console.warn(`[SC2 LAN Client] Guest unlock helper unavailable: ${status.error || 'unknown'}`);
         }
         // Propagate late probe completion into any active lobby so Auto-Swap is never missed
         if (this.role === 'host' && this.lobbyHost) {
