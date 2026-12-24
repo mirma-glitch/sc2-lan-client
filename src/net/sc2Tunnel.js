@@ -8,6 +8,7 @@ const MAGIC_HELLO = Buffer.from('SC2H'); // 4B: Bidirectional UDP hole-punch hel
 const MAGIC_ACK = Buffer.from('SC2A');   // 4B: Bidirectional UDP hole-punch ACK
 const MAGIC_REDUNDANT = Buffer.from('SC2R'); // 4B: Redundant FEC bundle: [4B magic][1B count][count x (4B seq + 2B len + payload)]
 const MAGIC_PING = Buffer.from('SC2P');  // 12B: [4B magic][8B uint64BE hrtime/ms]
+const BURST_PING_FLAG = 1n << 63n; // marks measureRtt() pings: the other 63 bits are a sequence ID, not a time
 const MAGIC_PONG = Buffer.from('SC2Q');  // 12B: echo of ping timestamp
 const MAGIC_TCP = Buffer.from('SC2T');   // Reliable TCP-over-UDP: [4B magic][4B seq][1B op][1B idLen][connId][payload]
 const MAGIC_TCP_FEC = Buffer.from('SC2F'); // Redundant FEC bundle of SC2T frames: [4B magic][1B count][count x (2B len + SC2T frame)]
@@ -127,6 +128,7 @@ class SC2Tunnel {
     this.pingMs = null;
     this.recoveredPackets = 0;
     this.totalUdpReceived = 0;
+    this._burst = null; // running measureRtt(): (seq) => void
 
     this.tcpServer = null;
     this.tcpSockets = new Map();
@@ -523,6 +525,64 @@ class SC2Tunnel {
     }
   }
 
+  /**
+   * Pre-match RTT over the path SC2's turn frames will take: direct UDP in relay mode, the
+   * lobby WebSocket otherwise. Pings go out at a fixed cadence without waiting for replies.
+   * Resolves with one RTT per answered ping, or [] if fewer than half were answered.
+   */
+  async measureRtt({ count = 12, intervalMs = 100, pathTimeoutMs = 6000, timeoutMs = 4000, graceMs = 1500 } = {}) {
+    const pathDeadline = performance.now() + pathTimeoutMs;
+    while (this.relayMode && !this.directUdpReady) {
+      if (this.closed || performance.now() > pathDeadline) return [];
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const sentAt = new Map();
+    const samples = [];
+    return new Promise((resolve) => {
+      let seq = 0;
+      let sendTimer = null;
+      let endTimer = null;
+      const finish = () => {
+        clearInterval(sendTimer);
+        clearTimeout(endTimer);
+        this._burst = null;
+        resolve(!this.closed && samples.length * 2 >= count ? samples : []);
+      };
+      this._burst = (id) => {
+        if (!sentAt.has(id)) return; // unknown or duplicate
+        samples.push(performance.now() - sentAt.get(id));
+        sentAt.delete(id);
+        if (samples.length === count) finish();
+      };
+      const sendNext = () => {
+        if (this.closed) return finish();
+        sentAt.set(++seq, performance.now());
+        this._sendBurstPing(seq);
+        if (seq === count) {
+          clearInterval(sendTimer);
+          clearTimeout(endTimer);
+          endTimer = setTimeout(finish, Math.min(graceMs, Math.max(0, timeoutMs - (count - 1) * intervalMs)));
+        }
+      };
+      endTimer = setTimeout(finish, timeoutMs);
+      sendTimer = setInterval(sendNext, intervalMs);
+      sendNext();
+    });
+  }
+
+  _sendBurstPing(seq) {
+    if (!this.relayMode) {
+      this.sendControl({ type: 'tunnel_rtt_ping', clientIndex: this.clientIndex, seq });
+      return;
+    }
+    const pkt = Buffer.allocUnsafe(12);
+    MAGIC_PING.copy(pkt, 0);
+    pkt.writeBigUInt64BE(BURST_PING_FLAG | BigInt(seq), 4); // peers echo these 8 bytes as they are
+    try {
+      this.wanUdp.send(pkt, 0, 12, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
+    } catch { /* counts as lost */ }
+  }
+
   _emitStats() {
     this.onStats({
       mode: this.directUdpReady ? 'direct_udp_fec' : 'ws_fallback',
@@ -605,7 +665,12 @@ class SC2Tunnel {
         }
 
         if (tag.equals(MAGIC_PONG) && msg.length === 12) {
-          const sentMs = Number(msg.readBigUInt64BE(4));
+          const stamp = msg.readBigUInt64BE(4);
+          if (stamp & BURST_PING_FLAG) {
+            this._burst?.(Number(stamp ^ BURST_PING_FLAG));
+            return;
+          }
+          const sentMs = Number(stamp);
           const rtt = Math.max(1, Date.now() - sentMs);
           this.pingMs = this.pingMs === null ? rtt : Math.round(this.pingMs * 0.6 + rtt * 0.4);
           this._emitStats();
@@ -760,6 +825,15 @@ class SC2Tunnel {
           this.wanUdp.send(MAGIC_HELLO, 0, MAGIC_HELLO.length, this.stunPeer.port, this.stunPeer.address);
         } catch { /* ignore */ }
       }
+      return;
+    }
+
+    if (msg.type === 'tunnel_rtt_ping') {
+      this.sendControl({ type: 'tunnel_rtt_pong', clientIndex: this.clientIndex, seq: msg.seq });
+      return;
+    }
+    if (msg.type === 'tunnel_rtt_pong') {
+      this._burst?.(msg.seq);
       return;
     }
 

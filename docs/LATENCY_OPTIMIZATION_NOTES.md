@@ -23,8 +23,24 @@ During live ~250 ms RTT testing, matches exhibited **slow-motion simulation** in
 
 ### 2. Remaining Engine-Level Factor: SC2 `-listen` Mode's LAN Lockstep Turn-Delay Floor
 - Even over **raw direct TCP** (with zero tunnel overhead), `SC2_x64.exe` in offline `-listen` LAN mode initializes `NNet::Game` with a **LAN-tuned lockstep turn-delay window** (typically 2–3 game turns ≈ 125–187 ms at 16 Hz).
-- When real end-to-end RTT exceeds `turnDelay * turnInterval` (e.g. `250 ms RTT > ~187 ms`) and SC2's LAN lockstep estimator does not expand the turn-delay cap fast enough (or caps it for LAN), each simulation turn briefly waits on the remote peer's `0x0b` frame before stepping — causing slight slow motion (`~0.75x–0.85x`) rather than `1.0x` speed with a longer command buffer.
-- Eliminating all tunnel-induced stalls via `SC2F` 3x FEC + SACK + adaptive RTO ensures SC2 receives the cleanest possible 16+ Hz turn stream at the true fiber RTT floor; further lifting SC2's internal LAN turn-delay cap is tracked under §2.L (`NNet::Game` lockstep research).
+- When real end-to-end RTT exceeds `turnDelay * turnInterval` (e.g. `250 ms RTT > ~187 ms`) and SC2's LAN lockstep estimator does not expand the turn-delay cap fast enough (or caps it for LAN), each simulation turn briefly waits on the remote peer's `0x0b` frame before stepping — causing slow motion (measured: about `0.47x` at 250 ms RTT with default 62 ms turns) rather than `1.0x` speed with a longer command buffer.
+- Eliminating all tunnel-induced stalls via `SC2F` 3x FEC + SACK + adaptive RTO ensures SC2 receives the cleanest possible 16+ Hz turn stream at the true fiber RTT floor; the remaining slowdown is fixed by longer turns (next section).
+
+### 3. Implemented: turn length scaled to RTT (`src/sc2/turnInterval.js`, `src/sc2/helper/turn_interval.py`)
+Full speed needs about 2 turns to cover the RTT, so high-ping matches use longer turns. The cost is input delay, so low-ping matches keep SC2's default and never run the helper.
+
+| Median RTT (higher of both peers) | Turn | Derived `136B0` |
+| :--- | :---: | :---: |
+| up to 100 ms, same PC, AI, or RTT unknown | 62 ms (default) | 258 |
+| 101-165 ms | 100 ms | 413 |
+| above 165 ms | 150 ms | 618 |
+
+- The next tier up is used if p90 RTT is above 2 turns.
+- **Measuring:** after `launch_prepare` both peers wait up to 6 s for the game path, then send 12 pings 100 ms apart. Relay lobbies use direct UDP, others the lobby WebSocket, because that is where the turn frames travel. The normal lobby ping is not used: on relay lobbies it times the cloud relay.
+- **Agreeing:** `turn_rtt` -> `turn_propose` -> `turn_accept` -> `turn_commit` / `launch_join`. Older clients, a blocked helper, a refusal or a timeout mean 62 ms on both. SC2 starts only after this.
+- **Applying:** the helper is armed before `CreateGame`/`JoinGame`, polls every 5 ms without suspending SC2, then suspends it once to re-check, write `g_netSession+0x12608` (4 bytes) and read it back. It then waits for the engine to derive `136B0`. The Guest unlock starts only after that.
+- **Failing:** unless both PCs confirm the same value, `launch_abort` closes both SC2s, and that lobby uses 62 ms from then on. Nothing is saved to the config.
+- **Known trade-off, for later:** at 250 ms RTT with 150 ms turns, speed held about 1.01x but motion looked noticeably choppy (user, hands-on, 2026-12-25). Likely causes, not confirmed: the smoothing write `0x05686024` is left out, and the single-PC delay proxy adds jitter. Follow-up: check pacing on two real PCs, with and without `0x05686024 = 4096` (in the earlier A/B it evened out motion but cost about 3% speed and 45 ms input delay).
 
 ---
 

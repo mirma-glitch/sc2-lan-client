@@ -25,6 +25,7 @@ from sc2mem import EXIT_INTERNAL, EXIT_REFUSED, HelperError  # noqa: E402
 COMMANDS = {
     "probe": "probe",
     "guest-unlock": "guest_unlock",
+    "turn-interval": "turn_interval",
 }
 
 

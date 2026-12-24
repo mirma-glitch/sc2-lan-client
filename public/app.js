@@ -125,6 +125,7 @@ function connectWs() {
       state.room = msg.room;
       renderRoomNav();
       renderRoom();
+      renderMatchStatus();
       if (!wasInRoom && state.room) {
         switchView('room');
       } else if (wasInRoom && !state.room && state.activeView === 'room') {
@@ -246,7 +247,28 @@ function formatUnlockLiveBadgeHtml(res, inMatch) {
   return `<span class="mini-tag sac-blocked" title="${escapeHtml(title)}">UNLOCK FAILED (${escapeHtml(codeTxt)})</span>`;
 }
 
+/** Shows the lockstep turn length both PCs agreed on, or why SC2's default is used. */
+function renderTurnBadge(el, visible) {
+  if (!el) return;
+  const t = state.room?.state?.turnInterval;
+  // Nothing to say for AI, same-PC and low-ping matches.
+  const show = Boolean(visible && t && (t.phase !== 'default' || t.reason));
+  el.classList.toggle('hidden', !show);
+  if (!show) return;
+  const rtt = Number.isFinite(t.rttMs) ? ` • RTT ${t.rttMs}` : '';
+  const [cls, text, title] = {
+    measuring: ['syncing', 'MEASURING RTT', 'Measuring the connection before SC2 starts'],
+    agreed: ['syncing', `TURN ${t.turnMs} ms PENDING${rtt}`, 'Waiting for both PCs to confirm the turn length'],
+    verified: ['ready', `TURN ${t.turnMs} ms${rtt}`, `Both PCs confirmed ${t.turnMs} ms turns, for full game speed at this ping`],
+    default: ['sac-blocked', `TURN ${t.turnMs} ms (DEFAULT)${rtt}`, `Longer turns are not used: ${t.reason}`],
+  }[t.phase] || ['sac-blocked', 'LAUNCH STOPPED', t.reason || ''];
+  el.className = `mini-tag ${cls}`;
+  el.textContent = text;
+  el.title = t.warning ? `${title}. ${t.warning}.` : title;
+}
+
 function renderMatchStatus() {
+  renderTurnBadge(document.getElementById('match-turn-badge'), (state.matchStatus?.phase || 'idle') !== 'idle');
   const banner = document.getElementById('match-status-banner');
   const text = document.getElementById('match-status-text');
   const unlockBadge = document.getElementById('match-unlock-badge');
@@ -784,6 +806,7 @@ function renderRoom() {
   })();
 
   launchBtn.disabled = !readiness.canLaunch;
+  renderTurnBadge(document.getElementById('room-turn-badge'), true);
   if (blockerEl) {
     blockerEl.textContent = isHost && !readiness.canLaunch && readiness.blocker ? readiness.blocker : '';
   }

@@ -9,6 +9,7 @@ const { RelayLobbyHost, uploadMapToRelay } = require('./relayLobby');
 const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
+const { DEFAULT_TURN_MS, TURN_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator } = require('../sc2/turnInterval');
 
 const MAX_SPECTATORS = 6;
 const SPECTATOR_ROLES = new Set(['observer', 'caster', 'referee']);
@@ -115,6 +116,8 @@ class LobbyHost extends EventEmitter {
     this._liveReplaySeq = 0;
     this._matchStartedAt = null;
     this._relayLiveReplayUrlCache = new Map(); // seq -> url
+    this.turn = null; // TurnCoordinator of the current launch
+    this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
   }
 
   setPassword(rawPassword) {
@@ -368,7 +371,7 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null });
+          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
@@ -407,7 +410,7 @@ class LobbyHost extends EventEmitter {
           followingPeerId: null,
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role });
+        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._broadcastState();
@@ -416,6 +419,11 @@ class LobbyHost extends EventEmitter {
 
       const peer = this.peers.get(peerId);
       if (!peer) return;
+
+      if (typeof msg.type === 'string' && msg.type.startsWith('turn_')) {
+        if (this.turn?.peerId === peerId) this.turn.handlePeer(msg);
+        return;
+      }
 
       if (msg.type === 'lobby_ping') {
         ws.send({ type: 'lobby_pong', ts: msg.ts });
@@ -576,6 +584,8 @@ class LobbyHost extends EventEmitter {
         try { tunnel.stop(); } catch { /* ignore */ }
         this.tunnels.delete(peerId);
       }
+
+      if (this.turn?.peerId === peerId) this.turn.abort(`${peer.name} disconnected during launch`);
 
       const slot = this.slots.find((s) => s.peerId === peerId);
       if (slot) {
@@ -1222,6 +1232,51 @@ class LobbyHost extends EventEmitter {
     this.addChat('SYSTEM', text, true);
   }
 
+  /** Decides whether this launch can use a scaled turn length at all. */
+  _createTurnCoordinator(humanSlots, remotePlayers) {
+    const launchId = crypto.randomBytes(6).toString('hex');
+    const [peerId, peer] = remotePlayers[0] || [];
+    const samePc = ['127.0.0.1', '::1'].includes(peer?.ws.remoteAddress);
+    if (humanSlots.length !== 2 || !peer || samePc) return new TurnCoordinator({ launchId });
+
+    const noHelper = humanSlots.find((s) => s.helperState !== 'ok');
+    let reason = null;
+    if (this._turnFallbackReason) reason = `an earlier launch in this lobby failed (${this._turnFallbackReason})`;
+    else if (peer.turnScaling !== TURN_PROTOCOL) reason = `${peer.name} uses an older app version`;
+    else if (noHelper) reason = `the memory helper is not available on ${noHelper.name}'s PC`;
+    return new TurnCoordinator({
+      launchId,
+      peerId,
+      reason,
+      negotiable: !reason,
+      send: (m) => peer.ws.send(m),
+      onChange: () => this._broadcastState(),
+      onAbort: ({ reason: why, fallback }) => {
+        if (fallback) this._turnFallbackReason = why;
+        this.emit('turn_abort', { reason: why });
+      },
+    });
+  }
+
+  /**
+   * Call after prepareLaunch() and before either SC2 starts. Sets launchPayload.turnMs.
+   * Rejects if the launch was cancelled meanwhile.
+   */
+  async negotiateTurnInterval(launchPayload, { localCheck }) {
+    const turn = this.turn;
+    launchPayload.turnMs = await turn.negotiate({
+      measureLocal: async () => summarizeRtt((await this.tunnels.get(turn.peerId)?.measureRtt()) || []),
+      localCheck,
+    });
+    const rtt = turn.rttMs === null ? 'RTT unknown' : `RTT ${turn.rttMs} ms`;
+    if (isScaledTurn(turn.turnMs)) {
+      this._addSystemChat(`Turn length ${turn.turnMs} ms agreed (${rtt}).${turn.warning ? ` ${turn.warning}.` : ''}`);
+    } else if (turn.reason) {
+      this._addSystemChat(`Turn length stays at ${DEFAULT_TURN_MS} ms (${rtt}): ${turn.reason}.`);
+    }
+    return launchPayload.turnMs;
+  }
+
   prepareLaunch() {
     const readiness = this.getLaunchReadiness();
     if (!readiness.canLaunch) {
@@ -1248,6 +1303,9 @@ class LobbyHost extends EventEmitter {
     // Only remote Human Player peers get SC2 PortSet tunnels & launch signals
     const playerPeerIds = new Set(humanPlayerSlots.map((s) => s.peerId).filter((id) => id && id !== 'host'));
     const guestPlayerPeers = Array.from(this.peers.entries()).filter(([peerId]) => playerPeerIds.has(peerId));
+
+    this.turn?.cancel('A new launch started');
+    this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers);
 
     // Decoupled SC2 Match-Host assignment (respects SAC blocks AND Player 1 slot placement)
     this._logPlayerHelperStates('prepareLaunch');
@@ -1277,6 +1335,9 @@ class LobbyHost extends EventEmitter {
 
     const launchPayload = {
       type: 'launch_prepare',
+      launchId: this.turn.launchId,
+      negotiateTurn: this.turn.negotiable, // the peer must wait for turn_commit
+      turnMs: DEFAULT_TURN_MS,
       hostIp: this.hostIp,
       lobbyPort: this.port,
       portConfig,
@@ -1376,6 +1437,8 @@ class LobbyHost extends EventEmitter {
       const isRelay = Boolean(peer.ws.isRelay);
       peer.ws.send({
         type: 'launch_join',
+        launchId: launchPayload.launchId,
+        turnMs: launchPayload.turnMs,
         hostIp: launchPayload.hostIp,
         portConfig: launchPayload.portConfig,
         slots: launchPayload.slots,
@@ -1415,6 +1478,8 @@ class LobbyHost extends EventEmitter {
   }
 
   resetToWaiting(reason) {
+    this.turn?.cancel(reason || 'Launch stopped');
+    if (this.turn?.phase !== 'aborted') this.turn = null; // keep showing why a launch was aborted
     this.stopTunnels();
     if (!this.liveReplay?.matchEnded) {
       this.liveReplay = null;
@@ -1469,6 +1534,7 @@ class LobbyHost extends EventEmitter {
       swapSc2Host: assignment.swapSc2Host,
       autoSwapped: assignment.autoSwapped,
       swapReason: assignment.swapReason,
+      turnInterval: this.turn?.view() || null,
       map: this.map
         ? {
             name: this.map.name,
@@ -1522,6 +1588,7 @@ class LobbyHost extends EventEmitter {
   }
 
   close() {
+    this.turn?.cancel('Host closed the lobby');
     this.stopTunnels();
     this.wsServer.broadcast({ type: 'lobby_closed', message: 'Host closed the lobby.' });
     this.relayHost.broadcast({ type: 'lobby_closed', message: 'Host closed the lobby.' });

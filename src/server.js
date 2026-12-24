@@ -32,11 +32,13 @@ const {
 } = require('./sc2/detector');
 const {
   SC2MatchRunner,
+  resolveSc2Version,
   DEFAULT_GOTV_BUFFER_SECONDS,
   GOTV_BUFFER_OPTIONS,
   evaluateInitialGotvBuffer,
 } = require('./sc2/launcher');
 const { probeGuestInputHelper, DEFAULT_UNLOCK_LOG_PATH } = require('./sc2/guestInputUnlock');
+const { DEFAULT_TURN_MS, TURN_PROTOCOL, isScaledTurn, summarizeRtt, checkTurnCapability } = require('./sc2/turnInterval');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
@@ -98,6 +100,7 @@ class LocalAppDaemon {
     this.activeIsSc2Guest = false;
     this.globalPublishStatus = null;
     this.publicIp = null;
+    this._guestTurn = null; // this PC's part of the lobby host's launch: { launchId, prepareMsg, turnMs, aborted }
     this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
     this._guestHelperProbePromise = null;
   }
@@ -574,6 +577,7 @@ class LocalAppDaemon {
           await this.matchRunner.stop();
           this.matchRunner = null;
         }
+        this._guestTurn = null;
         this.lastUnlockResult = null;
         this.activeIsSc2Guest = false;
         this.observerProgress = null;
@@ -850,6 +854,7 @@ class LocalAppDaemon {
           password: joinOpts.password || '',
           preferRole: joinOpts.preferRole || '',
           hasMap: false,
+          turnScaling: TURN_PROTOCOL,
           guestHelperStatus: this.guestHelperStatus,
           guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
         }));
@@ -971,11 +976,25 @@ class LocalAppDaemon {
             this.guestLobbyState.chat = [...(this.guestLobbyState.chat || []), msg.entry];
             this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           }
+        } else if (msg.type === 'turn_propose') {
+          this._guestAnswerTurnProposal(msg);
+        } else if (msg.type === 'turn_commit') {
+          this._guestCommitTurn(msg);
+        } else if (msg.type === 'launch_abort') {
+          this._guestAbortLaunch(msg);
         } else if (msg.type === 'launch_prepare') {
+          this._guestTurn = { launchId: msg.launchId, prepareMsg: null, turnMs: DEFAULT_TURN_MS, aborted: false };
           this._setMatchStatus('preparing', `Host is launching ${msg.map.name}...`);
           // Pre-warm Direct UDP hole-punching while Host creates the game!
           if (msg.useTunnel && msg.portConfig) {
             this._ensureGuestTunnel(msg).catch(() => {});
+          }
+          if (msg.negotiateTurn) {
+            // SC2 starts on this PC only after the lobby host has sent the final turn length.
+            this._guestTurn.prepareMsg = msg;
+            this._guestReportRtt(msg.launchId).catch(() => {});
+            await this._syncGuestMap(msg.map).catch(() => {});
+            return;
           }
           await this._syncGuestMap(msg.map).catch(() => {});
           // Decoupled SC2 Match Host: if this remote peer is assigned sc2Role === 'host'
@@ -986,9 +1005,7 @@ class LocalAppDaemon {
             });
           }
         } else if (msg.type === 'launch_join') {
-          this._guestLaunchMatch(msg).catch((err) => {
-            this._setMatchStatus('error', err.message || 'Failed to join match');
-          });
+          this._guestLaunchMatch(msg).catch((err) => this._guestLaunchFailed(msg, err, 'Failed to join match'));
         } else if (msg.type === 'observer_match_started') {
           if (this.guestSpectatorRole) {
             this._observerAutoLaunchPending = true;
@@ -1203,6 +1220,11 @@ class LocalAppDaemon {
   }
 
   _leaveLobby() {
+    // Without the lobby host nobody can confirm that both PCs use the same turn length.
+    if (isScaledTurn(this._guestTurn?.turnMs) && this.guestLobbyState?.turnInterval?.phase !== 'verified') {
+      this._guestAbortLaunch({ launchId: this._guestTurn.launchId, reason: 'Lost the lobby connection during launch' });
+    }
+    this._guestTurn = null;
     this._stopHostLiveReplayProducer();
     this._stopObserverInitialBufferCountdown();
     if (this.guestPingTimer) {
@@ -1372,10 +1394,40 @@ class LocalAppDaemon {
 
     const hostMySlot = launchPayload.slots.find((s) => s.peerId === 'host') || launchPayload.slots[0];
 
+    const lobby = this.lobbyHost;
+    runner.on('turn_result', (res) => lobby.turn?.report('host', res));
+    const launchFailed = (err) => {
+      if (this.matchRunner !== runner) return; // already stopped or aborted
+      this._setMatchStatus('error', err.message || 'Failed to launch SC2');
+      this.lobbyHost?.resetToWaiting(`Launch failed: ${err.message}`);
+    };
+    lobby.removeAllListeners('turn_abort');
+    lobby.once('turn_abort', ({ reason }) => {
+      if (this.matchRunner !== runner) return;
+      this.matchRunner = null;
+      this._stopHostLiveReplayProducer();
+      this.lastUnlockResult = null;
+      this.activeIsSc2Guest = false;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+      this._setMatchStatus('error', `Launch stopped: ${reason}`);
+      lobby.resetToWaiting(`Launch stopped on both PCs: ${reason}`);
+      runner.abortLaunch().catch(() => {});
+    });
+
+    // The HTTP response returns now; the UI follows the rest over WS.
+    this._hostStartSc2({ lobby, runner, launchPayload, hostMySlot, config, launchFailed }).catch(launchFailed);
+  }
+
+  async _hostStartSc2({ lobby, runner, launchPayload, hostMySlot, config, launchFailed }) {
+    if (launchPayload.negotiateTurn) {
+      this._setMatchStatus('preparing', 'Measuring the connection to the other player...');
+    }
+    const negotiated = lobby.negotiateTurnInterval(launchPayload, { localCheck: () => this._checkTurnCapability() });
+
     if (launchPayload.swapSc2Host) {
       // Decoupled SC2 Match Host: remote peer calls CreateGame, Lobby Host joins as SC2 Guest + unlocks input!
-      this._setMatchStatus('preparing', 'Waiting for SC2 Match Host to create game...');
-      this.lobbyHost.once('sc2_host_created', () => {
+      lobby.removeAllListeners('sc2_host_created');
+      lobby.once('sc2_host_created', () => {
         if (this.matchRunner !== runner) return;
         runner
           .launchMatch({
@@ -1388,12 +1440,14 @@ class LocalAppDaemon {
             portConfig: launchPayload.portConfig,
             realtime: launchPayload.realtime,
             autoSaveReplay: config.autoSaveReplay,
+            turnMs: launchPayload.turnMs,
           })
-          .catch((err) => {
-            this._setMatchStatus('error', err.message || 'Failed to launch SC2');
-            this.lobbyHost?.resetToWaiting(`Launch failed: ${err.message}`);
-          });
+          .catch(launchFailed);
       });
+      await negotiated; // turn_commit then makes the other PC create the game
+      if (this.matchRunner === runner && this.matchStatus.phase === 'preparing') {
+        this._setMatchStatus('preparing', 'Waiting for SC2 Match Host to create game...');
+      }
       return;
     }
 
@@ -1408,8 +1462,9 @@ class LocalAppDaemon {
       ...launchPayload.slots.filter((s) => s !== hostMySlot),
     ];
 
-    // Run async so HTTP response returns immediately while UI tracks live status over WS
-    runner
+    await negotiated;
+    if (this.matchRunner !== runner) return;
+    await runner
       .launchMatch({
         isHost: true,
         mapFullPath: this.lobbyHost.map.fullPath,
@@ -1422,11 +1477,89 @@ class LocalAppDaemon {
         realtime: launchPayload.realtime,
         autoSaveReplay: config.autoSaveReplay,
         observerInterfaceName: launchPayload.observerInterface?.name || '',
-      })
-      .catch((err) => {
-        this._setMatchStatus('error', err.message || 'Failed to launch SC2');
-        this.lobbyHost?.resetToWaiting(`Launch failed: ${err.message}`);
+        turnMs: launchPayload.turnMs,
       });
+  }
+
+  // --- Turn length (both PCs must use the same one; see src/sc2/turnInterval.js) ---
+
+  _checkTurnCapability() {
+    try {
+      const config = this.configStore.get();
+      const { build, exePath } = resolveSc2Version(config.sc2Root || detectSC2Root(), config.sc2Version);
+      return checkTurnCapability({ helperStatus: this.guestHelperStatus, baseBuild: build, sc2ExePath: exePath });
+    } catch (err) {
+      return { ok: false, reason: err.message };
+    }
+  }
+
+  _sendTurn(type, launchId, fields) {
+    if (!this.guestWs || this.guestWs.readyState !== 1) return;
+    try { this.guestWs.send(JSON.stringify({ type, launchId, ...fields })); } catch { /* the host will time out */ }
+  }
+
+  async _guestReportRtt(launchId) {
+    const samples = (await this.guestTunnel?.measureRtt()) || [];
+    this._sendTurn('turn_rtt', launchId, { rtt: summarizeRtt(samples) });
+  }
+
+  _guestAnswerTurnProposal({ launchId, turnMs }) {
+    const turn = this._guestTurn;
+    if (!turn || turn.aborted || turn.launchId !== launchId) return;
+    const check = isScaledTurn(turnMs) ? this._checkTurnCapability() : { ok: false, reason: 'unknown turn length' };
+    this._sendTurn('turn_accept', launchId, { turnMs, ok: check.ok, reason: check.reason || null });
+  }
+
+  _guestCommitTurn({ launchId, turnMs }) {
+    const turn = this._guestTurn;
+    if (!turn?.prepareMsg || turn.aborted || turn.launchId !== launchId) return;
+    const msg = { ...turn.prepareMsg, turnMs };
+    turn.turnMs = turnMs;
+    turn.prepareMsg = null;
+    if (msg.sc2Role !== 'host') return; // launch_join follows once the game exists
+    this._guestLaunchAsSc2Host(msg).catch((err) => this._guestLaunchFailed(msg, err, 'Failed to launch SC2 as match host'));
+  }
+
+  _guestLaunchFailed({ launchId, turnMs }, err, fallbackText) {
+    const turn = this._guestTurn;
+    if (turn?.launchId === launchId && turn.aborted) return; // already reported
+    const message = err.message || fallbackText;
+    if (isScaledTurn(turnMs)) this._sendTurn('turn_result', launchId, { ok: false, turnMs: null, error: message });
+    this._setMatchStatus('error', message);
+  }
+
+  /** Throws unless this PC may still start SC2 for this launch with this turn length. */
+  _assertGuestLaunch({ launchId, turnMs = DEFAULT_TURN_MS }) {
+    const turn = this._guestTurn;
+    if (launchId && turn?.launchId === launchId && turn.aborted) throw new Error('Launch was cancelled');
+    if (turnMs !== DEFAULT_TURN_MS && (!isScaledTurn(turnMs) || turn?.launchId !== launchId || turn.turnMs !== turnMs)) {
+      throw new Error(`Unexpected turn length ${turnMs} ms`);
+    }
+  }
+
+  _watchGuestTurn(runner, { launchId }) {
+    runner.on('turn_result', ({ ok, turnMs, error, cancelled }) => {
+      this._sendTurn('turn_result', launchId, { ok, turnMs, error, cancelled });
+    });
+  }
+
+  _guestAbortLaunch({ launchId, reason }) {
+    const turn = this._guestTurn;
+    if (!turn || turn.launchId !== launchId || turn.aborted) return;
+    turn.aborted = true;
+    turn.prepareMsg = null;
+    const runner = this.matchRunner;
+    this.matchRunner = null;
+    runner?.abortLaunch().catch(() => {});
+    if (this.guestTunnel) {
+      try { this.guestTunnel.stop(); } catch { /* ignore */ }
+      this.guestTunnel = null;
+    }
+    this.guestPendingTunnelMsgs = [];
+    this.lastUnlockResult = null;
+    this.activeIsSc2Guest = false;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+    this._setMatchStatus('error', `Launch stopped: ${String(reason || 'cancelled').slice(0, 300)}`);
   }
 
   async _ensureGuestTunnel(launchMsg) {
@@ -1502,8 +1635,10 @@ class LocalAppDaemon {
     ];
 
     await this._ensureGuestTunnel(launchMsg);
+    this._assertGuestLaunch(launchMsg);
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    this._watchGuestTurn(runner, launchMsg);
     this.matchRunner = runner;
     this.activeIsSc2Guest = false;
     this.lastUnlockResult = null;
@@ -1548,6 +1683,7 @@ class LocalAppDaemon {
       hostIp: '127.0.0.1',
       portConfig: launchMsg.portConfig,
       realtime: launchMsg.realtime,
+      turnMs: launchMsg.turnMs,
       autoSaveReplay: config.autoSaveReplay,
     });
   }
@@ -1568,8 +1704,10 @@ class LocalAppDaemon {
 
     // Reuse pre-warmed direct UDP tunnel (or start it now if not already running)
     await this._ensureGuestTunnel(launchMsg);
+    this._assertGuestLaunch(launchMsg);
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    this._watchGuestTurn(runner, launchMsg);
     this.matchRunner = runner;
     this.activeIsSc2Guest = true;
     this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };
@@ -1610,6 +1748,7 @@ class LocalAppDaemon {
       hostIp: '127.0.0.1',
       portConfig: launchMsg.portConfig,
       realtime: launchMsg.realtime,
+      turnMs: launchMsg.turnMs,
       autoSaveReplay: config.autoSaveReplay,
       observerInterfaceName: launchMsg.observerInterface?.name || '',
     });
@@ -1848,6 +1987,7 @@ class LocalAppDaemon {
 
   _onMatchEnded(mapName, slots, info) {
     this.matchRunner = null;
+    this._guestTurn = null;
     this.lastUnlockResult = null;
     this.activeIsSc2Guest = false;
     this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });

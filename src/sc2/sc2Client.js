@@ -25,6 +25,7 @@ class SC2Client extends EventEmitter {
     let lastError = null;
 
     while (Date.now() < deadline) {
+      if (this.closed) throw new Error('SC2 client was closed while connecting');
       try {
         await this._connectOnce(url);
         return;

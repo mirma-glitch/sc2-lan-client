@@ -35,7 +35,7 @@ def load_profile(build, path=PROFILES_PATH):
     raw = profiles.get(str(build))
     if raw is None:
         raise HelperError(EXIT_REFUSED, "Unsupported SC2 build %s" % build, status="unsupported_build")
-    return {k: int(v, 16) if k.startswith("rva") else v for k, v in raw.items()}
+    return {k: int(v, 16) if k.startswith(("rva", "off")) else v for k, v in raw.items()}
 
 
 def sha256_file(path):

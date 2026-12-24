@@ -302,7 +302,7 @@ When **both** players have Windows 11 Smart App Control (SAC) enabled, auto-swap
 | **Path A** | **Authenticode Code-Signed `GuestInputUnlock.exe`** (SignPath Foundation OSS / Azure Trusted Signing / Certum) | **100% Native** | **100% Compliant** (trusted PE signature + RFC 3161 timestamp) | **High / Minimal** (`ensureHelperExe()` preserves pre-built signed `.exe`; deterministic build + signing script in `scripts/build-and-sign-helper.ps1`) | **Replaced by Path D** (SignPath declined until the project has public traction) |
 | **Path B** | **Dual-Host Node.js Lockstep Bridge** (both peers run `RequestCreateGame` + `RequestJoinGame`, bridged by `SC2Tunnel`) | N/A | 100% Compliant | **Infeasible** (empirically disproven via live localhost capture below) | **Rejected** |
 | **Path C** | **OS-Sanctioned Zero-Unsigned-Binary Runtime / `s2clientprotocol` Fallback** | Degraded (no native 3D picking) | PowerShell CLM & UMCI block `Add-Type`/P/Invoke/`.node` DLLs; LOLBins violate SAC | **Not viable for native input** (only 2D HUD / minimap / hotkeys work without helper) | **Rejected** |
-| **Path D** | **Python `ctypes` helper on the official signed Python embeddable package** | **100% Native** | PSF-signed Python with `ctypes` ran with SAC on; memory writes with SAC on not yet tested | **High** (plain source, no build or signing step) | **WINNER (Implemented)** |
+| **Path D** | **Python `ctypes` helper on the official signed Python embeddable package** | **100% Native** | Yes: the PSF-signed Python `ctypes` Guest unlock writes passed in a live match with SAC On (2026-12-25) | **High** (plain source, no build or signing step) | **WINNER (Implemented)** |
 
 ### 9.1 Path B Empirical Disproof (Live Localhost Lockstep Capture on `Base98745`)
 A full-duplex localhost MITM proxy was placed between two live `SC2_x64.exe` (`Base98745`) instances on `AcropolisLE.SC2Map`, capturing `8` UDP handshake packets and `241` TCP packets (`120` H→G, `121` G→H) over 6 seconds of live gameplay:
@@ -320,9 +320,9 @@ Signing our own `GuestInputUnlock.exe` is no longer needed. The build script and
 
 ### 9.3 Path D: signed portable Python helper
 - **Runtime (`src/sc2/pythonRuntime.js`):** nine files of `python-3.14.11-embed-amd64.zip` in `data/python/3.14.11/`, downloaded once or taken from a zip placed in `data/python/`. At each app start every file must match its pinned SHA-256, extra files are refused, and every PE file must be signed by the PSF or Microsoft. System Python is never used.
-- **Call:** `python.exe -I -S -B src/sc2/helper/main.py <probe|guest-unlock> --pid N --build 98745 [--dry-run]`. RVAs come only from `profiles.json`.
+- **Call:** `python.exe -I -S -B src/sc2/helper/main.py <probe|guest-unlock|turn-interval> --pid N --build 98745 [--dry-run]` (`turn-interval` also needs `--turn-ms 100|150`; see `LATENCY_OPTIMIZATION_NOTES.md` §0.3). RVAs come only from `profiles.json`.
 - **Output:** JSON lines: optional `{"type":"event",...}`, then one `{"type":"result","ok":...}`.
-- **Exit codes:** 0 ok; 1 refused (arguments, build, process name or no `-listen`); 2 slot mismatch; 3 flag copies disagree; 4 SHA-256 mismatch; 5 Win32 error; 70 helper bug.
+- **Exit codes:** 0 ok; 1 refused (arguments, build, process name or no `-listen`); 2 slot mismatch; 3 flag copies disagree, or the turn length was not applied as expected; 4 SHA-256 mismatch; 5 Win32 error; 70 helper bug.
 - **Stricter than the C# version:** the SHA-256 check is on the running process's own exe and cannot be skipped; nothing is written if SC2 cannot be suspended; a failed write is rolled back.
 - **New subcommand:** add a module with `add_arguments(parser)` and `run(args, emit)`, and one line in `COMMANDS` in `main.py`. Get process access only through `sc2mem.open_sc2()`.
 

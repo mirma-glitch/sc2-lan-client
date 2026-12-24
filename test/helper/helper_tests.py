@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "src", "sc2", "helper"))
 import guest_unlock  # noqa: E402
 import main  # noqa: E402
 import sc2mem  # noqa: E402
+import turn_interval  # noqa: E402
 from sc2mem import HelperError  # noqa: E402
 
 BASE = 0x7FF600000000
@@ -95,6 +96,48 @@ class FakeApi:
     def resume(self, handle):
         self.calls.append("resume")
         self.frozen = False
+
+
+SESSION = 0x20000000
+SESSION_PTR = BASE + PROFILE["rvaNetSession"]
+TURN = SESSION + PROFILE["offTurnMs"]
+DERIVED = BASE + PROFILE["rvaNetGame"] + PROFILE["offTurnFixed"]
+
+
+class FakeTurnApi(FakeApi):
+    """SC2 creating its session after a few polls, then running match init."""
+
+    def __init__(self, image, session_at=3, init_at=8, turn=62, race=None, bad_readback=False, derived=None, **kw):
+        super().__init__(image, **kw)
+        self.mem = {SESSION_PTR: bytes(8), DERIVED: bytes(4)}
+        self.session_at, self.init_at, self.turn = session_at, init_at, turn
+        self.race, self.bad_readback, self.derived = race, bad_readback, derived
+        self.ticks, self.writes = 0, []
+
+    def sleep(self, _):
+        assert not self.frozen, "sleeping while SC2 is suspended"
+        self.ticks += 1
+        self.calls.append("sleep")
+        if self.ticks == self.session_at:
+            self.mem[SESSION_PTR] = struct.pack("<Q", SESSION)
+            self.mem[TURN] = struct.pack("<I", self.turn)
+        if self.ticks == self.init_at:
+            self.match_init()
+
+    def match_init(self):
+        turn, = struct.unpack("<I", self.mem[TURN])
+        self.mem[DERIVED] = struct.pack("<I", self.derived or turn_interval.expected_turn_fixed(turn))
+
+    def suspend(self, handle):
+        if self.race:  # match init wins the race between the last poll and the suspend
+            self.match_init()
+        return super().suspend(handle)
+
+    def write(self, handle, address, data):
+        super().write(handle, address, data)
+        self.writes.append((address, struct.unpack("<I", data)[0]))
+        if self.bad_readback and len(self.writes) == 1:
+            self.mem[address] = struct.pack("<I", 99)
 
 
 class HelperTest(unittest.TestCase):
@@ -180,6 +223,57 @@ class HelperTest(unittest.TestCase):
             err = self.assert_refused(5, FakeApi(self.image, fail_write=n))
             self.assertTrue(err.fields["rolledBack"])
 
+    def turn(self, api, turn_ms=150, profile=None):
+        events = []
+        with sc2mem.open_sc2(42, profile or self.profile, writable=True, api=api) as sc2:
+            res = turn_interval.apply(sc2, self.profile, turn_ms, lambda name, **_: events.append(name),
+                                      clock=lambda: api.ticks * 0.005, sleep=api.sleep)
+        return res, events
+
+    def assert_turn_refused(self, status, api, writes=(), **kw):
+        with self.assertRaises(HelperError) as ctx:
+            self.turn(api, **kw)
+        self.assertEqual(ctx.exception.fields.get("status"), status)
+        self.assertEqual(api.writes, list(writes))
+        self.assertFalse(api.frozen, "SC2 must be running again")
+        self.assertEqual(api.calls[-1], "close")
+
+    def test_turn_interval_writes_once_and_suspends_once(self):
+        for turn_ms, derived in ((100, 413), (150, 618)):
+            api = FakeTurnApi(self.image)
+            res, events = self.turn(api, turn_ms)
+            self.assertEqual((res["status"], res["turnMs"], res["turnFixed"]), ("verified", turn_ms, derived))
+            self.assertEqual(events, ["armed", "written"])
+            self.assertEqual(api.writes, [(TURN, turn_ms)])
+            self.assertEqual((api.calls.count("suspend"), api.calls.count("resume")), (1, 1))
+            self.assertGreaterEqual(api.calls[:api.calls.index("suspend")].count("sleep"), 3, "polls run unsuspended")
+        self.assertEqual(turn_interval.expected_turn_fixed(62), 258)
+
+    def test_turn_interval_never_writes_outside_the_window(self):
+        self.assert_turn_refused("window_missed", FakeTurnApi(self.image, race=True))
+        self.assert_turn_refused("window_missed", FakeTurnApi(self.image, turn=50))  # not the default
+        late = FakeTurnApi(self.image)
+        late.mem[DERIVED] = struct.pack("<I", 258)
+        self.assert_turn_refused("window_missed", late)
+        self.assert_turn_refused("timeout", FakeTurnApi(self.image, session_at=10**9, init_at=10**9))
+        self.assert_turn_refused("hash_mismatch", FakeTurnApi(self.image), profile=PROFILE)
+        self.assert_turn_refused(None, FakeTurnApi(self.image, suspend_status=-1))
+
+    def test_turn_interval_rejects_bad_readback_and_wrong_derived_value(self):
+        self.assert_turn_refused("readback_mismatch", FakeTurnApi(self.image, bad_readback=True),
+                                 writes=[(TURN, 150), (TURN, 62)])
+        self.assert_turn_refused("verify_failed", FakeTurnApi(self.image, derived=258), writes=[(TURN, 150)])
+
+    def test_turn_interval_dry_run_only_reads(self):
+        api = FakeTurnApi(self.image)
+        for _ in range(3):
+            api.sleep(0)
+        with sc2mem.open_sc2(42, self.profile, writable=False, api=api) as sc2:
+            res = turn_interval.inspect(sc2, self.profile)
+        self.assertEqual((res["turnMs"], res["turnFixed"], res["bytesWritten"]), (62, 0, 0))
+        self.assertNotIn("suspend", api.calls)
+        self.assertEqual(api.writes, [])
+
     def cli(self, *argv):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -191,7 +285,8 @@ class HelperTest(unittest.TestCase):
         code, res = self.cli("probe")
         self.assertEqual((code, res["type"], res["ok"], res["probe"]), (0, "result", True, True))
         for argv in ((), ("nope",), ("guest-unlock",), ("guest-unlock", "--pid", "x", "--build", "98745"),
-                     ("guest-unlock", "--pid", "1", "--build", "98745", "--rva-table", "0x1")):
+                     ("guest-unlock", "--pid", "1", "--build", "98745", "--rva-table", "0x1"),
+                     ("turn-interval", "--pid", "1", "--build", "98745", "--turn-ms", "125")):
             code, res = self.cli(*argv)
             self.assertEqual((code, res["ok"], res["code"]), (1, False, 1), argv)
         code, res = self.cli("guest-unlock", "--pid", "1", "--build", "11111")

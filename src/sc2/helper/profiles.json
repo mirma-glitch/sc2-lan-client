@@ -8,6 +8,11 @@
     "rvaPrimary": "0x03B6ECB0",
     "rvaAuthPrimary": "0x03B6ECBC",
     "rvaAuthShadow": "0x04056048",
-    "slot": 6
+    "slot": 6,
+    "rvaNetSession": "0x0572C890",
+    "rvaNetGame": "0x05686370",
+    "offTurnMs": "0x12608",
+    "offTurnFixed": "0x136B0",
+    "defaultTurnMs": 62
   }
 }

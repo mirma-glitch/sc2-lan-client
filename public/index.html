@@ -71,6 +71,7 @@
           <div id="match-status-banner" class="match-banner hidden">
             <span class="pulse-dot"></span>
             <span id="match-status-text">Ready</span>
+            <span id="match-turn-badge" class="mini-tag hidden"></span>
             <span id="match-unlock-badge" class="mini-tag syncing hidden">UNLOCK PENDING</span>
             <button id="btn-reapply-unlock" class="btn btn-secondary btn-xs hidden" title="Manually re-apply Guest native 3D input unlock">Re-apply Unlock</button>
             <button id="btn-match-copy-unlock-log" class="btn btn-ghost btn-xs" title="Copy data/guest-unlock.log to clipboard for troubleshooting">Copy Unlock Log</button>
@@ -275,6 +276,7 @@
                     <select id="room-hotkey-select" title="Active SC2 Hotkey Profile" style="padding:5px 8px;font-size:12px;"></select>
                   </div>
                   <div class="room-footer-actions">
+                    <span id="room-turn-badge" class="mini-tag hidden"></span>
                     <span id="room-launch-blocker" class="muted" style="font-size:12px;color:#fbbf24;margin-right:6px;"></span>
                     <button id="btn-toggle-ready" class="btn btn-secondary">Ready Up</button>
                     <button id="btn-launch-match" class="btn btn-primary btn-lg hidden">Launch Match</button>

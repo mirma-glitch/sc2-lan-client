@@ -8,6 +8,7 @@ const { EventEmitter } = require('events');
 const { SC2Client } = require('./sc2Client');
 const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile, applyObserverInterface } = require('./detector');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload } = require('./guestInputUnlock');
+const { DEFAULT_TURN_MS, startTurnInterval } = require('./turnInterval');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 const {
   buildBroadcastTelemetry,
@@ -214,6 +215,15 @@ function mapDifficultyString(diffStr) {
   return map[(diffStr || 'medium').toLowerCase()] || Difficulty.Medium;
 }
 
+/** The installed version a match will use: { name, build, exePath }. */
+function resolveSc2Version(sc2Root, wantedName) {
+  const versions = listBaseVersions(sc2Root);
+  if (!versions.length) {
+    throw new Error(`No SC2_x64.exe found under ${sc2Root}\\Versions`);
+  }
+  return (wantedName && versions.find((v) => v.name === wantedName)) || pickPreferredBaseVersion(versions) || versions[0];
+}
+
 /**
  * Manages launching SC2_x64.exe, connecting via s2clientprotocol,
  * creating/joining a LAN match, monitoring match completion, and saving replays.
@@ -241,19 +251,13 @@ class SC2MatchRunner extends EventEmitter {
     this.lastUnlockResult = null;
     this.running = false;
     this._endedEmitted = false;
+    this._stopRequested = false;
+    this._turnAbort = null; // AbortController of the running turn-interval helper
+    this._turnResult = null; // its result promise
   }
 
   _resolveExePath() {
-    const versions = listBaseVersions(this.sc2Root);
-    if (!versions.length) {
-      throw new Error(`No SC2_x64.exe found under ${this.sc2Root}\\Versions`);
-    }
-    if (this.config.sc2Version) {
-      const exact = versions.find((v) => v.name === this.config.sc2Version);
-      if (exact) return exact.exePath;
-    }
-    const preferred = pickPreferredBaseVersion(versions);
-    return (preferred || versions[0]).exePath;
+    return resolveSc2Version(this.sc2Root, this.config.sc2Version).exePath;
   }
 
   async launchMatch({
@@ -268,16 +272,18 @@ class SC2MatchRunner extends EventEmitter {
     disableFog = false,
     autoSaveReplay = true,
     observerInterfaceName = '',
+    turnMs = DEFAULT_TURN_MS,
   }) {
     if (this.running) {
       throw new Error('A StarCraft II match is already running.');
     }
+    if (this._endedEmitted) throw new Error('Launch was cancelled');
     this.running = true;
-    this._endedEmitted = false;
 
     const exePath = this._resolveExePath();
     const supportDir = getSupport64Dir(this.sc2Root);
     const wsPort = await findFreePort(5000 + Math.floor(Math.random() * 200));
+    if (this._endedEmitted) throw new Error('Launch was cancelled');
 
     // Apply selected SC2 hotkey profile before launching SC2_x64.exe
     if (this.config.hotkeyProfile) {
@@ -352,6 +358,8 @@ class SC2MatchRunner extends EventEmitter {
       phase: 'connected',
       message: `Connected to SC2 ${pingResp.ping?.gameVersion || ''} (Base ${baseBuild || '?'})`,
     });
+
+    if (turnMs !== DEFAULT_TURN_MS) await this._armTurnInterval(turnMs, baseBuild);
 
     const activeHumanSlots = slots.filter((s) => s.type === 'human' || s.type === 'observer');
     const isMultiplayer = activeHumanSlots.length > 1;
@@ -461,6 +469,9 @@ class SC2MatchRunner extends EventEmitter {
     const myPlayerId = joinResp.joinGame?.playerId || 1;
     this._activeIsGuest = Boolean(!isHost && isMultiplayer);
 
+    // Must finish before the Guest unlock: two helpers must never suspend the same SC2 at once.
+    if (this._turnResult) await this._confirmTurnInterval();
+
     // Unlock native 3D world-space mouse input on Guest multiplayer peers (players & observers)
     // using SHA-256 verification, NDJSON logging, and the post-JoinGame watchdog (+1s/+3s/+10s/+30s/10s for 3m).
     if (!isHost && isMultiplayer && this.config.guestNativeInput !== false && this.proc?.pid) {
@@ -496,6 +507,38 @@ class SC2MatchRunner extends EventEmitter {
   }
 
   /**
+   * Starts the turn-interval helper and waits until it watches this SC2, so that no session can
+   * exist before CreateGame/JoinGame is sent. Emits one `turn_result`, as early as it is known.
+   */
+  async _armTurnInterval(turnMs, baseBuild) {
+    this.emit('status', { phase: 'connected', message: `Preparing ${turnMs} ms turns for this connection...` });
+    this._turnAbort = new AbortController();
+    const { armed, result } = startTurnInterval({ pid: this.proc?.pid, baseBuild, turnMs, signal: this._turnAbort.signal });
+    let reported = false;
+    const report = (res) => {
+      if (reported) return;
+      reported = true;
+      this.emit('turn_result', { ...res, cancelled: Boolean(!res.ok && this._stopRequested) });
+    };
+    this._turnResult = result.then((res) => { report(res); return res; });
+    this._failTurn = (error) => {
+      report({ ok: false, status: 'failed', turnMs: null, error });
+      return new Error(`Turn length was not applied: ${error}`);
+    };
+    if (await armed) return;
+    const res = await Promise.race([result, null]);
+    throw this._failTurn(res?.error || 'the helper did not start in time');
+  }
+
+  async _confirmTurnInterval() {
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 10000, null); });
+    const res = await Promise.race([this._turnResult, timeout]);
+    clearTimeout(timer);
+    if (!res?.ok) throw this._failTurn(res?.error || 'no confirmation after the match started');
+  }
+
+  /**
    * Manual Guest unlock re-application triggered from the in-game status bar
    * (`POST /api/match/reapply-unlock`). Logs to data/guest-unlock.log and emits `unlock_result`.
    */
@@ -503,6 +546,7 @@ class SC2MatchRunner extends EventEmitter {
     if (!this.running || this._endedEmitted || !this.proc?.pid) {
       throw new Error('No active SC2_x64.exe match process is running.');
     }
+    await this._turnResult; // never overlap two helpers on one SC2
     const raw = await unlockGuestNativeInput({
       pid: this.proc.pid,
       baseBuild: this._activeBaseBuild || 98745,
@@ -1392,7 +1436,23 @@ class SC2MatchRunner extends EventEmitter {
     }
   }
 
+  /** Ends this match at once, at any stage of the launch, without asking SC2 to quit first. */
+  async abortLaunch() {
+    this._stopRequested = true;
+    this._endedEmitted = true;
+    const proc = this.proc;
+    this._forceKillProc(proc);
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        proc.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    this._cleanup(true);
+  }
+
   async stop() {
+    this._stopRequested = true;
     this._endedEmitted = true;
     if (this.client && !this.client.closed) {
       try {
@@ -1411,6 +1471,10 @@ class SC2MatchRunner extends EventEmitter {
   }
 
   _cleanup(killProc = false) {
+    if (killProc && this.proc) this._forceKillProc(this.proc);
+    // Only once SC2 is gone or dying: killing the helper mid-write could leave a live SC2 suspended.
+    this._turnAbort?.abort();
+    this._turnAbort = null;
     if (this.unlockRetryTimer) {
       clearTimeout(this.unlockRetryTimer);
       this.unlockRetryTimer = null;
@@ -1443,9 +1507,6 @@ class SC2MatchRunner extends EventEmitter {
       this._forceKillProc(this._standbyProc);
       this._standbyProc = null;
     }
-    if (killProc && this.proc) {
-      this._forceKillProc(this.proc);
-    }
     this.proc = null;
     this.running = false;
   }
@@ -1453,6 +1514,7 @@ class SC2MatchRunner extends EventEmitter {
 
 module.exports = {
   SC2MatchRunner,
+  resolveSc2Version,
   LOOPS_PER_SEC,
   DEFAULT_GOTV_BUFFER_SECONDS,
   GOTV_BUFFER_OPTIONS,
