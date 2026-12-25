@@ -1,8 +1,8 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **plan only, nothing built.** Written 2026-12-25 from the local probes Gate 0A and 0A-2. Build `Base98745`.
+Status: **Phase 0 done, nothing built in `src/`.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
-Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** the same in every capture. **[open]** not tested; Phase 0 settles it. All evidence is from one PC, one map, matches of about 30 s, and the names `HostP`, `GuestP`, `ObsP`.
+Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
 ## 1. Goal and decisions
 
@@ -10,7 +10,7 @@ Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** the same in
 - The VO's Node process sends the players' turns to **any number of viewer SC2s**. Each one is fed by Node on the viewer's own PC and never connects to a player.
 - **Viewers must be in the lobby before launch.** Late arrivals wait for the next game: a late SC2 starts at loop 0, plays at 1x and never catches up.
 - **The delayed replay is removed**, not kept as a fallback.
-- **`src/sc2/helper/` stays unchanged for the core (Phases 1-3).** `observer_gate.py` already accepted one VO, and `observer_attach.py` already serves the viewers [proven]. A Lead Observer adds a second slot, which may need a small gate change (Phase 0). No new executables in either case, so nothing changes for Smart App Control.
+- **`src/sc2/helper/` stays unchanged for the core (Phases 1-3).** `observer_gate.py` already accepted one VO, and `observer_attach.py` already serves the viewers [proven]. A Lead Observer adds a second slot, and the unchanged gate accepts that too [proven]. No new executables in either case, so nothing changes for Smart App Control.
 - **Cloudflare carries signaling only.** Turn frames, maps and observer mods never go through it. A viewer without a direct path is `UNAVAILABLE`; there is no relay fallback.
 - **Maps and observer mods are sent only in LAN lobbies**, directly from the lobby host. In Global lobbies everyone must already have the same files.
 - **A running match sends nothing to Cloudflare** (2.2).
@@ -121,14 +121,14 @@ function frameLength(b) {
   const op = opcode(b);
   const fixed = { 0x00: 37, 0x01: 31, 0x02: 11, 0x03: 11, 0x04: 11, 0x05: 11, 0x06: 11, 0x0e: 17, 0x12: 15 }[op];
   let n = fixed;
-  if (op === 0x07) n = b.length > 46 ? 64 + b[46] : 0;
+  if (op === 0x07) n = b.length > 46 ? 64 + bitsAt(b, at(45, 3), 8) : 0; // name length: 8 bits at (45,3)
   else if (op === 0x0b) {
     if (b.length < 15) return 0;
     const h = turnHeader(b);
     if (h.relayed) n = 15 + h.length;
     else if (h.roster) n = b.length > 50 ? 71 + b[50] : 0;
     else n = 15 + h.length;
-  } else if (op === 0x09 || op === 0x0a) return -1; // the caller sizes these, see 3.3 and 3.5
+  } else if (op === 0x09 || op === 0x0a) return -1; // no exact formula for 09: scan for the next valid header, see 3.5
   if (n === undefined) throw new Error(`unknown opcode ${op}`);
   return n && b.length >= n ? n : 0;
 }
@@ -161,11 +161,11 @@ Counters are separate per link and per class.
 | `00` | session | 37 | Joiner's hello |
 | `01` | session | 31 | Host's reply |
 | `07` | session | 64 + name | Join request |
-| `09` | session | 950 + sum(59 + name) | Lobby. 1014 and 1079 bytes captured; the formula is **[open]** for other names |
-| `0a` | session | 73 for a 4-letter name | Host tells the Guest that a member joined. The VO never got one |
+| `09` | session | 950 + sum(59 + name), **sometimes 1 less** | Lobby. Size it by scanning, see 3.5 |
+| `0a` | session | 69 + name | Host tells earlier members that another one joined. The last to join never gets one; `LeadObs` does |
 | `02` | session | 11 | Acknowledges a session frame |
 | `05` / `06` | session | 11 | Keepalive request / reply, about every 20 s |
-| `12` | session | 15 | "I am leaving". Last turn: 16 bits at (12,4) |
+| `12` | session | 15 | "Member X is out after turn N". **X need not be the sender**, see below |
 | `0b` | turn | 15 + payload | Turn |
 | `03` | turn | 11 | Turn acknowledgement when no turn follows, for example while loading |
 | `0e` | load | 17 | Load progress; 6 bytes at offset 11 |
@@ -173,7 +173,18 @@ Counters are separate per link and per class.
 
 - **`02`, `03`, `04`:** sequence and acknowledgement are both "next number I expect from you" [captured].
 - **Reply to `05` (s, a):** `06` with sequence `a` and acknowledgement `s + 1` [proven].
-- **Reply to `12` (s, a):** `02` with both fields `s + 1` [captured]. Without one, SC2 keeps repeating `12`.
+- **Reply to `12` (s, a):** `02` with both fields `s + 1` [proven]. Without one, SC2 keeps repeating `12`.
+- **Reply to `09`, `0a` and `06`:** also `02` with both fields `s + 1` [proven].
+- **Session numbers:** every session frame except `02` uses one up, separately on each link. When passing a session frame on, give it the number of the link it goes out on.
+
+**Fields of `12`** [captured; passing it on to a viewer is proven]
+
+| Field | Start | Width | Values |
+|---|---|---|---|
+| Member, first copy | (10,3) | 5 | 1 = Host, 3 = Guest. Directly after the sender ID. **If it is zero, the receiver does not know who left** and shows "Waiting for players" |
+| Member number | (12,0) | 4 | 1 = Host, 2 = Guest |
+| Last turn N | (12,4) | 16 | |
+| Reason | (14,4) | 4 | 0 = left or surrendered, 12 = dropped by the others |
 - SC2 resends unacknowledged frames, so **drop duplicates by sequence number**.
 - TCP chunks can hold several frames or parts of one. Always reassemble.
 
@@ -210,11 +221,12 @@ Order: VO `00` -> Host `01` -> VO `07` -> Host `09`, then `0b` turns. The VO con
 | **Identity 2** | (18,3) | 32 | Any value |
 | IPv4 | (23,7) | 32 | `127.0.0.1` |
 | **Port** | (39,7) | 16 | In practice byte 40 = `port >> 7`, byte 41 = `port & 0x7f`. The Guest dials this port |
-| Name length, name | byte 46, byte 47 | | |
+| **Name length** | (45,3) | 8 | UTF-8 bytes, 32 was accepted. It looks like byte 46 only up to 7. An 8-letter name written the old way was ignored by Host |
+| Name | byte 47 | | |
 | 5 bytes after the name | | | `00` + 4 unknown bytes; any earlier capture's value works |
 | Role | 9 bytes after the name's end (8th byte from the frame's end) | 8 | `04` = observer, `00` = player |
 
-**Lobby `09`.** Store the bytes and pass them to viewers **unchanged**. To find its end, use the formula above, then confirm that a valid `0b` header with Host's sender ID follows. If not, refuse the VO for this launch rather than guess.
+**Lobby `09`.** Store the bytes and pass them to viewers **unchanged**. **Find its end by scanning**, not by the formula or by the TCP chunk: one optional byte was missing in 14 of 36 lobby frames with two or three members, and once a turn frame arrived in the same chunk. From byte 60 on, take the first place where a plain `0b` header follows: opcode `0b`, relayed flag 0, the 12 zero bits, and Host's sender ID. This sized every `09` in the probes. If none is found within 2 s, refuse the VO for this launch.
 
 **Roster entry.** Host announces a new member inside a `0b` frame with the roster flag set (call its turn `J`). The whole frame is 71 + name bytes [captured for 4 and 6 letters]:
 
@@ -222,7 +234,7 @@ Order: VO `00` -> Host `01` -> VO `07` -> Host `09`, then `0b` turns. The VO con
 |---|---|
 | **Identity 1** / **Identity 2** | (18,6) / (22,6), 32 bits each |
 | IPv4 / port | (28,2) / (44,2) |
-| Name length, name | byte 50, byte 51 |
+| Name length, name | byte 50 (whole byte, checked up to 32), byte 51 |
 
 **Use one fixed ASCII name, `Observer`, for the VO and for every viewer SC2.** Then no viewer-side length ever changes. The app's own UI shows real names.
 
@@ -231,21 +243,39 @@ Order: VO `00` -> Host `01` -> VO `07` -> Host `09`, then `0b` turns. The VO con
 1. After `09`, acknowledge with `02` (3, 3).
 2. Listen on the port named in `07`. The Guest dials it and sends turns at once; there is no hello on this link.
 3. When turn `J` and the Guest's connection are both there, send turn `J + 1` on both links with hash 0 and no payload.
-4. Turn `J + 2`: payload `00220100` (ready, lobby slot 2).
-5. Every later turn `n` (the blob turn is the one exception, below): when the first of Host's or Guest's turn `n` arrives, send turn `n` to **both**, with that frame's hash. The payload is empty except for these three, copied in the turn where they first appear:
-   - the **state blob**, which both players send in the same turn, 2 turns after Host's start command `02`. In the captures it starts `100eb82e`, is 1097 bytes long, and one member (not always a player) puts 5 bytes (`76` + 4) before it. The rule below gives the right bytes in 6 of 6 captures checked. **Do not hardcode the prefix or the length:** they were seen on one map with one set of names. Proposed rule **[open]**: in the first turn after `02` where both players send a payload, wait for both and send the part they share, which is the longest common ending. Waiting is safe, because neither player needs the VO's turn `n` to send its own;
+4. Turn `J + 2`: payload `00220100` (ready, lobby slot 2; `00230100` for slot 3).
+   **From `J + 3` until the state blob has been sent, wait for both players' turn `n`** before answering. Answering the first one can miss Host's `02` or the blob, and loading then hangs on both PCs (it happened in Phase 0). Neither player needs the VO's turn `n` to send its own.
+5. Every later turn `n`: when the first of Host's or Guest's turn `n` arrives, send turn `n` to **both**, with that frame's hash. The payload is empty except for these three, copied in the turn where they first appear:
+   - the **state blob** [proven]. In the first turn after Host's `02` where both players send a payload, send the part they share, which is their longest common ending. This was always 2 turns after `02`. It was the same 1097 bytes on 4 maps, with every set of names and all three turn lengths; one member may put 5 bytes (`76` + 4) before it. **Still do not hardcode it.** It came about 7 s after `02` here, because the map loads first, so allow 60 s before treating the VO as failed;
    - `04` (load finished);
-   - `100d` (match begins).
+   - `100d` (match begins). Players may send it in different turns, and other events can follow it in the same payload, so test the first two bytes. Send exactly `100d`, once. After a member leaves, everyone sends it again: copy that one too.
    **Copy nothing else.** Pause requests, chat, leave events and commands belong to their sender.
 6. **Load progress:** when either player sends a new `0e` value, send the same 6 bytes to both, each value once: `058200000006`, `...000f`, `...0104`, `...0409`, `...040f`, `...0505`, `...050c`, `...0603`. Copy what arrives rather than using this list. Answer every `0e` with `04`.
 7. Answer `03` with `03`, `05` with `06`, and `12` with `02`.
 
 Each player passes turn `n` only with the VO's turn `n`: when Node went silent, the game froze at once. **Do no slow synchronous work in this process during a match.**
 
-**The hash** covers game state, member identities and observers' own events. SC2 did not act on wrong values in 6-12 s tests. Always echo the real one, and treat it as opaque.
+**The hash** covers game state, member identities and observers' own events. SC2 did not act on wrong values in tests of up to about 25 s. Always echo the real one, and treat it as opaque.
 
-### 3.7 Camera events [captured]
-A camera move is a 6-byte payload in the Observer's own turn: `b1`, x, y (16-bit big-endian, 1/256 map units), `00`. In a raw capture it shows as **`0300b1...`, but `03 00` are the last two header bytes** (the length, 6). Search the parsed payload for `b1`, never the raw frame for `0300b1`. A Node-made move was accepted and saved in the replay as the Observer's [proven]. Zoom and rotation use longer forms that begin with `31`; their layout is **[open]**.
+### 3.7 Camera events [proven]
+A camera event is a payload in the Observer's own turn. Bit-packed like everything else, in this order:
+
+| Field | Width |
+|---|---|
+| Event type `0x31` | 7 |
+| Has target; if 1: x, y | 1; 16 + 16, 1/256 map units |
+| Has distance; if 1: distance | 1; 16, 1/256 units (default 34) |
+| Has pitch; if 1: pitch | 1; 16 |
+| Has yaw; if 1: yaw | 1; 16 (default about 1024) |
+| Has reason; if 1: reason | 1; 8 (width assumed, never seen) |
+| Follow | 1, always 0 |
+
+- Padded with zero bits to a whole byte. A plain move is the known `b1`, x, y, `00`. Zoom sends distance and pitch (6 bytes), rotation sends yaw (4 bytes), a full event is 12 bytes.
+- 399 of 399 different captured events parse and rebuild byte for byte (`probes/phase0/camera.js`).
+- Moves, zoom and rotation made up or resent by Node were followed by a viewer's SC2.
+- In a raw capture a move shows as `0300b1...`, but `03 00` are the last two header bytes (the length). Search the parsed payload, never the raw frame.
+
+**Native follow-camera [proven].** A viewer's SC2 lists `LeadObs (3)` under the two players. **Key `3` selects it and starts following; `C` (Player Camera) toggles following.** Do not press both: with following already on, `C` turns it off. Following starts at the last known position, so inject one move early.
 
 ### 3.8 Feeding one viewer [proven]
 
@@ -254,57 +284,63 @@ The viewer's Node imitates Host and Guest on `127.0.0.1`. The viewer SC2 starts 
 1. Repeat the `01` announce to the viewer's UDP port until it answers `02`. Then send `04` with byte 42 replaced by the feed's own TCP port.
 2. On its `00`: send Host's stored `01`. On its `07`: send `09`, Host's turn `J - 1`, any relayed frames, then the turn-`J` frame with **both identity fields replaced by the viewer's own** (3.5), and the 5 bytes after the name copied from its `07`.
 3. Dial the port from its `07` as the Guest, and send the Guest's stored turns `J - 1` and `J` (those that exist).
-4. From `J + 1`: send Host's and Guest's turn `n` when both are stored **and the viewer has sent turn `n - 1`**.
+4. From `J + 1`: send every member's turn `n` when all are stored **and the viewer has sent turn `n - 1`**. Read the viewer's turns from any of its links, because the Host link may be the one that closes.
 5. Answer its `0e` on each link with the same value and with `04`; answer `03`, `05` and `12` as above. Drop its turns: nothing goes back to the players.
 
-A viewer with its own identity never matches Host's hash, and that is harmless. With the VO using the viewer's identity and events, 215 of 215 turns matched, so the feed is exact.
+6. **A member leaves (`12`, reason 0):** the leaver still sends one more turn, `N + 1`, after its `12`. Pass on turn `N`, then the `12` with all its fields, then turn `N + 1`. Stop waiting for that member only from `N + 2`.
+7. **A member is dropped (`12`, reason 12):** close that member's link at the viewer once its stored turns are sent. When the survivor's `12` arrives, pass it on **from every member still there, `LeadObs` too**; without that, one viewer was still waiting 5 s later.
+
+After 6 or 7 the viewer shows SC2's own "VICTORY!" screen with the winner's name [proven for Host and Guest, leaving and crashing]. **Open for Phase 3B:** once both players are gone, `LeadObs` stops too, and in one crash test a "Waiting for players: LeadObs" box then covered that screen. `LeadObs` probably has to leave with its own `12`; its member values were not captured.
+
+**A viewer's delay only grows [measured].** Each hitch adds to it for good: slow loading 0.2-0.85 s, the first camera jump about 0.1-0.2 s, and 1.4 s in a run where the viewer's window was in the background. Sending up to 30 turns ahead did not win any of it back.
+
+A viewer with its own identity never matches Host's hash, and that is harmless. With the VO using the viewer's identity and events, 215 of 215 turns matched, and 344 of 344 with four members and injected camera events, so the feed is exact.
 
 ## 4. Edge cases
 
 | Case | Rule | Status |
 |---|---|---|
-| **Pause / resume** | The VO keeps answering turns while they arrive, and never copies the pause. If turns stop, it waits; it has no turn timer of its own | **Open:** what SC2 sends on pause was not captured |
-| **Player leaves or surrenders** | `12` names their last turn. Reply `02`, pass the frame on, then use only the other player's turns and hash. Feeds stop waiting for the player who left | A real Observer kept playing with the Guest after Host left [captured]; VO and viewer **open** |
-| **Player crashes (no `12`)** | Keep answering the survivor. Close the matching link at each viewer so its SC2 handles the drop itself | **Open** |
-| **Match end** | Keep the VO running until both player connections close, not at "match completed" | **Open** |
+| **Pause / resume** | Pause is `0f11` and resume `1011`, in the turn of whoever pressed the key; the other player may resume. **Turns keep coming at the normal rate** with equal hashes, and only the game loop stands still. The VO needs no special case: it answers as always and never copies these. `0f06` / `1006` appear when a player opens and closes the F10 menu; ignore them too | VO [proven], 3 pauses. A viewer showed the pause and went on |
+| **Player leaves or surrenders** | F10 surrender and the app's Stop look the same: a `12` with reason 0, no surrender command. Answer `02`, keep answering the other player with their hash, copy the new `100d`. SC2 then ends the match, and the winner's app sends its own `12` within about 0.6 s | [proven] both ways, viewers included |
+| **Player crashes (no `12`)** | The link closes and the survivor freezes: **4.5-6 s when Guest crashes, about 14 s when Host does**, then it sends a `12` naming the lost player. **Decided 2026-12-25: SC2's own timeout handles this. The VO never announces a drop itself**, because a short network problem must not end a match. It waits, and goes on when the survivor does. (Announcing at once cut the freeze to about 0.3 s in one run each; not used.) | Native timeout [proven] |
+| **Survivor missed the lost player's last turn** | The VO may hold a turn that the survivor never got. Use the N from the survivor's `12` for viewers | **Open**, not seen on loopback |
+| **Match end** | Keep the VO running until both player connections close, not at "match completed" | [proven] |
 | **Viewer crashes, quits or lags** | Its feed only. Never touches the VO | Killed twice, no stall [proven] |
 | **Viewer's direct path drops** | Punch again and continue from the last turn held; the host keeps the match in memory. After 30 s without a path: `ENDED`. Never moves to a relay | To build |
 | **Signaling connection drops during a match** | **It must not end the match.** Today the relay client does not reconnect: the guest leaves the lobby, and the lobby host stops that peer's tunnel. With no pings, an idle connection is more likely to be dropped, so fix this in the same change (4d) | To build |
 | **Lead Observer lags, crashes or leaves** | `LeadObs` keeps answering with empty turns. Players and other viewers notice only that the camera stops | To build |
-| **Names** | Players' names are free. Test 1, 12 and 32 characters, non-ASCII and clan tags. Never search a frame for a name | **Open** |
-| **Other maps, 100/150 ms turns** | No constant may depend on them, including the state blob's prefix and length | **Open** |
-| **VO fails before the start** | Nothing within 10 s: cancel, then relaunch without spectators and say why. The start gate would otherwise wait 180 s | To build |
+| **Names** | Players' names are free: 1, 12, 31 and 32 characters, clan tag, German, Korean and a star symbol all worked. Never search a frame for a name | [proven] |
+| **Other maps, 100/150 ms turns** | No constant may depend on them | 4 maps, 62/100/150 ms [proven] |
+| **VO fails before the start** | No first turn within 6 s of dialling Host, or no blob turn within 60 s of `02`: cancel, then relaunch without spectators and say why. The start gate would otherwise wait 180 s | To build |
 | **VO fails during a match** | Players stall about 15 s, then continue without an Observer | Known limit |
 | **Payloads over 511 bytes** | The length is 11 bits; only 0-73 and the 1097/1102-byte blob were seen | Test a mid-size payload |
 
 ## 5. Phases
 
-One PR each, in this order. Do not start 2 before Phase 0 has settled pause and leaving.
+One PR each, in this order.
 
-### Phase 0: close the open points (probe only, `probes/gate0a/`)
-Extend `run2sc.js`.
+### Phase 0: close the open points: DONE (2026-12-25)
+Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hung, on the `07` name length and on the blob rule, both corrected above. One lost the window focus and was repeated.
 
-**Match events.** Capture: pause and resume by each player; surrender by Host and by Guest; a killed player; names of 1, 12 and 32 characters and non-ASCII; a second map; 100 and 150 ms turns. Update sections 3 and 4.
+| Question | Answer |
+|---|---|
+| State blob on other maps and names | Shared-ending rule works; same bytes everywhere. New rule: wait for both players until it is out |
+| Do offsets move with the name length? | Not after the name, but the length field in `07` was described wrongly, and `09` has an optional byte (3.5) |
+| Pause, leaving, crash | Rules written in 3.3, 3.8 and 4 |
+| Two observer slots | **Yes.** Host accepts `LeadObs` (slot 2) and `Observer` (slot 3) |
+| Does `observer_gate.py` need a change? | **No.** `LeadObs` never sends ready, and the shipped gate started every one of these matches |
+| Native follow-camera | **Yes.** At 1 move per second the view glides to each target and rests; at 4 and 16 it moves without a break (filmed at 30 FPS). Zoom and rotation follow |
+| Effect on the players | Host and Guest hashes equal in every turn of every run. Longest gap between VO turns in normal play at 62 ms: 79-101 ms with `LeadObs`, 69-97 ms with one VO. When a player left: up to 155 ms and 134 ms. Viewer hash equal to Host in 344 of 344 turns when it used the VO's place |
 
-**State blob.** On the second map and with each set of names, record its first bytes, its length, the turn it is sent in and which player adds the 5 bytes. Then test the shared-ending rule in 3.6.
-
-**Two observer slots and follow-camera.** Needs 3 SC2s: Host, Guest and one viewer. Node joins as `LeadObs` (lobby slot 2, counted from 0), then as `Observer` (slot 3), whose place the viewer's SC2 takes. The viewer's feed imitates a third member, `LeadObs`. Answer in this order:
-1. Does Host accept two observers, and what do `09`, `0a` and the roster entry look like with four members? The slot 3 ready payload should be `00230100`.
-2. **Does `observer_gate.py` need a change?** As written it releases at three ready members and requires exactly one observer among them, so it refuses if both are ready.
-   - Try first, unchanged: `LeadObs` never sends its ready message. The gate looks only at ready members, so it should see two players and one observer. `Observer` sends ready only after `LeadObs` has joined.
-   - If that fails: test a copy in `probes/gate0a/` that expects a given number of observers and takes each out of the ready count (one more data byte). **Changing the shipped helper then needs the user's approval.**
-3. Can the viewer's SC2 follow `LeadObs` with its own controls, and which ones? Does the view follow injected moves smoothly at 1, 4 and 16 moves per second? Do zoom and rotation follow?
-4. Do Host, Guest and viewer keep playing, with equal hashes on Host and Guest?
-
-**Exit:** no **[open]** item left in 3.5 and 3.6; written rules for pause, leave and crash; a yes or no for Phase 3B with the gate answer. A no there does not hold up Phases 1-3.
+**Verdict: go for Phases 1-3 and for Phase 3B.** Left open: how `LeadObs` leaves at the match end (3.8), real PCs and real latency, two viewers at once, matches over a minute, payloads between 74 and 1096 bytes, and the last-turn mismatch in section 4.
 
 ### Phase 1: codec and fixtures
-- New `src/net/sc2Wire.js`: section 3.1 plus builders for `00`, `07`, acknowledgements and load frames, a stream splitter and the roster rewrite. Pure functions.
+- New `src/net/sc2Wire.js`: section 3.1, plus builders for `00`, `07`, `12`, acknowledgements and load frames, the camera event codec (3.7), a stream splitter that scans for the end of `09` and `0a`, and the roster rewrite. Pure functions.
 - New `test/fixtures/wire/`: short frame sets cut from the captures (test names and loopback addresses only). `probes/` is git-ignored, so copy what is needed.
-- New `test/sc2Wire.test.js`: every fixture parses and rebuilds byte for byte; random chunk splits; wrap at 16384 and 65536; every name length; unknown opcode refused. Add it to the list in `package.json`.
+- New `test/sc2Wire.test.js`: every fixture parses and rebuilds byte for byte; random chunk splits; wrap at 16384 and 65536; every name length from 1 to 32, above all 7, 8 and 9; `09` with and without the optional byte and with a turn glued on; `12` with all four fields; unknown opcode refused. Add it to the list in `package.json`.
 
 ### Phase 2: Virtual Observer
-- New `src/net/virtualObserver.js`: section 3.6, plus the match history. Name, slot and ready payload are parameters, so Phase 3B can run two. Test it against a fake Host and Guest in plain Node, with blobs of different prefixes and lengths.
+- New `src/net/virtualObserver.js`: section 3.6, plus the match history. A closed or silent player link never makes it send a `12` (section 4); a test must prove it. Name, slot and ready payload are parameters, so Phase 3B can run two. Test it against a fake Host and Guest in plain Node, with blobs of different prefixes and lengths, either player arriving first, `100d` in different turns, and a `12` that names the other player.
 - `sc2Tunnel.js`: option `extraTcp { bind, target }` for the second link, with its own connection-ID prefix (IDs today start with `h` or `g`), and a hook that copies the `04` offer.
 - `lobbyHost.js`: start the VO in `prepareLaunch()` when there are spectators; replace `_pickNativeObserver()`'s one-viewer rules. `launchPayload.native` still gives the Match Host `{ role: 'host', portConfig }`, so the unchanged gate runs.
 - `turnInterval.js`: the Observer no longer takes part in the RTT check. Only the players do.
@@ -318,17 +354,19 @@ Extend `run2sc.js`.
 - UDP packets carry a random per-viewer token sent through signaling. Send no turns to an address until it has returned the token.
 - Bounded send queue per viewer. A slow viewer falls behind or ends alone; it never holds up the VO or another viewer.
 - One PC with several games: the feed uses free ports, never 5678-5683.
+- **Delay:** measure it from the turn numbers and show it. Keep the viewer's window in front while it loads. Nothing catches up yet.
 - Viewer states: `WAITING`, `LIVE` (with seconds behind), `ENDED`, `UNAVAILABLE` with a reason. Joining during a match shows "Watching starts with the next game".
 - Tests: a relay socket never receives a frame; loss, reordering and duplicates; a blocked path gives `UNAVAILABLE` and the match still starts; an `ntfy.sh`-signaled lobby streams.
 **Exit:** 2 viewers at once (needs approval for 4 SC2s, or a second PC); killing either causes no stall; a 20-minute match crosses turn 16384; the relay sees no frames.
 
 ### Phase 3B: Lead Observer
-Only if Phase 0 proved two slots and following. Without it, Phase 4 goes ahead.
+Phase 0 proved two slots and following, with the shipped helper unchanged.
 - **Lobby:** the lobby host can mark one viewer as Main Observer. They need a working direct path. Nobody marked: one VO, as in Phase 3.
-- **Host:** run two VOs, `LeadObs` (joins first) and `Observer`. Both answer every turn at once. All `LeadObs` turns, with their exact payloads, go into every viewer's stream as a third member.
+- **Host:** run two VOs, `LeadObs` (joins first, **never sends ready**) and `Observer` (joins once `LeadObs` has sent its first turn, sends `00230100`). They need no link to each other. `LeadObs` listens on 5683 and `Observer` on another port, so the tunnel needs a third TCP link (2). Both answer every turn at once. All `LeadObs` turns, with their exact payloads, go into every viewer's stream as a third member.
 - **Main Observer's PC:** its feed takes camera events out of its own SC2's turns and sends them to the host over the same direct link. Only the newest matters, so they are not resent.
+- **Viewers:** tell them to press `3` to follow and `C` to stop or resume.
 - **Injection:** the host puts the newest camera event into the next `LeadObs` turn and sends that same payload to both players and all viewers. **`LeadObs` never waits for a camera event:** none ready means an empty turn, so a slow or missing Main Observer adds no delay.
-- **Safety:** these bytes enter the players' game, so accept only events that match the exact camera layout, from the marked viewer, at most one per turn. Drop everything else. This keeps a modified client from injecting commands or chat.
+- **Safety:** these bytes enter the players' game, so parse them with the layout in 3.7, rebuild them, and accept only what comes out the same, with no reason field and follow 0, from the marked viewer, at most one per turn. Drop everything else. This keeps a modified client from injecting commands or chat.
 - **Limit:** the Main Observer watches slightly behind the match, so the shared camera trails the action by that delay plus the trip to the host.
 **Exit:** a viewer follows the Main Observer; killing or freezing the Main Observer's app causes no turn gap above the Phase 3 baseline.
 
@@ -378,4 +416,6 @@ Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App C
 More than one Lead Observer, catch-up for late viewers, and a voluntary stream delay.
 
 ## 7. Reference
-Working probe code: `probes/gate0a/nodeobs.js` (`NodeObserver`, `ViewerFeed`), `run2sc.js` (modes `join`, `view`, `sync`, `late`, `swap`), `spec.py` and `spec3.py` (layout checks). It is git-ignored and local to this PC. **It is not production code:** it fixes the name lengths, copies the Guest's hello, and does not handle pause or leaving.
+Newest probe code, written from this plan: `probes/phase0/` with `wire.js`, `vo.js` (`VirtualObserver`, `ViewerFeed`), `camera.js`, `run.js` and `scripts.js`. It handles any name length, pause, leaving and crashes, but is not production code.
+
+Older: `probes/gate0a/nodeobs.js` (`NodeObserver`, `ViewerFeed`), `run2sc.js` (modes `join`, `view`, `sync`, `late`, `swap`), `spec.py` and `spec3.py` (layout checks). It is git-ignored and local to this PC. **It is not production code:** it fixes the name lengths, copies the Guest's hello, and does not handle pause or leaving.
