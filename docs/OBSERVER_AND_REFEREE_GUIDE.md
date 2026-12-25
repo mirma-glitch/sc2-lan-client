@@ -27,16 +27,16 @@ Their SC2 is not connected to the players. A [Virtual Observer](VIRTUAL_OBSERVER
 ### Who gets it
 - The match is the lobby host against one other human player, no earlier launch with an observer failed in this lobby, and both players run a compatible app version.
 - The helper works on the SC2 match host's PC and on the spectator's PC.
-- The spectator runs a compatible app version and has a direct connection to the **lobby host**: the lobby connection itself or, for someone who joined through the relay, direct UDP. Match data never goes through the relay. In the second case the two see each other's IP address; the lobby chat says so.
+- The spectator runs a compatible app version and has a connection to the **lobby host**: the lobby connection itself or, for someone who joined through the relay, UDP, directly or through a TURN relay. Match data never goes through the lobby relay. In the second case the two see each other's IP address; the lobby chat says so.
 
 The lobby shows one of these for each spectator, with the reason. There is no fallback view.
 
 | State | Meaning |
 |---|---|
-| `WAITING` | Getting ready: a second player, the map or the direct connection is still missing |
+| `WAITING` | Getting ready: a second player, the map or the connection to the lobby host is still missing |
 | `LIVE` | Can watch, or is watching |
 | `UNAVAILABLE` | Cannot watch this match. It does not block the launch |
-| `ENDED` | The view stopped: the direct connection was lost, SC2 failed, or the viewer closed it. It does not start again in the same match |
+| `ENDED` | The view stopped: the connection was lost, SC2 failed, or the viewer closed it. It does not start again in the same match |
 
 ### Delay
 - Viewers who are in the lobby before the launch are usually within about a second. The app shows the current number.

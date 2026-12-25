@@ -5,6 +5,8 @@ const net = require('net');
 const crypto = require('crypto');
 const dgram = require('dgram');
 const { discoverStunEndpoint } = require('./stun');
+const { connectTurn } = require('./turnClient');
+const { isPublicIpv4 } = require('./portMapper');
 
 const MAGIC_HELLO = Buffer.from('SC2H'); // 4B: Bidirectional UDP hole-punch hello
 const MAGIC_ACK = Buffer.from('SC2A');   // 4B: Bidirectional UDP hole-punch ACK
@@ -29,7 +31,24 @@ const RUDP_FAST_RETX_OUT_OF_ORDER = 2; // Fast retransmit after 2 higher SACKed 
 
 const BIN_TCP_DATA = 0x01; // Binary WS frame prefix for zero-Base64 TCP tunnel chunks
 const MAX_UDP_BUNDLE_BYTES = 1200; // Safe under PPPoE/VPN MTU (avoids IP fragmentation)
-const MAX_CANDIDATES = 8;
+const MAX_CANDIDATES = 8; // IPv4: this PC's LAN addresses and a port opened on its router
+const MAX_CANDIDATES_V6 = 6;
+
+const PUNCH_MS = 200;
+const FAN_AFTER_MS = 1800; // plain punching normally needs a few hundred ms
+const FAN_MS = 6000;
+const FAN_SOCKETS = 32;
+const FAN_PORTS_PER_TICK = 32;
+const FAN_KEEP_MS = 10000; // then the extra sockets that nothing used are closed
+const DIRECT_TIMEOUT_MS = 5000; // then TURN, if the lobby can get credentials
+const TURN_HOST_WAIT_MS = 3500; // one relay is enough, so the host leaves the first try to the guest
+const TURN_RENEW_MS = 5 * 60 * 1000; // before the credentials run out
+const TURN_RETRY_MS = 3000;
+const TURN_MAX_FAILURES = 5;
+const TURN_RETIRE_MS = 10000;
+const PATH_STALE_MS = 4000; // pings are answered every 2 s, so this path has stopped working
+
+const PATH_LABELS = { ipv4: 'Direct IPv4', ipv6: 'Direct IPv6', turn: 'Relayed (TURN)' };
 const EXTRA_CONNS = ['x', 'y']; // connection IDs of the extraTcp links; the main link's start with h or g
 const REDUNDANCY_DEPTH = 3; // Bundle current packet + up to 2 previous packets (instant loss recovery!)
 
@@ -53,9 +72,25 @@ function decodeBinaryTcpFrame(buf) {
   return { clientIndex, connId, data };
 }
 
+/** Global unicast without Teredo and documentation addresses. */
+function isPublicIpv6(ip) {
+  return net.isIPv6(String(ip)) && /^[23][0-9a-f]{3}:/i.test(ip) && !/^2001:(0{0,4}:|db8:)/i.test(ip);
+}
+
+const isPort = (n) => Number.isInteger(n) && n > 0 && n < 65536;
+
+/**
+ * Peers are { address, port, via, sock, turn }. `via` says which way out leads there: 'v4' (default;
+ * `sock` if it is not the main socket), 'v6', or 'turn' through our own relay `turn`.
+ */
+const samePeer = (a, b) => a.port === b.port && a.address === b.address
+  && (a.via || 'v4') === (b.via || 'v4') && a.sock === b.sock && a.turn === b.turn;
+
 /**
  * High-Performance SC2 Multiplayer Network Bridge:
- * 1. Direct Raw UDP with automatic NAT hole-punching (zero TCP head-of-line blocking).
+ * 1. Direct Raw UDP with automatic NAT hole-punching (zero TCP head-of-line blocking). IPv4 and IPv6
+ *    race; the first that works carries the match. In a relay lobby, a TURN relay takes over if
+ *    neither does (`getTurn`).
  * 2. Sliding-Window Redundant Packet Bundling (FEC): bundles the last 3 SC2 lockstep
  *    packets into each MTU-safe UDP datagram with sequence deduplication, so dropped
  *    internet packets recover in 15-45ms with ZERO retransmit stall.
@@ -83,6 +118,12 @@ class SC2Tunnel {
     extraTcp = null, // more TCP links, one or a list: { bind } listens here, { target } is where the peer's end leads
     onStream = null, // stream only: no SC2 on either side, just sendStream() to the peer's onStream(bytes)
     token = null, // Buffer that ends every UDP packet; packets without it are ignored. Both peers need the same
+    mapPort = null, // (port) => Promise<{ ip, port, release }|null>: opens a UDP port on this PC's router
+    getTurn = null, // () => Promise<credentials|{ error }>: asked only once a direct connection has failed
+    openTurn = connectTurn,
+    stun = discoverStunEndpoint,
+    directTimeoutMs = DIRECT_TIMEOUT_MS,
+    turnHostWaitMs = TURN_HOST_WAIT_MS,
   }) {
     this.role = role;
     this.sc2Role = sc2Role || role;
@@ -108,6 +149,22 @@ class SC2Tunnel {
     this.lastHeardAt = 0;
     this.failed = false;
 
+    Object.assign(this, { mapPort, getTurn, openTurn, stun, directTimeoutMs, turnHostWaitMs });
+    this.udpBlocked = false; // no STUN server answered
+    this.turn = null; // our own relay
+    this._oldTurns = []; // replaced; closed soon after
+    this.peerRelay = null; // the peer's
+    this._oldPeerRelays = new Set(); // "address:port"
+    this._ownCandidates = [];
+    this._mapping = null;
+    this._peerHeardAt = 0; // the current path
+    this._shownPath = null;
+    this._fan = null; // [{ sock, heardAt }] once plain punching has stalled
+    this._timers = new Set();
+    this._turnStarting = false;
+    this._turnFailures = 0;
+    this._abort = new AbortController();
+
     const srv = portConfig?.serverPorts;
     const cli = portConfig?.clientPorts[clientIndex] || portConfig?.clientPorts[0];
 
@@ -127,7 +184,8 @@ class SC2Tunnel {
 
     this.localUdp = null;
     this.wanUdp = null;
-    this.directUdpReady = false;
+    this.wanUdp6 = null;
+    this.directUdpReady = false; // a UDP path works: a direct one, or a TURN relay
     this.remoteUdpPeer = null;
     this.stunPeer = null;
     this.localStunEndpoint = null;
@@ -313,8 +371,13 @@ class SC2Tunnel {
   _sendWan(pkt, peer) {
     if (!this.wanUdp || !peer) return;
     const out = this.token ? Buffer.concat([pkt, this.token]) : pkt;
+    if (peer.via === 'turn') {
+      peer.turn.send(out, peer);
+      return;
+    }
+    const socket = peer.via === 'v6' ? this.wanUdp6 : (peer.sock || this.wanUdp);
     try {
-      this.wanUdp.send(out, 0, out.length, peer.port, peer.address);
+      socket?.send(out, 0, out.length, peer.port, peer.address);
     } catch { /* closing, or a transient send error */ }
   }
 
@@ -615,7 +678,7 @@ class SC2Tunnel {
    * lobby WebSocket otherwise. Pings go out at a fixed cadence without waiting for replies.
    * Resolves with one RTT per answered ping, or [] if fewer than half were answered.
    */
-  async measureRtt({ count = 12, intervalMs = 100, pathTimeoutMs = 6000, timeoutMs = 4000, graceMs = 1500 } = {}) {
+  async measureRtt({ count = 12, intervalMs = 100, pathTimeoutMs = this.getTurn ? 12000 : 6000, timeoutMs = 4000, graceMs = 1500 } = {}) {
     const pathDeadline = performance.now() + pathTimeoutMs;
     while (this.relayMode && !this.directUdpReady) {
       if (this.closed || this.failed || performance.now() > pathDeadline) return [];
@@ -668,7 +731,8 @@ class SC2Tunnel {
 
   _emitStats() {
     this.onStats({
-      mode: this.directUdpReady ? 'direct_udp_fec' : 'ws_fallback',
+      mode: this.pathKind === 'turn' ? 'turn_fec' : this.directUdpReady ? 'direct_udp_fec' : 'ws_fallback',
+      path: this.pathLabel,
       pingMs: this.pingMs,
       recoveredPackets: this.recoveredPackets,
     });
@@ -679,94 +743,7 @@ class SC2Tunnel {
       this.wanUdp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       this.wanUdp.on('error', () => {});
 
-      this.wanUdp.on('message', (packet, rinfo) => {
-        const msg = this._checkToken(packet);
-        if (this.closed || !msg || msg.length < 4) return;
-        this.lastHeardAt = Date.now();
-        const tag = msg.subarray(0, 4);
-
-        if (tag.equals(MAGIC_HELLO)) {
-          this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
-          const becameReady = !this.directUdpReady;
-          this.directUdpReady = true;
-          this._sendWan(MAGIC_ACK, rinfo);
-          if (becameReady) {
-            this._emitStats();
-            this._flushRudp();
-          }
-          return;
-        }
-
-        if (tag.equals(MAGIC_ACK)) {
-          this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
-          const becameReady = !this.directUdpReady;
-          this.directUdpReady = true;
-          if (becameReady) {
-            this._emitStats();
-            this._flushRudp();
-          }
-          return;
-        }
-
-        if (tag.equals(MAGIC_TCP)) {
-          this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
-          const becameReady = !this.directUdpReady;
-          this.directUdpReady = true;
-          if (becameReady) {
-            this._emitStats();
-            this._flushRudp();
-          }
-          this._handleRudpPacket(msg, rinfo);
-          return;
-        }
-
-        if (tag.equals(MAGIC_TCP_FEC)) {
-          this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
-          const becameReady = !this.directUdpReady;
-          this.directUdpReady = true;
-          if (becameReady) {
-            this._emitStats();
-            this._flushRudp();
-          }
-          this._handleRudpFecBundle(msg, rinfo);
-          return;
-        }
-
-        if (tag.equals(MAGIC_TACK)) {
-          this._handleRudpAck(msg);
-          return;
-        }
-
-        if (tag.equals(MAGIC_PING) && msg.length === 12) {
-          const pong = Buffer.allocUnsafe(12);
-          MAGIC_PONG.copy(pong, 0);
-          msg.copy(pong, 4, 4, 12);
-          this._sendWan(pong, rinfo);
-          return;
-        }
-
-        if (tag.equals(MAGIC_PONG) && msg.length === 12) {
-          const stamp = msg.readBigUInt64BE(4);
-          if (stamp & BURST_PING_FLAG) {
-            this._burst?.(Number(stamp ^ BURST_PING_FLAG));
-            return;
-          }
-          const sentMs = Number(stamp);
-          const rtt = Math.max(1, Date.now() - sentMs);
-          this.pingMs = this.pingMs === null ? rtt : Math.round(this.pingMs * 0.6 + rtt * 0.4);
-          this._emitStats();
-          return;
-        }
-
-        if (tag.equals(MAGIC_REDUNDANT) && this.localUdp) {
-          this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
-          if (!this.directUdpReady) {
-            this.directUdpReady = true;
-            this._emitStats();
-          }
-          this._handleRedundantUdp(msg);
-        }
-      });
+      this.wanUdp.on('message', (packet, { address, port }) => this._receive(packet, { address, port, via: 'v4' }));
 
       if (this.role === 'host') {
         try {
@@ -788,17 +765,29 @@ class SC2Tunnel {
         });
       }
 
+      await this._startWanUdp6(); // unless this PC has no IPv6
+      if (this.closed || !this.wanUdp) return;
+
+      const { port } = this.wanUdp.address();
+      const port6 = this.wanUdp6?.address().port;
+      const own = Object.values(os.networkInterfaces()).flat().filter((a) => !a.internal);
       if (this.lanCandidates) {
-        const { port } = this.wanUdp.address();
-        const list = Object.values(os.networkInterfaces()).flat()
-          .filter((a) => a.family === 'IPv4' && !a.internal)
-          .map((a) => ({ ip: a.address, port }));
-        this.sendControl({ type: 'tunnel_candidates', list: list.slice(0, MAX_CANDIDATES) });
+        this._ownCandidates.push(...own.filter((a) => a.family === 'IPv4').slice(0, MAX_CANDIDATES - 1).map((a) => ({ ip: a.address, port })));
       }
+      if (port6) {
+        this._ownCandidates.push(...own.filter((a) => isPublicIpv6(a.address)).slice(0, MAX_CANDIDATES_V6).map((a) => ({ ip: a.address, port: port6 })));
+      }
+      if (this.lanCandidates || this._ownCandidates.length) this._sendCandidates();
+      if (this.mapPort) this._openRouterPort(port);
 
       // Discover our NAT-mapped external UDP endpoint via STUN and share with peer
-      discoverStunEndpoint(this.wanUdp).then((ep) => {
-        if (this.closed || !ep) return;
+      this.stun(this.wanUdp).catch(() => null).then((ep) => {
+        if (this.closed) return;
+        if (!ep) {
+          this.udpBlocked = true;
+          this._startTurn(); // no point in waiting any longer
+          return;
+        }
         this.localStunEndpoint = ep;
         this.sendControl({
           type: 'tunnel_stun',
@@ -806,35 +795,18 @@ class SC2Tunnel {
           ip: ep.ip,
           port: ep.port,
         });
-      }).catch(() => {});
+      });
 
-      // Bidirectional UDP hole-punching loop (punches both STUN peer and direct hostIp:wanUdpPort)
-      const sendPunch = () => {
-        if (this.closed || !this.wanUdp) return;
-        const targets = this.directUdpReady ? [] : [...this.candidates];
-        if (this.lanCandidates && this.directUdpReady && this.remoteUdpPeer) targets.push(this.remoteUdpPeer);
-        else if (this.stunPeer) targets.push(this.stunPeer);
-        if (this.role === 'guest' && this.remoteHostIp && this.wanUdpPort && !(this.lanCandidates && this.directUdpReady)) {
-          if (!this.stunPeer || this.stunPeer.address !== this.remoteHostIp || this.stunPeer.port !== this.wanUdpPort) {
-            targets.push({ address: this.remoteHostIp, port: this.wanUdpPort });
-          }
-        }
-        for (const t of targets) {
-          this._sendWan(MAGIC_HELLO, t);
-        }
-      };
-
-      sendPunch();
+      const startedAt = Date.now();
+      this._punch();
       let attempts = 0;
       this.punchTimer = setInterval(() => {
         attempts++;
-        if (!this.directUdpReady) {
-          sendPunch();
-        } else if (attempts % 15 === 0) {
-          // Keep NAT pinhole warm every ~3s
-          sendPunch();
-        }
-      }, 200);
+        // Once connected: keep NAT pinholes warm every ~3s
+        if (!this.directUdpReady || attempts % 15 === 0) this._punch();
+        if (!this.directUdpReady && !this.turn && Date.now() - startedAt >= FAN_AFTER_MS) this._punchFan();
+      }, PUNCH_MS);
+      if (this.getTurn) this._later(this.directTimeoutMs + (this.role === 'host' ? this.turnHostWaitMs : 0), () => this._startTurn());
 
       // RUDP retransmit timer for reliable TCP-over-UDP in relayMode (20ms tick for low-jitter adaptive RTO)
       if (this.relayMode) {
@@ -859,6 +831,315 @@ class SC2Tunnel {
         try { this.wanUdp.close(); } catch { /* ignore */ }
         this.wanUdp = null;
       }
+    }
+  }
+
+  _later(ms, fn) {
+    const timer = setTimeout(() => {
+      this._timers.delete(timer);
+      if (!this.closed) fn();
+    }, ms);
+    this._timers.add(timer);
+  }
+
+  /** The same port as for IPv4 if it is free, so that one firewall rule covers both. */
+  async _startWanUdp6() {
+    const bind = (port) => new Promise((resolve) => {
+      const socket = dgram.createSocket({ type: 'udp6', ipv6Only: true });
+      socket.once('error', () => {
+        try { socket.close(); } catch { /* closed already */ }
+        resolve(null);
+      });
+      socket.bind(port, '::', () => resolve(socket));
+    });
+    const { port } = this.wanUdp.address();
+    const socket = await bind(port) || await bind(0);
+    if (this.closed) {
+      socket?.close();
+      return;
+    }
+    this.wanUdp6 = socket;
+    socket?.on('error', () => {});
+    socket?.on('message', (packet, { address, port: from }) => this._receive(packet, { address, port: from, via: 'v6' }));
+  }
+
+  /** Always the whole list: it replaces the one before. Older app versions skip the IPv6 entries. */
+  _sendCandidates() {
+    this.sendControl({ type: 'tunnel_candidates', list: this._ownCandidates });
+  }
+
+  async _openRouterPort(port) {
+    const mapping = await this.mapPort(port).catch(() => null);
+    if (!mapping) return;
+    if (this.closed) {
+      mapping.release();
+      return;
+    }
+    this._mapping = mapping;
+    this._ownCandidates.unshift({ ip: mapping.ip, port: mapping.port });
+    this._sendCandidates();
+  }
+
+  // --- Paths ---
+
+  /** 'ipv4' | 'ipv6' | 'turn', or null while there is none. */
+  get pathKind() {
+    return this.directUdpReady && this.remoteUdpPeer ? this._kindOf(this.remoteUdpPeer) : null;
+  }
+
+  /** For the user; null while there is no connection at all. */
+  get pathLabel() {
+    const kind = this.pathKind;
+    if (kind) return PATH_LABELS[kind];
+    return this.relayMode || this.closed ? null : 'Lobby connection (TCP)';
+  }
+
+  /** The peer's relay looks like any IPv4 address; only the lobby messages tell. */
+  _kindOf(peer) {
+    if (peer.via === 'v6') return 'ipv6';
+    const id = `${peer.address}:${peer.port}`;
+    const relayed = peer.via === 'turn' || this._oldPeerRelays.has(id)
+      || (this.peerRelay && id === `${this.peerRelay.address}:${this.peerRelay.port}`);
+    return relayed ? 'turn' : 'ipv4';
+  }
+
+  /**
+   * A packet came from `from`. The first path that works stays, whichever others work too, until it
+   * goes silent. Exceptions: the peer's address changed, and a direct path replaces a relay as soon
+   * as it is proven in both directions (`confirmed`).
+   */
+  _heardOn(from, confirmed) {
+    const now = Date.now();
+    const current = this.directUdpReady ? this.remoteUdpPeer : null;
+    if (current && samePeer(current, from)) {
+      this._peerHeardAt = now;
+      return;
+    }
+    if (current && now - this._peerHeardAt <= PATH_STALE_MS) {
+      const relayedNow = this._kindOf(current) === 'turn';
+      const relayedThen = this._kindOf(from) === 'turn';
+      if (relayedNow && !relayedThen) {
+        if (!confirmed) {
+          this._sendWan(MAGIC_HELLO, from);
+          return;
+        }
+      } else if (relayedNow !== relayedThen || (current.via || 'v4') !== from.via || this._isRetired(from)) return;
+    }
+    this.remoteUdpPeer = from;
+    this._peerHeardAt = now;
+    const becameReady = !this.directUdpReady;
+    this.directUdpReady = true;
+    if (from.via === 'turn') from.turn.bind(from);
+    if (becameReady) this._later(FAN_KEEP_MS, () => this._closeFan());
+    if (this._shownPath !== this.pathKind) {
+      this._shownPath = this.pathKind;
+      console.log(`[SC2 LAN Client] Connection to the other PC: ${this.pathLabel}`);
+      this._emitStats();
+    }
+    if (becameReady) this._flushRudp();
+  }
+
+  /** A relay that has been replaced: what still arrives there counts, but nothing goes back to it. */
+  _isRetired(peer) {
+    return Boolean(peer.turn?.retired) || (peer.via !== 'turn' && this._oldPeerRelays.has(`${peer.address}:${peer.port}`));
+  }
+
+  _receive(packet, from) {
+    const msg = this._checkToken(packet);
+    if (this.closed || !msg || msg.length < 4) return;
+    this.lastHeardAt = Date.now();
+    if (this.remoteUdpPeer && samePeer(this.remoteUdpPeer, from)) this._peerHeardAt = this.lastHeardAt;
+    const tag = msg.subarray(0, 4);
+
+    if (tag.equals(MAGIC_HELLO)) {
+      this._sendWan(MAGIC_ACK, from);
+      this._heardOn(from, false);
+      return;
+    }
+
+    if (tag.equals(MAGIC_ACK)) {
+      this._heardOn(from, true);
+      return;
+    }
+
+    if (tag.equals(MAGIC_TCP)) {
+      this._heardOn(from, false);
+      this._handleRudpPacket(msg, from);
+      return;
+    }
+
+    if (tag.equals(MAGIC_TCP_FEC)) {
+      this._heardOn(from, false);
+      this._handleRudpFecBundle(msg, from);
+      return;
+    }
+
+    if (tag.equals(MAGIC_TACK)) {
+      this._handleRudpAck(msg);
+      return;
+    }
+
+    if (tag.equals(MAGIC_PING) && msg.length === 12) {
+      const pong = Buffer.allocUnsafe(12);
+      MAGIC_PONG.copy(pong, 0);
+      msg.copy(pong, 4, 4, 12);
+      this._sendWan(pong, from);
+      return;
+    }
+
+    if (tag.equals(MAGIC_PONG) && msg.length === 12) {
+      const stamp = msg.readBigUInt64BE(4);
+      if (stamp & BURST_PING_FLAG) {
+        this._burst?.(Number(stamp ^ BURST_PING_FLAG));
+        return;
+      }
+      const sentMs = Number(stamp);
+      const rtt = Math.max(1, Date.now() - sentMs);
+      this.pingMs = this.pingMs === null ? rtt : Math.round(this.pingMs * 0.6 + rtt * 0.4);
+      this._emitStats();
+      return;
+    }
+
+    if (tag.equals(MAGIC_REDUNDANT) && this.localUdp) {
+      this._heardOn(from, false);
+      this._handleRedundantUdp(msg);
+    }
+  }
+
+  /** Says hello wherever the peer could be. The peer does the same, which opens both NATs. */
+  _punch() {
+    if (this.closed || !this.wanUdp) return;
+    const current = this.directUdpReady ? this.remoteUdpPeer : null;
+    const targets = [];
+    if (this.lanCandidates && current) {
+      targets.push(current);
+      // Keeps the other family open as a spare; other IPv4 addresses could take over from a LAN address.
+      if (current.via === 'v6' && this.stunPeer) targets.push(this.stunPeer);
+      else if (current.via !== 'v6') targets.push(...this.candidates.filter((c) => c.via === 'v6'));
+      if (this.pathKind === 'turn') targets.push(...this.candidates.filter((c) => c.via !== 'v6'), this.stunPeer);
+    } else {
+      targets.push(...(current ? this.candidates.filter((c) => c.via === 'v6') : this.candidates), this.stunPeer);
+    }
+    if (this.role === 'guest' && this.remoteHostIp && this.wanUdpPort && !(this.lanCandidates && current)) {
+      if (!this.stunPeer || this.stunPeer.address !== this.remoteHostIp || this.stunPeer.port !== this.wanUdpPort) {
+        targets.push({ address: this.remoteHostIp, port: this.wanUdpPort });
+      }
+    }
+    if (this.pathKind === 'turn' || !current) targets.push(this.peerRelay);
+    for (const t of targets) if (t) this._sendWan(MAGIC_HELLO, t);
+    if (this.turn) this._helloThroughTurn(this.turn);
+  }
+
+  /**
+   * For a NAT that gives every destination another port: 32 more sockets try to reach the peer, and
+   * the main one opens the way for many of the ports the peer may show up with. A match needs only
+   * one hit. The ports next to the known one come first, because some NATs count up.
+   */
+  _punchFan() {
+    if (!this.stunPeer) return;
+    if (!this._fan) {
+      this._fan = Array.from({ length: FAN_SOCKETS }, () => {
+        const sock = dgram.createSocket('udp4');
+        const entry = { sock, heardAt: 0 };
+        sock.on('error', () => {});
+        sock.on('message', (packet, { address, port }) => {
+          if (this._checkToken(packet)) entry.heardAt = Date.now();
+          this._receive(packet, { address, port, via: 'v4', sock });
+        });
+        return entry;
+      });
+      this._fanUntil = Date.now() + FAN_MS;
+      this._fanNext = 0;
+    }
+    if (Date.now() > this._fanUntil) return;
+    const { address, port } = this.stunPeer;
+    for (const { sock } of this._fan) this._sendWan(MAGIC_HELLO, { address, port, sock });
+    for (let i = 0; i < FAN_PORTS_PER_TICK; i++) {
+      const step = this._fanNext++;
+      const near = step < 64 ? port + (step % 2 ? -1 : 1) * ((step >> 1) + 1) : 0;
+      this._sendWan(MAGIC_HELLO, { address, port: isPort(near) ? near : crypto.randomInt(1024, 65536) });
+    }
+  }
+
+  /** The peer may use another of the sockets than we do, so every one that still hears something stays. */
+  _closeFan() {
+    const now = Date.now();
+    this._fan = this._fan?.filter(({ sock, heardAt }) => {
+      if (sock === this.remoteUdpPeer?.sock || now - heardAt < FAN_KEEP_MS / 2) return true;
+      try { sock.close(); } catch { /* closed already */ }
+      return false;
+    }) ?? null;
+  }
+
+  // --- TURN: the last resort ---
+
+  /**
+   * Gets a relayed address and tells the peer. One relay is enough for both, unless the peer's
+   * network blocks UDP; then the peer gets one too and the two relays talk to each other.
+   * `replace`: although a path works or worked, because its relay ends or has ended.
+   */
+  async _startTurn({ replace = false } = {}) {
+    const needed = () => !this.closed && (replace || !this.directUdpReady);
+    if (!this.getTurn || this._turnStarting || (this.turn && !replace) || !needed()) return;
+    this._turnStarting = true;
+    let turn = null;
+    try {
+      const credentials = await this.getTurn();
+      if (!needed()) return;
+      if (!credentials?.username) throw new Error(credentials?.error || 'no credentials');
+      turn = await this.openTurn({ ...credentials, udpBlocked: this.udpBlocked, signal: this._abort.signal });
+      if (!needed()) {
+        turn.close();
+        return;
+      }
+      this._useTurn(turn, credentials.expiresAt);
+    } catch (err) {
+      if (this.closed) return;
+      this._turnFailures += 1;
+      console.warn(`[SC2 LAN Client] No TURN relay: ${err.message}`);
+      if (this._turnFailures < TURN_MAX_FAILURES) {
+        this._later(replace ? 4 * TURN_RETRY_MS : TURN_RETRY_MS, () => this._startTurn({ replace }));
+      }
+    } finally {
+      this._turnStarting = false;
+    }
+  }
+
+  _useTurn(turn, expiresAt) {
+    const old = this.turn;
+    this.turn = turn;
+    this._turnFailures = 0;
+    turn.on('message', (packet, { address, port }) => this._receive(packet, { address, port, via: 'turn', turn }));
+    turn.on('close', (err) => {
+      if (this.closed || this.turn !== turn) return;
+      console.warn(`[SC2 LAN Client] TURN relay lost: ${err.message}`);
+      this.turn = null;
+      const inUse = this.remoteUdpPeer?.turn === turn;
+      this._later(TURN_RETRY_MS / 3, () => this._startTurn({ replace: inUse }));
+    });
+    if (old) {
+      old.retired = true;
+      this._oldTurns.push(old);
+      this._later(TURN_RETIRE_MS, () => old.close());
+    }
+    // A relay does not outlive its credentials, so a long match moves to a new one in time.
+    this._later(Math.max(1000, expiresAt - Date.now() - TURN_RENEW_MS), () => {
+      if (this.turn === turn && this.pathKind === 'turn') this._startTurn({ replace: true });
+    });
+    this.sendControl({ type: 'tunnel_relay', clientIndex: this.clientIndex, ip: turn.relayed.address, port: turn.relayed.port });
+    for (const ms of [0, 500, 1500]) this._later(ms, () => this._helloThroughTurn(turn)); // the peer opens its NAT meanwhile
+  }
+
+  /** To the peer's public addresses and its relay. The server lets a peer in only once it is permitted. */
+  _helloThroughTurn(turn) {
+    const { address: current, via } = this.remoteUdpPeer || {};
+    const targets = [
+      this.stunPeer, this.peerRelay, ...this.candidates.filter((c) => c.via === 'v4' && isPublicIpv4(c.address)),
+      this.role === 'guest' && isPublicIpv4(this.remoteHostIp) ? { address: this.remoteHostIp, port: this.wanUdpPort } : null,
+      current && via === 'turn' ? this.remoteUdpPeer : null, // may have shown up with another port
+    ].filter(Boolean);
+    for (const { address, port } of targets) {
+      turn.permit(address).then((ok) => { if (ok && !this.closed) this._sendWan(MAGIC_HELLO, { address, port, via: 'turn', turn }); });
     }
   }
 
@@ -894,7 +1175,9 @@ class SC2Tunnel {
     if (this.closed || !msg) return;
 
     if (msg.type === 'tunnel_stun' && msg.ip && msg.port) {
-      this.stunPeer = { address: String(msg.ip), port: parseInt(msg.port, 10) };
+      const port = parseInt(msg.port, 10);
+      if (!net.isIPv4(String(msg.ip)) || !isPort(port)) return;
+      this.stunPeer = { address: String(msg.ip), port };
       if (!this.directUdpReady && this.wanUdp) {
         this._sendWan(MAGIC_HELLO, this.stunPeer);
       }
@@ -902,10 +1185,22 @@ class SC2Tunnel {
     }
 
     if (msg.type === 'tunnel_candidates' && Array.isArray(msg.list)) {
-      this.candidates = msg.list
-        .filter((c) => net.isIPv4(String(c?.ip)) && Number.isInteger(c.port) && c.port > 0 && c.port < 65536)
-        .slice(0, MAX_CANDIDATES)
-        .map((c) => ({ address: c.ip, port: c.port }));
+      const list = msg.list.filter((c) => isPort(c?.port));
+      const v4 = list.filter((c) => net.isIPv4(String(c.ip))).slice(0, MAX_CANDIDATES);
+      const v6 = list.filter((c) => isPublicIpv6(c.ip)).slice(0, MAX_CANDIDATES_V6);
+      this.candidates = [
+        ...v4.map((c) => ({ address: String(c.ip), port: c.port, via: 'v4' })),
+        ...v6.map((c) => ({ address: String(c.ip), port: c.port, via: 'v6' })),
+      ];
+      return;
+    }
+
+    if (msg.type === 'tunnel_relay') {
+      if (!net.isIPv4(String(msg.ip)) || !isPort(msg.port)) return;
+      if (this.peerRelay) this._oldPeerRelays.add(`${this.peerRelay.address}:${this.peerRelay.port}`);
+      this.peerRelay = { address: String(msg.ip), port: msg.port };
+      this._oldPeerRelays.delete(`${msg.ip}:${msg.port}`);
+      if (!this.directUdpReady || this.pathKind === 'turn') this._punch(); // lets the relay in through our NAT
       return;
     }
 
@@ -945,6 +1240,16 @@ class SC2Tunnel {
   stop() {
     this.closed = true;
     this.directUdpReady = false;
+    for (const timer of this._timers) clearTimeout(timer);
+    this._timers.clear();
+    this._abort.abort();
+    for (const turn of [this.turn, ...this._oldTurns]) turn?.close();
+    this._mapping?.release();
+    this._mapping = null;
+    for (const { sock } of this._fan || []) {
+      try { sock.close(); } catch { /* closed already */ }
+    }
+    this._fan = null;
     if (this.rudpTimer) {
       clearInterval(this.rudpTimer);
       this.rudpTimer = null;
@@ -979,11 +1284,17 @@ class SC2Tunnel {
       try { this.wanUdp.close(); } catch { /* ignore */ }
       this.wanUdp = null;
     }
+    if (this.wanUdp6) {
+      try { this.wanUdp6.close(); } catch { /* ignore */ }
+      this.wanUdp6 = null;
+    }
   }
 }
 
 module.exports = {
   SC2Tunnel,
+  PATH_LABELS,
+  isPublicIpv6,
   encodeBinaryTcpFrame,
   decodeBinaryTcpFrame,
   RUDP_WINDOW,

@@ -72,10 +72,12 @@
           <div id="match-status-banner" class="match-banner hidden">
             <span class="pulse-dot"></span>
             <span id="match-status-text">Ready</span>
+            <span id="match-path-badge" class="mini-tag hidden"></span>
             <span id="match-turn-badge" class="mini-tag hidden"></span>
             <span id="match-unlock-badge" class="mini-tag syncing hidden">UNLOCK PENDING</span>
             <button id="btn-reapply-unlock" class="btn btn-secondary btn-xs hidden" title="Manually re-apply Guest native 3D input unlock">Re-apply Unlock</button>
             <button id="btn-match-copy-unlock-log" class="btn btn-ghost btn-xs" title="Copy data/guest-unlock.log to clipboard for troubleshooting">Copy Unlock Log</button>
+            <button id="btn-match-copy-debug-bundle" class="btn btn-ghost btn-xs" title="Copy versions, connection type and recent logs to the clipboard. Nothing is sent">Copy Debug Bundle</button>
             <button id="btn-stop-sc2" class="btn btn-danger btn-xs">Stop SC2</button>
           </div>
         </div>
@@ -201,6 +203,7 @@
                   </div>
                   <div class="room-header-actions">
                     <button id="btn-copy-unlock-log" class="btn btn-ghost btn-sm" title="Copy data/guest-unlock.log to clipboard">Copy Unlock Log</button>
+                    <button id="btn-copy-debug-bundle" class="btn btn-ghost btn-sm" title="Copy versions, connection type and recent logs to the clipboard. Nothing is sent">Copy Debug Bundle</button>
                     <button id="btn-copy-addr" class="btn btn-ghost btn-sm">Copy Join Address</button>
                     <button id="btn-leave-room" class="btn btn-danger btn-sm">Leave Lobby</button>
                   </div>

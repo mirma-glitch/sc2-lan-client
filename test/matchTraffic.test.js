@@ -447,3 +447,29 @@ test('a guest lost during the launch itself stops it after 10 s', async (t) => {
   await pass(t, 2000);
   assert.equal(lobby.peers.has(bob.guestPeerId), false);
 });
+
+test('in a relayed match both PCs and a viewer can get TURN credentials from the Worker, each its own', async (t) => {
+  const s = await setup(t);
+  const { worker, bob, cara, lobby } = s;
+  await launch(t, s);
+  const before = worker.messages.length;
+  const getters = {
+    host: lobby.tunnels.get(bob.guestPeerId).getTurn,
+    [bob.guestWs.clientId]: bob.guestTunnel.getTurn,
+    [cara.guestWs.clientId]: cara.liveViewer.path._tunnel.getTurn,
+  };
+  const answers = Promise.all(Object.values(getters).map((get) => get()));
+  assert.deepEqual(worker.messages.slice(before), Array(3).fill({ type: 'request_turn_credentials' }));
+  for (const ws of worker.sockets) {
+    if (ws.room) worker.deliver(ws, { type: 'turn_credentials', to: ws.id, ttl: 3600, iceServers: [{ urls: ['turn:t.test'], username: `for ${ws.id}`, credential: 'c' }] });
+  }
+  await pass(t, 200);
+  assert.deepEqual((await answers).map((c) => c.username), Object.keys(getters).map((id) => `for ${id}`));
+
+  bob.guestTunnel.onStats({ mode: 'turn_fec', path: 'Relayed (TURN)', pingMs: 80, recoveredPackets: 0 });
+  assert.equal(bob.connectionPath, 'Relayed (TURN)');
+  assert.ok(bob.ui.some((m) => m.type === 'connection_path' && m.connectionPath === 'Relayed (TURN)'));
+  lobby.tunnels.get(bob.guestPeerId).onStats({ mode: 'turn_fec', path: 'Relayed (TURN)', pingMs: 80, recoveredPackets: 0 });
+  assert.equal(lobby._findPeerEntry(bob.guestPeerId).entry.connectionPath, 'Relayed (TURN)');
+  assert.ok(lobby.chat.some((c) => /goes through a TURN relay/.test(c.text)));
+});

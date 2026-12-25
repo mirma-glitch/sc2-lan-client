@@ -96,6 +96,7 @@ class LobbyHost extends EventEmitter {
     hostHelperStatus = null,
     relayUrl = '',
     lanOnly = false,
+    mapPort = null, // see SC2Tunnel
   }) {
     super();
     this.id = crypto.randomBytes(6).toString('hex');
@@ -137,6 +138,7 @@ class LobbyHost extends EventEmitter {
     this.relayUrl = String(relayUrl || '').trim();
     this.lanOnly = Boolean(lanOnly); // no relay room, so the lobby is reachable by direct connection only
     this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
+    this.mapPort = mapPort;
     this.turn = null; // TurnCoordinator of the current launch
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
     this.virtual = null; // the Virtual Observer of the current launch, see _prepareVirtualObserver()
@@ -593,6 +595,7 @@ class LobbyHost extends EventEmitter {
         slot.ready = false;
         slot.mapSynced = false;
         slot.pingMs = null;
+        slot.connectionPath = null;
         slot.helperState = 'probing';
         slot.guestUnlockBlocked = false;
         slot.lastUnlockResult = null;
@@ -1259,7 +1262,7 @@ class LobbyHost extends EventEmitter {
     if (peer.nativeObserver !== NATIVE_OBSERVER_PROTOCOL || peer.viewerStream !== VIEWER_STREAM_PROTOCOL) return 'older app version';
     if (this.virtual?.lead && peer.leadObserver !== LEAD_OBSERVER_PROTOCOL) return 'older app version';
     if (spec.helperState !== 'ok') return 'the memory helper is not available on their PC';
-    if (this._viewerPaths.get(spec.peerId)?.state === 'blocked') return 'no direct connection to the lobby host';
+    if (this._viewerPaths.get(spec.peerId)?.state === 'blocked') return 'no connection to the lobby host, neither direct nor through a TURN relay';
     return null;
   }
 
@@ -1270,7 +1273,7 @@ class LobbyHost extends EventEmitter {
       const wrong = ['missing', 'different'].includes(this.peers.get(spec.peerId)?.files[kind]);
       return wrong ? `needs the host's version of ${(kind === 'map' ? this.map : this.observerInterface).fileName}` : 'getting the map';
     }
-    return this._viewerPaths.get(spec.peerId)?.state === 'checking' ? 'testing the direct connection' : null;
+    return this._viewerPaths.get(spec.peerId)?.state === 'checking' ? 'testing the connection to the lobby host' : null;
   }
 
   _setView(spec, mode, reason = null) {
@@ -1478,15 +1481,33 @@ class LobbyHost extends EventEmitter {
     }
   }
 
+  /** What a tunnel to a guest who came through the relay may use besides plain hole punching. */
+  _tunnelNetwork(isRelay) {
+    return {
+      mapPort: this.mapPort,
+      getTurn: isRelay && this.relayHost.isCloudflare ? () => this.relayHost.getTurnCredentials() : null,
+    };
+  }
+
+  /** Shows how someone is connected to this PC: 'Direct IPv4', 'Direct IPv6' or 'Relayed (TURN)'. */
+  _setConnectionPath(peerId, label) {
+    const entry = this._findPeerEntry(peerId)?.entry;
+    if (!entry || !label || entry.connectionPath === label) return;
+    entry.connectionPath = label;
+    this._broadcastQuietly();
+  }
+
   _openViewerPath(peerId, peer) {
     const token = crypto.randomBytes(TOKEN_BYTES);
     if (!this._viewerPaths.has(peerId)) {
-      this._addSystemChat(`Live view for ${peer.name}: the match goes to them directly from the lobby host, so these two can see each other's IP address.`);
+      this._addSystemChat(`Live view for ${peer.name}: the match goes to them from the lobby host's PC, so these two can see each other's IP address.`);
     }
     peer.ws.send({ type: 'observer_path', token: token.toString('hex') });
     this._viewerPaths.set(peerId, new DirectPath({
       role: 'host',
       token,
+      network: this._tunnelNetwork(true),
+      onPath: (label) => this._setConnectionPath(peerId, label),
       signal: (m) => peer.ws.send({ type: 'observer_signal', m }),
       onBytes: (bytes) => { // one message each, because they are small
         const camera = decodeCameraMessage(bytes);
@@ -1494,7 +1515,7 @@ class LobbyHost extends EventEmitter {
       },
       onChange: (state) => {
         const viewer = this._viewers.get(peerId);
-        if (state === 'blocked' && viewer) this._viewerLeft(peerId, { failed: true, reason: 'the direct connection was lost' });
+        if (state === 'blocked' && viewer) this._viewerLeft(peerId, { failed: true, reason: 'the connection to the lobby host was lost' });
         this._syncViewers();
         this._broadcastState();
       },
@@ -1642,6 +1663,7 @@ class LobbyHost extends EventEmitter {
     this.turn?.cancel('A new launch started');
     this._stopAllViewers('A new match is starting');
     this.stopTunnels();
+    for (const s of this.slots) s.connectionPath = null;
 
     // Decoupled SC2 Match-Host assignment (respects SAC blocks AND Player 1 slot placement)
     this._logPlayerHelperStates('prepareLaunch');
@@ -1742,16 +1764,22 @@ class LobbyHost extends EventEmitter {
           clientIndex: idx,
           wanUdpPort,
           relayMode: isRelay,
+          lanCandidates: isRelay, // both may be behind the same router
+          ...this._tunnelNetwork(isRelay),
           sendControl: (m) => peer.ws.send(m),
           sendBinary: isRelay ? null : (buf) => peer.ws.send(buf),
           extraTcp: virtual?.tunnelOptions.extraTcp,
           onTcpData: virtual?.tunnelOptions.onTcpData,
           [lobbyHostSc2Role === 'host' ? 'onLocalUdp' : 'onRemoteUdp']: virtual?.tunnelOptions.onHostUdp,
           onStats: (stats) => {
-            if (stats.mode === 'direct_udp_fec' && !announcedDirect) {
+            if (['direct_udp_fec', 'turn_fec'].includes(stats.mode) && !announcedDirect) {
               announcedDirect = true;
-              this._addSystemChat(`Direct UDP + Packet-Loss Recovery active with ${peer.name}!`);
+              const direct = `Direct UDP + Packet-Loss Recovery active with ${peer.name}!`;
+              this._addSystemChat(stats.mode === 'turn_fec'
+                ? `No direct connection with ${peer.name} is possible, so the match goes through a TURN relay.`
+                : direct + (stats.path ? ` (${stats.path})` : ''));
             }
+            this._setConnectionPath(peerId, stats.path);
             const found = this._findPeerEntry(peerId);
             if (found) this._updatePing(found.entry, stats.pingMs);
             this.emit('tunnel_stats', { peerId, peerName: peer.name, ...stats });

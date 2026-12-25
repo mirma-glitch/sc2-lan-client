@@ -2,6 +2,7 @@
 
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { SimpleWSServer } = require('./net/wsServer');
 const { LanDiscovery } = require('./net/discovery');
@@ -9,11 +10,13 @@ const { DirectoryClient } = require('./net/directoryClient');
 const { GlobalRelay } = require('./net/globalRelay');
 const { RelayLobbyClient, RELAY_RESUME_PROTOCOL } = require('./net/relayLobby');
 const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
+const { PortMapper } = require('./net/portMapper');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
 const { ConfigStore } = require('./store/config');
+const { buildDebugBundle } = require('./debugBundle');
 const { AppWindow, profileDirFor } = require('./appWindow');
 const {
   detectSC2Root,
@@ -45,6 +48,7 @@ const {
 } = require('./sc2/turnInterval');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
+const { version: APP_VERSION } = require('../package.json');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const UI_PORT = parseInt(process.env.SC2LAN_PORT || '7777', 10);
 
@@ -111,6 +115,9 @@ class LocalAppDaemon {
     this.uiWs = new SimpleWSServer();
     this.httpServer = null;
     this.upnpState = null; // { service, mapped }
+    this.portMapper = null; // in Global lobbies: opens the tunnels' UDP ports on this PC's router
+    this.connectionPath = null; // how the current match or live view is connected, see SC2Tunnel.pathLabel
+    this._lastPath = null; // { label, at }, for the debug bundle
 
     // Active lobby state (either hosting OR joined as guest)
     this.role = null; // 'host' | 'guest' | null
@@ -277,6 +284,7 @@ class LocalAppDaemon {
       activeIsSc2Guest: this.activeIsSc2Guest,
       globalPublishStatus: this.globalPublishStatus,
       liveView: this.liveView,
+      connectionPath: this.connectionPath,
     };
   }
 
@@ -331,6 +339,56 @@ class LocalAppDaemon {
 
   _broadcastUi(payload) {
     this.uiWs.broadcast(payload);
+  }
+
+  _setConnectionPath(label) {
+    if (this.connectionPath === label) return;
+    this.connectionPath = label;
+    if (label) this._lastPath = { label, at: new Date().toISOString() };
+    this._broadcastUi({ type: 'connection_path', connectionPath: label });
+  }
+
+  /** The in-game line for one tunnel's stats. */
+  _showTunnelStats({ path: label, pingMs, recoveredPackets }) {
+    if (label) this._setConnectionPath(label);
+    if (this.matchStatus.phase !== 'in_game') return;
+    const pingTxt = pingMs != null ? `${pingMs}ms` : 'measuring...';
+    const recTxt = recoveredPackets > 0 ? ` • ${recoveredPackets} lost pkt recovered` : '';
+    this._setMatchStatus('in_game', `In-Game • ${label || 'Direct UDP'} (${pingTxt}${recTxt})`);
+  }
+
+  _debugBundle() {
+    const config = this.configStore.get();
+    let sc2 = 'not found';
+    try {
+      const { build, exePath } = resolveSc2Version(config.sc2Root || detectSC2Root(), config.sc2Version);
+      sc2 = `Base${build} (${exePath})`;
+    } catch { /* not installed */ }
+    const helper = this.guestHelperStatus;
+    const tunnels = this.lobbyHost ? [...this.lobbyHost.tunnels.values()] : [this.guestTunnel].filter(Boolean);
+    const viewers = this.lobbyHost ? [...this.lobbyHost._viewerPaths.values()] : [this.liveViewer.path].filter(Boolean);
+    const now = [
+      ...tunnels.map((t) => t.pathLabel || 'connecting'),
+      ...viewers.map((p) => `live view: ${p.state === 'ok' ? p.label : p.state}`),
+    ].join(', ');
+    const last = this._lastPath ? `${this._lastPath.label} at ${this._lastPath.at}` : 'none since the app started';
+    const lobbyLink = this.role === 'guest' ? (this.guestWs?.isRelay ? ', joined through the relay' : ', joined directly') : '';
+    return buildDebugBundle({
+      facts: [
+        ['Created', new Date().toISOString()],
+        ['App version', APP_VERSION],
+        ['Node.js / Windows', `${process.version} / ${os.release()}`],
+        ['SC2 build', sc2],
+        ['Smart App Control', helper.sacState],
+        ['Memory helper', `${helper.helperState}${helper.error ? ` (${helper.error})` : ''}`],
+        ['Role', `${this.role || 'not in a lobby'}${lobbyLink}`],
+        ['Connection', now || 'not connected'],
+        ['Last connection', last],
+        ['Match status', `${this.matchStatus.phase}: ${this.matchStatus.message}`],
+      ],
+      dataDir: path.join(PROJECT_ROOT, 'data'),
+      unlockLogPath: DEFAULT_UNLOCK_LOG_PATH,
+    });
   }
 
   _setMatchStatus(phase, message, extra = {}) {
@@ -658,6 +716,11 @@ class LocalAppDaemon {
         });
       }
 
+      if (req.method === 'GET' && pathname === '/api/debug-bundle') {
+        if (!isLocalUiRequest(req)) return this._sendJson(res, 403, { error: 'Only the app itself can read this.' });
+        return this._sendJson(res, 200, { ok: true, content: this._debugBundle() });
+      }
+
       return this._sendJson(res, 404, { error: 'Unknown API endpoint' });
     } catch (err) {
       return this._sendJson(res, 400, { error: err.message || String(err) });
@@ -717,6 +780,7 @@ class LocalAppDaemon {
       hostHelperStatus: this.guestHelperStatus,
       relayUrl: config.relayUrl || '',
       lanOnly: mode !== 'public',
+      mapPort: mode === 'public' ? (port) => this._mapHostPort(port) : null,
     });
 
     await host.start();
@@ -727,19 +791,14 @@ class LocalAppDaemon {
       this._syncMatchTraffic();
       this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
     });
-    host.on('tunnel_stats', (st) => {
-      if (this.matchStatus.phase === 'in_game') {
-        const pingTxt = st.pingMs != null ? `${st.pingMs}ms` : 'measuring...';
-        const recTxt = st.recoveredPackets > 0 ? ` • ${st.recoveredPackets} lost pkt recovered` : '';
-        this._setMatchStatus('in_game', `In-Game • Direct UDP+FEC (${pingTxt}${recTxt})`);
-      }
-    });
+    host.on('tunnel_stats', (st) => this._showTunnelStats(st));
 
     this._advertiseLobby(host, { mode, localIp, region: config.region || 'Global' });
     this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
 
     // Automatically forward ports on the host's router via UPnP when hosting globally
     if (mode === 'public' && localIp && localIp !== '127.0.0.1') {
+      this._openPortMapper(localIp);
       autoForwardPorts({
         localIp,
         lobbyPort: host.port,
@@ -759,6 +818,17 @@ class LocalAppDaemon {
         })
         .catch(() => {});
     }
+  }
+
+  _openPortMapper(localIp) {
+    this.portMapper = new PortMapper({ localIp });
+    this.portMapper.warmUp();
+  }
+
+  /** The lobby's own port forwarding may cover this one already; the guest knows that address. */
+  async _mapHostPort(port) {
+    if (this.upnpState?.mapped.some((m) => m.protocol === 'UDP' && m.port === port)) return null;
+    return this.portMapper?.map(port) ?? null;
   }
 
   /** LAN-only lobbies are announced by UDP broadcast alone: nothing about them leaves the local network. */
@@ -953,6 +1023,7 @@ class LocalAppDaemon {
           this._setGuestLobbyState(ws, msg.state);
           this.guestPingMs = null;
           this._startGuestLobbyPing(ws);
+          if (!msg.state.lanOnly && config.preferredIp && config.preferredIp !== '127.0.0.1') this._openPortMapper(config.preferredIp);
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           this._syncGuestFiles();
           resolve();
@@ -997,6 +1068,7 @@ class LocalAppDaemon {
         } else if (msg.type === 'launch_prepare') {
           this.liveViewer.leave('A new match is starting');
           this._stopGuestTunnels();
+          this._setConnectionPath(null);
           this._guestTurn = { launchId: msg.launchId, prepareMsg: null, turnMs: DEFAULT_TURN_MS, aborted: false, native: null };
           this._setMatchStatus('preparing', `Host is launching ${msg.map.name}...`);
           // Pre-warm Direct UDP hole-punching while Host creates the game!
@@ -1278,6 +1350,9 @@ class LocalAppDaemon {
       cleanup.push(removeForwardedPorts(service, mapped));
     }
     this._stopGuestTunnels();
+    if (this.portMapper) cleanup.push(this.portMapper.close());
+    this.portMapper = null;
+    this._setConnectionPath(null);
     if (this.guestWs) {
       try { this.guestWs.close(); } catch { /* ignore */ }
       this.guestWs = null;
@@ -1382,6 +1457,7 @@ class LocalAppDaemon {
     if (!sc2Root) throw new Error('StarCraft II installation not found.');
 
     const launchPayload = this.lobbyHost.prepareLaunch();
+    this._setConnectionPath(null);
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
     this.activeIsSc2Guest = Boolean(launchPayload.swapSc2Host);
@@ -1582,6 +1658,15 @@ class LocalAppDaemon {
     this.guestPendingTunnelMsgs = [];
   }
 
+  /** What this PC's tunnels may use besides plain hole punching. */
+  _guestNetwork() {
+    const { guestWs: ws, portMapper } = this;
+    return {
+      mapPort: portMapper && ((port) => portMapper.map(port)),
+      getTurn: ws?.isRelay && ws.isCloudflare ? () => ws.getTurnCredentials() : null,
+    };
+  }
+
   async _ensureGuestTunnel(launchMsg) {
     if (this.guestTunnel && !this.guestTunnel.closed) {
       return this.guestTunnel;
@@ -1597,6 +1682,8 @@ class LocalAppDaemon {
       remoteHostIp: launchMsg.hostIp,
       wanUdpPort: launchMsg.wanUdpPort || 5685,
       relayMode: isRelay,
+      lanCandidates: isRelay, // both may be behind the same router
+      ...this._guestNetwork(),
       extraTcp: launchMsg.native?.extraTcp, // our SC2's link to the lobby host's Virtual Observer
       sendControl: (m) => {
         if (this.guestWs && this.guestWs.readyState === 1) {
@@ -1621,11 +1708,7 @@ class LocalAppDaemon {
             } catch { /* ignore */ }
           }
         }
-        if (this.matchStatus.phase === 'in_game') {
-          const pingTxt = st.pingMs != null ? `${st.pingMs}ms` : 'measuring...';
-          const recTxt = st.recoveredPackets > 0 ? ` • ${st.recoveredPackets} lost pkt recovered` : '';
-          this._setMatchStatus('in_game', `In-Game • Direct UDP+FEC (${pingTxt}${recTxt})`);
-        }
+        this._showTunnelStats(st);
       },
     });
     await this.guestTunnel.start();
@@ -1787,6 +1870,8 @@ class LocalAppDaemon {
         try { this.guestWs.send(JSON.stringify(msg)); } catch { /* the connection is closing */ }
       },
       onPing: (pingMs) => this._showOwnPing(pingMs),
+      onPath: (label) => this._setConnectionPath(label),
+      network: () => this._guestNetwork(),
       directLink: () => {
         const ws = this.guestWs;
         if (ws?.readyState !== 1 || ws.isRelay) return null;

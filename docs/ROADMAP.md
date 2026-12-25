@@ -8,7 +8,7 @@ Only work that is **not built yet**. What exists today is in the [README](../REA
 Everything since turn scaling was tested on one PC only.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
 - **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, a Caster whose camera another viewer follows, and the match end.
-- Also cover packet loss, a relay lobby whose hole punch fails, and a relay connection cut during a match.
+- Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
 
 ### 2. Turn pacing at 150 ms
 The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: check motion, speed and input delay by hand on two real PCs at 170-275 ms RTT. SC2 does not save the value when it closes (checked).
@@ -16,7 +16,7 @@ The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data
 ### 3. PR 4: clean-up
 The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
 - **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
-- **Phase 4:** deploy the Worker without file storage (4e, built), then let the client use its TURN credentials (4f). The replay, the three-SC2 code, file uploads and relay use during matches are already gone.
+- **Phase 4:** built. Left: an account-wide limit for TURN credentials in the Worker.
 
 ## Later
 
@@ -32,7 +32,6 @@ The Virtual Observer, the live view for all spectators and the shared Caster cam
 
 ### Connection quality
 - **LAN direct mode:** skip the tunnel when both PCs are on the same physical network.
-- **A way in when hole punching fails:** today a relay lobby then cannot start its match. Candidates are a UDP relay server or another lobby member as relay.
 - Other ideas and their caveats: [latency notes](LATENCY_OPTIMIZATION_NOTES.md#4-ideas-not-built).
 
 ### Maintenance

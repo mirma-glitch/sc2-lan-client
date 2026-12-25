@@ -414,7 +414,7 @@ test('LobbyHost: a spectator from the relay gets a direct path or UNAVAILABLE, n
   const of = (type) => sent.filter((m) => m.type === type);
   host._syncViewers();
   assert.match(of('observer_path')[0].token, /^[0-9a-f]{32}$/);
-  assert.deepEqual(host.getState().spectators[0].view, { mode: 'checking', reason: 'testing the direct connection' });
+  assert.deepEqual(host.getState().spectators[0].view, { mode: 'checking', reason: 'testing the connection to the lobby host' });
 
   // Still unknown at the launch: the players start anyway, and the viewer follows once it works.
   await admit(l);
@@ -425,7 +425,7 @@ test('LobbyHost: a spectator from the relay gets a direct path or UNAVAILABLE, n
   assert.deepEqual([view(host).mode, of('observer_launch').length], ['live', 1]);
   path._set('blocked');
   assert.deepEqual([view(host).mode, host.virtual.observer.stopped], ['closed', false], 'ENDED, and the match goes on');
-  assert.match(view(host).reason, /direct connection was lost/);
+  assert.match(view(host).reason, /connection to the lobby host was lost/);
   assert.equal(of('observer_stop').length, 1);
 
   // Back in the lobby it is tried again, with another token. Blocked then means no observer.
@@ -433,12 +433,12 @@ test('LobbyHost: a spectator from the relay gets a direct path or UNAVAILABLE, n
   assert.equal(of('observer_path').length, 2);
   assert.notEqual(of('observer_path')[1].token, of('observer_path')[0].token);
   host._viewerPaths.get(spec.peerId)._set('blocked');
-  const blocked = { mode: 'unavailable', reason: 'no direct connection to the lobby host' };
+  const blocked = { mode: 'unavailable', reason: 'no connection to the lobby host, neither direct nor through a TURN relay' };
   assert.deepEqual(host.getState().spectators[0].view, blocked, 'shown before the launch');
   await readyAgain(l);
   assert.equal(host.prepareLaunch().launchId.length > 0 && host.virtual, null);
   assert.deepEqual(view(host), blocked);
-  assert.equal(host.chat.filter((c) => /O cannot watch this match live: no direct connection/.test(c.text)).length, 1);
+  assert.equal(host.chat.filter((c) => /O cannot watch this match live: no connection to the lobby host/.test(c.text)).length, 1);
 });
 
 test('LobbyHost: a path that fails during the launch gives UNAVAILABLE, told once', async (t) => {
@@ -453,7 +453,7 @@ test('LobbyHost: a path that fails during the launch gives UNAVAILABLE, told onc
   assert.equal(view(host).mode, 'checking');
   host._viewerPaths.get(spec.peerId)._set('blocked');
   assert.equal((await admitted).native.role, 'host', 'the players start as agreed');
-  assert.deepEqual(view(host), { mode: 'unavailable', reason: 'no direct connection to the lobby host' });
+  assert.deepEqual(view(host), { mode: 'unavailable', reason: 'no connection to the lobby host, neither direct nor through a TURN relay' });
   assert.equal(host.chat.filter((c) => /cannot watch this match live/.test(c.text)).length, 1);
   assert.equal(sent.some((m) => m.type === 'observer_launch'), false);
 });

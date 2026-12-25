@@ -20,7 +20,7 @@ const NATIVE_OBSERVER_PROTOCOL = 2; // 2: the lobby host's Virtual Observer; 1 w
 
 const HELPER_TIMEOUT_MS = 200000; // backstop; the helpers give up by themselves after 190 s at most
 const ARM_TIMEOUT_MS = 15000;
-const RTT_WAIT_MS = 11000; // tunnel punch (6 s) + ping burst (4 s) + delivery
+const RTT_WAIT_MS = 18000; // connecting, with TURN as last resort (12 s) + ping burst (4 s) + delivery
 const ACCEPT_WAIT_MS = 5000;
 const PEER_VERIFY_WAIT_MS = 15000;
 const VIRTUAL_OBSERVER_VERIFY_WAIT_MS = 75000; // it reports once the map has loaded, and gives up by itself after 60 s

@@ -6,11 +6,11 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 
 ## Features
 
-- **1v1 over LAN or internet.** The app bridges the two SC2s through its own tunnel, with STUN and UDP hole punching, forward error correction and reliable TCP-over-UDP.
+- **1v1 over LAN or internet.** The app bridges the two SC2s through its own tunnel, with IPv4 and IPv6 hole punching, a TURN relay if no direct connection is possible, forward error correction and reliable TCP-over-UDP.
 - **Lobbies without port forwarding.** If a direct connection to the host fails, the lobby itself runs over a relay (a Cloudflare Worker, or `ntfy.sh` if no relay URL is set). See [What the relay does](#what-the-relay-does).
 - **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
 - **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay.
-- **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone without a direct connection to the lobby host cannot watch; the lobby shows `UNAVAILABLE` and the reason.
+- **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone who cannot be connected to the lobby host, directly or through TURN, cannot watch; the lobby shows `UNAVAILABLE` and the reason.
 - **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, map sync in LAN lobbies, chat, Ready gating, match history and saved replays.
 - **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.
 
@@ -21,7 +21,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 | Guest 3D input | Localhost match, Smart App Control (SAC) on and off | One external Guest had no 3D input in an earlier build; the fix is not confirmed on that PC |
 | Turn scaling | Localhost with simulated ping up to 250 ms, SAC on and off | Two real PCs; ping above 250 ms |
 | Live view | Localhost with three SC2s: joining, killing the viewer, following the Caster's camera, match end | Real PCs; two or more viewers at once; matches over a minute; a relay lobby |
-| Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the live view | The current version between real PCs |
+| Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the live view | The current version between real PCs; IPv6, router port mapping and the TURN fallback (tested on one PC against a fake server only) |
 
 ## Quick start
 
@@ -78,21 +78,30 @@ Extract zip files first; the app does not read maps inside a zip.
 
 ## What the relay does
 
-The relay carries **lobby messages only**. It never carries maps, observer mods or the game itself.
+The lobby relay carries **lobby messages only**. It never carries maps, observer mods or the game itself. If two PCs cannot reach each other directly, the game goes through a separate **TURN relay** (Cloudflare).
 
 | How the Guest joined the lobby | Path of the match traffic |
 |---|---|
 | Directly (LAN, VPN, forwarded port) | Direct UDP for SC2's UDP, with the lobby WebSocket as fallback; SC2's TCP goes over the lobby WebSocket |
-| Through the relay | Direct UDP only. **If hole punching fails, the match cannot connect** |
+| Through the relay | Direct UDP over IPv4 or IPv6, whichever connects first. If neither works within about 5 s: UDP through a TURN relay |
 
-**A running match sends nothing through the relay.** From launch until the lobby is waiting again:
+The app shows how a match or live view is connected:
+
+| Label | Meaning |
+|---|---|
+| `Direct IPv4`, `Direct IPv6` | PC to PC. Always tried first |
+| `Relayed (TURN)` | Through Cloudflare, with some extra delay. Works on networks that block UDP too, over TLS on port 443 or 5349. If a direct path opens later, the match moves to it |
+
+TURN needs a lobby that both joined through a Cloudflare relay with TURN set up, as the default one has. It is not available over `ntfy.sh`. The relay hands out a limited number of credentials: 2 per person in 10 minutes and 10 per lobby in an hour; the app reuses them.
+
+**A running match sends nothing through the lobby relay.** From launch until the lobby is waiting again:
 - The lobby is off the Global list. It returns after the match. LAN discovery is not affected.
-- Pings are measured over direct UDP on each PC. Someone who joined through the relay sees their own ping live; the other pings may be old.
+- Pings are measured over the match's own connection on each PC. Someone who joined through the relay sees their own ping live; the other pings may be old.
 - If the relay connection is lost, the match goes on and the app reconnects by itself. Someone who does not return is removed from the lobby about a minute after the match.
 
-Only events cause a message, such as a chat line, a spectator joining, or a lost connection coming back. Everyone needs a current app version for this.
+Only events cause a message, such as a chat line, a spectator joining, a lost connection coming back, or new TURN credentials after about 55 minutes on a TURN relay. Everyone needs a current app version for this.
 
-If hole punching fails, for example with a strict or symmetric NAT on both sides, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier. In a relay lobby, the live view needs direct UDP between the spectator and the lobby host.
+If you always get `Relayed (TURN)` and want lower ping, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier.
 
 ## Ports and Windows Firewall
 
@@ -101,7 +110,7 @@ If hole punching fails, for example with a strict or symmetric NAT on both sides
 | TCP 7777 | App UI, this PC only |
 | TCP 7780 | Lobby and file sync (the next free port if it is taken) |
 | UDP 41234 | LAN discovery |
-| TCP/UDP 5677-5695 | Match ports; UDP 5685-5687 carry the tunnels |
+| TCP/UDP 5677-5695 | Match ports; UDP 5685-5687 carry the tunnels, over IPv4 and IPv6 |
 
 If another PC cannot see or join your lobby, run these once in an **administrator** PowerShell:
 
@@ -134,10 +143,11 @@ There is no analytics or telemetry. The app does contact these services:
 | Relay in Settings (default: the project's Cloudflare Worker), or `ntfy.sh` | From app start | Lobby list; also lobby messages for relay lobbies |
 | `api.ipify.org`, then `ifconfig.me` | App start and IP refresh | Find your public IP |
 | `python.org` | First run | Portable Python |
-| Google and Cloudflare STUN servers | Match launch | Hole punching |
-| Your router (UPnP) | Hosting in Global mode | Open ports automatically |
+| Google and Cloudflare STUN servers | Match launch; joining a relay lobby as spectator | Hole punching |
+| Your router (UPnP, NAT-PMP) | Hosting or joining a Global lobby | Open ports automatically; closed again afterwards |
+| `turn.cloudflare.com` | Only if a direct connection fails in a relay lobby | Relays the match or live view |
 
-Hosting in Global mode **publishes your lobby to the relay, including your public IP address**. A lobby hosted in **LAN mode is never sent to the relay** or a directory server: it is announced only by UDP broadcast (port 41234) and can be joined only by direct connection. The app still reads the global lobby list in both modes, except while your lobby is in a match. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
+Hosting in Global mode **publishes your lobby to the relay, including your public IP address**. A lobby hosted in **LAN mode is never sent to the relay** or a directory server: it is announced only by UDP broadcast (port 41234) and can be joined only by direct connection. The app still reads the global lobby list in both modes, except while your lobby is in a match. The two players, and a spectator and the lobby host, learn each other's public IP addresses (IPv4 and IPv6); in a relay lobby also the addresses in the local network. Through TURN, Cloudflare sees the match traffic, which is not encrypted by the app. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
 
 ## Testing and troubleshooting
 
@@ -152,6 +162,8 @@ node scripts\unlock-diag.js
 ```
 
 Helper runs are logged to `data/guest-unlock.log` (not in git). The app's **Copy Unlock Log** button copies it.
+
+**Copy Debug Bundle**, next to it, copies everything needed for a bug report: app version, SC2 build, Smart App Control state, how you were connected, the last 200 lines of `data/server.log` and `data/server.prev.log`, and the last 40 Guest unlock entries. Nothing is sent; you paste it yourself. Your Windows user folder and public IP addresses are left out, but player names and local addresses can be in it.
 
 ## Documentation
 

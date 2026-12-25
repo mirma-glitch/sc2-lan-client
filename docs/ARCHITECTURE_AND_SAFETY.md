@@ -13,7 +13,8 @@ App `v2.2.1` | SC2 `Base98745` (`5.0.17.98745`) | Node.js 22+, Windows x64, zero
       |-- LanDiscovery       UDP 41234
       |-- GlobalRelay        public lobby list                  Cloudflare Worker or ntfy.sh
       |-- RelayLobby         lobby messages and files only      Cloudflare Worker or ntfy.sh
-      |-- SC2Tunnel          match traffic between two PCs      UDP 5685-5687
+      |-- SC2Tunnel          match traffic between two PCs      UDP 5685-5687, IPv4 and IPv6
+      |     '-- TurnClient   only if no direct path works       turn.cloudflare.com
       '-- SC2MatchRunner     starts SC2_x64.exe -listen 127.0.0.1
               |-- s2clientprotocol over a local WebSocket
               '-- memory helper: python.exe src/sc2/helper/main.py
@@ -27,13 +28,16 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 |---|---|
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
 | [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info` and, in LAN lobbies only, `/map` and `/interface` |
-| [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay; reconnects with the same ID |
+| [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay; reconnects with the same ID; asks the Worker for TURN credentials |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
-| [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
+| [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | IPv4 / IPv6 hole punching, choice of the path, TURN fallback, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
+| [src/net/turnClient.js](../src/net/turnClient.js) | TURN client (RFC 8656 subset): UDP or TLS to the server, relayed IPv4 UDP, permissions, channels, refresh |
+| [src/net/portMapper.js](../src/net/portMapper.js) | Opens a tunnel's UDP port on the router by NAT-PMP or UPnP, on the host's and the guests' PCs in Global lobbies |
+| [src/debugBundle.js](../src/debugBundle.js) | Text for **Copy Debug Bundle**: versions, state and log ends, without user name and public addresses |
 | [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC |
 | [src/net/sc2Wire.js](../src/net/sc2Wire.js) | Codec for SC2's own LAN frames |
 | [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers. A second one, `LeadObs`, carries the Caster's camera ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
-| [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, direct UDP path for relay lobbies |
+| [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, UDP path for relay lobbies |
 | [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players and `LeadObs` towards the viewer's SC2, on ports from 5740 up; reads the Caster's camera |
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
@@ -91,10 +95,29 @@ If either PC cannot confirm a scaled turn length or an observed start, `launch_a
 | Lobby connection | SC2 UDP | SC2 TCP (turn frames) |
 |---|---|---|
 | Direct | Direct UDP with FEC (`SC2R`); lobby WebSocket if UDP is blocked | Lobby WebSocket |
-| Relay | Direct UDP with FEC | Reliable TCP-over-UDP (`SC2T` / `SC2F` / `SC2K`) on the same direct UDP path |
-| Live viewer, from the lobby host | None | Match history over the lobby WebSocket, or over direct UDP (`SC2T`, with a random token on every packet) in a relay lobby |
+| Relay | UDP with FEC, direct or through TURN | Reliable TCP-over-UDP (`SC2T` / `SC2F` / `SC2K`) on the same UDP path |
+| Live viewer, from the lobby host | None | Match history over the lobby WebSocket, or over UDP, direct or through TURN (`SC2T`, with a random token on every packet), in a relay lobby |
 
-**The cloud relay never carries match traffic, maps or observer mods.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator's view is `UNAVAILABLE`.
+**The lobby relay (the Worker or `ntfy.sh`) never carries match traffic, maps or observer mods.** If neither a direct path nor TURN works in a relay lobby, the match cannot connect, and a spectator's view is `UNAVAILABLE`.
+
+### How two PCs connect
+
+Players' tunnels and viewers' paths work the same way (`sc2Tunnel.js`):
+
+1. **Direct, from the start.** Both PCs send hellos every 200 ms to all addresses they know of each other: STUN address, public IPv6 addresses, a port opened on the router (UPnP or NAT-PMP, both sides, Global lobbies only) and, in relay lobbies, LAN addresses. IPv4 and IPv6 race; the first path that answers is used. Packets carry sequence numbers, so one that arrives twice counts once.
+2. **After 1.8 s: punch fan,** for up to 6 s. 32 extra sockets say hello to the peer, and the main socket to 32 ports of the peer's address per round: first those next to the known one, then random ones. This helps when one side's NAT uses a new port for each destination. With random ports it is only a chance (roughly one in five for the whole fan, calculated), so TURN remains necessary.
+3. **After 5 s: TURN,** in relay lobbies on a Cloudflare Worker. If no STUN server answers, UDP counts as blocked and TURN starts at once. The guest goes first and one relay serves both; the host gets its own 3.5 s later if there is still no path, or if its own UDP is blocked. TLS on 443 and 5349 starts 1 s after UDP, or at once if UDP is blocked.
+
+| Rule | Detail |
+|---|---|
+| Direct is preferred | TURN credentials are never requested while a direct path works. On TURN, direct hellos go on every 3 s, and a direct path proven both ways takes over |
+| No flapping | A working path stays. Another family, or the relay, takes over only after 4 s of silence |
+| Credentials | `request_turn_credentials` on the room WebSocket, top level. An answer counts only if this PC asked, it is addressed to this PC and **it has no `from` field**; everything other members send has one. The username is opaque, at most 126 characters. Reused while 30 minutes are left, never logged |
+| Over an hour on TURN | A relay ends with its credentials, so 5 minutes before that the tunnel gets new ones and moves to a second relay |
+| Who gets in | The TURN server passes on only packets from IP addresses the client has permitted. Peers' addresses are IPv4 or global IPv6 literals; names are refused |
+| Label | `Direct IPv4`, `Direct IPv6` or `Relayed (TURN)`: status line, badge, player and spectator rows, debug bundle |
+
+New lobby message: `tunnel_relay { ip, port }`. IPv6 addresses are extra entries in `tunnel_candidates`, which older versions skip.
 
 ### Relay use during a match
 
@@ -102,10 +125,11 @@ From launch until the lobby waits again (`status` is not `waiting`):
 
 | What | Rule |
 |---|---|
-| Pings | Relayed guests send no `lobby_ping` and no `ping_report`. Both ends read the RTT from the UDP tunnel, or from the viewer's direct path. The host shows changes in its own UI and to direct guests, never through the relay |
+| Pings | Relayed guests send no `lobby_ping` and no `ping_report`. Both ends read the RTT from the UDP tunnel, or from the viewer's UDP path. The host shows changes in its own UI and to direct guests, never through the relay |
 | Global lists | The host's lobby is taken off and listed again afterwards (`_syncMatchTraffic` in `server.js`). Every PC in the lobby also stops polling a directory server and does not reopen a lost list connection. LAN discovery goes on |
 | Lost relay connection | Ends nothing. The guest reconnects with the same ID (after 1 s, then up to every 30 s) and sends `resume`; the host answers with the lobby state. Slot, tunnel and viewer path stay. Other messages wait on both sides |
 
+- One exception to the silence: a match on a TURN relay asks once for new credentials about every 55 minutes.
 - The Worker sends the same `bye` for a lost connection and for someone who leaves. So the app marks a real goodbye with `left: true`, and answers an unmarked one with a question (`resume_check` or `resume`), because it may be about an old connection.
 - After the match, a relayed guest who is silent for 60 s is removed, and a relayed guest leaves after 60 s without the host. A guest lost during the launch itself stops it after 10 s.
 - This starts with a lobby's first launch. Before it, a lost connection still means leaving at once. Guests with an older app version (no `relayResume` in `hello`) are always treated that way.
@@ -157,6 +181,8 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - The UI (7777), SC2's API and SC2's match ports are bound to `127.0.0.1`.
 - `POST /api/shutdown` (**Quit App**) accepts only loopback callers with a local `Host` and, if sent, the app's own `Origin`. It ends SC2, then the lobby, listings, port mappings and tunnels, each with a time limit, and exits.
 - The lobby server (TCP 7780) and the tunnel UDP ports accept connections from other PCs.
+- `GET /api/debug-bundle` answers only the app's own page or a local tool, like `/api/shutdown`. It reads local files and sends nothing.
+- The tunnel does not encrypt. On TURN, Cloudflare could read the match traffic.
 - File names from other PCs are reduced to their base name before saving.
 - The app never signs in to Battle.net or reads its credentials. SC2 itself was seen opening outside connections on ports 80 and 443 during tests; these were not investigated.
 - Contacted services are listed in the [README](../README.md#network-and-privacy).

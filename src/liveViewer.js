@@ -19,11 +19,13 @@ class LiveViewer {
    * @param {(launch: object) => Promise<{ mapFullPath: string, observerInterfacePath?: string }>} o.prepareFiles
    * @param {(view: object|null) => void} o.onView  { state: waiting|live|ended, behindMs, lead: null|'follow'|'steer' } or null
    * @param {(runner: object|null, message: string, failed: boolean) => void} o.onRunner  a view opened (runner) or closed
-   * @param {(pingMs: number) => void} [o.onPing]  measured on the direct path of a relay lobby
+   * @param {(pingMs: number) => void} [o.onPing]  measured on the UDP path of a relay lobby
+   * @param {(label: string) => void} [o.onPath]  how that path runs, see DirectPath
+   * @param {() => object} [o.network]  the DirectPath's `network`
    * @param {() => { send: Function, queued: Function }|null} o.directLink  the lobby connection, if it is not a relay
    */
-  constructor({ send, createRunner, prepareFiles, onView, onRunner, onPing = () => {}, directLink = () => null }) {
-    Object.assign(this, { send, createRunner, prepareFiles, onView, onRunner, onPing, directLink });
+  constructor({ send, createRunner, prepareFiles, onView, onRunner, onPing = () => {}, onPath = () => {}, network = () => ({}), directLink = () => null }) {
+    Object.assign(this, { send, createRunner, prepareFiles, onView, onRunner, onPing, onPath, network, directLink });
     this.session = null; // { id, feed, runner, lead, camera }
     this.path = null;
     this._socketReader = new StreamReader();
@@ -44,6 +46,8 @@ class LiveViewer {
       signal: (m) => this.send({ type: 'observer_signal', m }),
       onBytes: (bytes) => this._receive(reader, bytes),
       onPing: this.onPing,
+      onPath: this.onPath,
+      network: this.network(),
     });
   }
 

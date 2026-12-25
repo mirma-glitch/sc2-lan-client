@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3, 3B and 4a-4e built; the 4e Worker is not deployed yet. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: deploy 4e, then Phase 4f.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3, 3B and 4a-4f built; the 4e Worker is deployed (2026-12-25), 4f is not committed yet. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 5.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -11,9 +11,9 @@ Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in cap
 - **Viewers should be in the lobby before launch.** Late arrivals can watch too (changed in Phase 3; they first had to wait for the next game), but a late SC2 starts at loop 0, plays at 1x and never catches up.
 - **The delayed replay is removed** (Phase 4a), not kept as a fallback.
 - **`src/sc2/helper/` stays unchanged for the core (Phases 1-3).** `observer_gate.py` already accepted one VO, and `observer_attach.py` already serves the viewers [proven]. A Lead Observer adds a second slot, and the unchanged gate accepts that too [proven]. No new executables in either case, so nothing changes for Smart App Control.
-- **Cloudflare carries signaling only.** Turn frames, maps and observer mods never go through it. A viewer without a direct path is `UNAVAILABLE`; there is no relay fallback.
+- **The Worker carries signaling only.** Turn frames, maps and observer mods never go through it. **Changed in 4f:** if no direct path works, turn frames go through Cloudflare's TURN service, for players and viewers. A viewer with neither is `UNAVAILABLE`.
 - **Maps and observer mods are sent only in LAN lobbies**, directly from the lobby host. In Global lobbies everyone must already have the same files.
-- **A running match sends nothing to Cloudflare** (2.2).
+- **A running match sends nothing to the Worker** (2.2), except for new TURN credentials about every 55 minutes on a TURN relay.
 - **A Lead Observer is optional.** With one, the others can follow that person's camera in their own SC2 (Phase 3B).
 - A match without spectators uses today's path and never starts a VO.
 
@@ -44,13 +44,13 @@ The Match Guest dials the VO, not the reverse. (Guide §4 said the opposite unti
 | Viewer's lobby connection | Turn stream | Signaling |
 |---|---|---|
 | Direct to the lobby host (LAN, VPN or forwarded port) | The same lobby WebSocket. It is a direct TCP connection to the host | None needed |
-| Through a relay (Cloudflare or `ntfy.sh`) | **Punched UDP only**, with sequence numbers, acknowledgements and resends | About 5 JSON messages per viewer: STUN addresses, candidates, result |
+| Through a relay (Cloudflare or `ntfy.sh`) | **Punched UDP, or UDP through TURN if that fails (4f)**, with sequence numbers, acknowledgements and resends | About 5 JSON messages per viewer: STUN addresses, candidates, result; with TURN 3 more |
 
 - `peer.ws.isRelay` picks the row. **Code that sends frames must refuse a relay socket**, and a test must prove it.
 - `ntfy.sh` lobbies can stream too, because the stream no longer depends on the relay. Its message limits were not checked.
 - Reuse `SC2Tunnel`'s STUN, punching and resend code in a stream-only mode without local TCP or UDP listeners. Do not write a second reliable-UDP layer.
 - Punch when the viewer **joins the lobby**, so the result shows before launch. Keep the path open with the tunnel's own UDP pings, and check it again at launch.
-- No path: `UNAVAILABLE`, "Your network blocks a direct connection to the host, so live watching is not possible." It never blocks the launch. With no viewer left, launch without a VO.
+- No path, not even TURN: `UNAVAILABLE`, with the reason. It never blocks the launch. With no viewer left, launch without a VO.
 - Viewer and host learn each other's public IP address, as players do today. Tell viewers in the lobby.
 
 ### 2.2 Cloudflare budget
@@ -494,17 +494,26 @@ Only after Phase 3 passes. One commit per step.
 - App versions from before 4c can then no longer download maps through the relay.
 - The lobby list still writes rows while a lobby is waiting (2.2).
 
-**Built 2026-12-25, not deployed** (tests against a mock, plus a run in the local Workers runtime with a fake TURN API). Everything listed is done; `RelayRoomDO` now uses no storage and sets no alarms. `left: true` passes through unchanged, with a test.
+**Built and deployed 2026-12-25** (`a7df4b9`, version `147c66dd`, both TURN secrets set; tests against a mock, plus a run in the local Workers runtime with a fake TURN API). Everything listed is done; `RelayRoomDO` now uses no storage and sets no alarms. `left: true` passes through unchanged, with a test.
 
-Added by user request: **TURN credentials**, for Phase 4f. No client uses them yet.
+Added by user request: **TURN credentials**, used by Phase 4f.
 - A member sends `{ type: 'request_turn_credentials' }` on its room WebSocket, at the top level and not inside `batch`. Only that socket gets the answer: `turn_credentials { to, ttl: 3600, iceServers }` or `turn_unavailable { to, reason }`, with reason `disabled`, `no_host`, `rate_limited` or `error`. There is no HTTP route.
 - **The answers have no `from`.** Every message forwarded from another member has one, so 4f must reject a `turn_*` message with `from` as forged. Today's client ignores messages without `from`, so 4f must let these through.
 - Off when `TURN_DISABLED` is `true`, or when `TURN_KEY_ID` or `TURN_KEY_API_TOKEN` is missing. Credentials already given out stay valid for up to an hour.
 - Limits: 2 requests per peer ID in 10 minutes, 10 per room in an hour; failed API calls count. The host counts as a peer. A host must be connected.
 - Hibernation clears a Durable Object's memory after seconds of idling, so the counters are also kept in the WebSocket attachments (no rows).
-- **Not a cap for the whole account.** Rooms have no login: anyone can open new rooms, as host too, and each has its own 10 requests. The counters also start over once a room is empty. Decide on an account-wide limit before setting the TURN secrets.
+- **Not a cap for the whole account.** Rooms have no login: anyone can open new rooms, as host too, and each has its own 10 requests. The counters also start over once a room is empty. An account-wide limit is still open; `TURN_DISABLED` is the kill switch.
 
-**4f. Client use of TURN** (not specified yet). It would send turn frames through Cloudflare when hole punching fails. That reverses "no relay fallback" in sections 1 and 2.1, so update those rules, 2.2 and the README with it.
+**4f. Better direct connections, TURN as last resort, debug bundle**
+
+**Built 2026-12-25** (unit tests on one PC with a fake TURN server; no SC2 launched, not tried with the real Worker, Cloudflare's TURN, a real NAT or a real router). Rules: [architecture](ARCHITECTURE_AND_SAFETY.md#how-two-pcs-connect).
+- **Direct first:** IPv4 and IPv6 race; UPnP or NAT-PMP on both sides in Global lobbies; a punch fan of 32 sockets and 32 ports per round after 1.8 s. LAN addresses are now also offered between players in relay lobbies.
+- **TURN:** `src/net/turnClient.js`, over UDP or TLS. Plain TCP (3478, 80) is not used. Cloudflare relays IPv4 only and does not document its allocation lifetime, or whether two of its relays may talk to each other; the latter is needed only if **both** PCs block UDP.
+- One relay normally serves both PCs, so a match uses one of the room's 10 credentials an hour.
+- Cloudflare's price (read 2026-12-25): the first 1,000 GB a month are free, then $0.05 per GB sent to clients.
+- Launch agreement waits up to 18 s for a path and its RTT (was 11 s). It takes that long only if nothing connects.
+- **Mixed versions:** an older app ignores `tunnel_relay`. TURN can still work if the newer PC gets the relay and the older one's NAT lets it in; the older app then shows it as direct.
+- **Copy Debug Bundle:** `GET /api/debug-bundle`, local only.
 
 ### Phase 5: real PCs and docs
 Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide.

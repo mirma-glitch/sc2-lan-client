@@ -11,6 +11,9 @@ const ROOM_TOPIC_PREFIX = 'sc2lan_room_v1_';
 const RELAY_RESUME_PROTOCOL = 1;
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
+const TURN_REPLY_MS = 8000;
+const TURN_MIN_LEFT_MS = 30 * 60 * 1000; // credentials with less time left are not used for a new relay
+const MAX_TURN_USERNAME = 126; // Cloudflare's limit; nothing else about it is known
 
 function normalizeRelayUrl(url) {
   if (typeof url !== 'string') return '';
@@ -47,6 +50,63 @@ async function publishRoomMessage(topic, envelope, fetchImpl = null) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * One room connection's TURN credentials. The Worker hands out few, so they are reused while they
+ * last. Its answers have no `from`; everything another member sends has one, so such a message is
+ * a forgery and is ignored.
+ */
+class TurnCredentials {
+  /** @param {(msg: object) => boolean} send  to the Worker itself; false if there is no connection */
+  constructor(send) {
+    this._send = send;
+    this._cached = null;
+    this._pending = null; // { promise, finish }
+  }
+
+  /** @returns {Promise<{ iceServers: object[], username: string, credential: string, expiresAt: number }|{ error: string }>} */
+  get() {
+    if (this._cached && this._cached.expiresAt - Date.now() >= TURN_MIN_LEFT_MS) return Promise.resolve(this._cached);
+    if (this._pending) return this._pending.promise;
+    if (!this._send({ type: 'request_turn_credentials' })) return Promise.resolve({ error: 'no connection to the relay' });
+    const pending = {};
+    pending.promise = new Promise((resolve) => {
+      const timer = setTimeout(() => pending.finish({ error: 'the relay did not answer' }), TURN_REPLY_MS);
+      pending.finish = (result) => {
+        clearTimeout(timer);
+        this._pending = null;
+        resolve(result);
+      };
+    });
+    this._pending = pending;
+    return pending.promise;
+  }
+
+  /** @returns {boolean} whether the message was one of these, genuine or not */
+  handle(msg, myId) {
+    if (msg?.type !== 'turn_credentials' && msg?.type !== 'turn_unavailable') return false;
+    if ('from' in msg || msg.to !== myId || !this._pending) return true;
+    if (msg.type === 'turn_unavailable') {
+      this._pending.finish({ error: `the relay refused (${String(msg.reason).slice(0, 40)})` });
+      return true;
+    }
+    const isText = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
+    const server = Array.isArray(msg.iceServers)
+      && msg.iceServers.find((s) => isText(s?.username, MAX_TURN_USERNAME) && isText(s.credential, 512));
+    const ttl = Number(msg.ttl);
+    if (!server || !(ttl > 0)) {
+      this._pending.finish({ error: 'the relay sent unusable credentials' });
+      return true;
+    }
+    this._cached = {
+      iceServers: [server], username: server.username, credential: server.credential, expiresAt: Date.now() + ttl * 1000,
+    };
+    this._pending.finish(this._cached);
+    return true;
+  }
+
+  cancel() { this._pending?.finish({ error: 'the lobby was left' }); }
 }
 
 /**
@@ -148,7 +208,14 @@ class RelayLobbyHost extends EventEmitter {
     this.keepPeers = false; // set at the first launch: a guest whose connection is lost may come back
     this._wasOpen = false;
     this._pendingSends = [];
+    this._turn = new TurnCredentials((msg) => {
+      if (!this.isCloudflare || this.ws?.readyState !== 1) return false;
+      try { this.ws.send(JSON.stringify(msg)); } catch { return false; }
+      return true;
+    });
   }
+
+  getTurnCredentials() { return this._turn.get(); }
 
   start() {
     this.stopped = false;
@@ -213,6 +280,7 @@ class RelayLobbyHost extends EventEmitter {
         }
       }
 
+      if (this.isCloudflare && this._turn.handle(msg, 'host')) return;
       if (!msg || msg.to !== 'host' || !msg.from) return;
 
       const clientId = String(msg.from);
@@ -310,6 +378,7 @@ class RelayLobbyHost extends EventEmitter {
   close() {
     for (const peer of this.peers.values()) peer._flush(); // 'lobby_closed' is still waiting there
     this.stopped = true;
+    this._turn.cancel();
     this._pendingSends = [];
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -361,9 +430,16 @@ class RelayLobbyClient {
     this._listeners = new Map();
     this._outQueue = [];
     this._flushTimer = null;
+    this._turn = new TurnCredentials((msg) => {
+      if (!this.isCloudflare || this.closed || this.ws?.readyState !== 1) return false;
+      try { this.ws.send(JSON.stringify(msg)); } catch { return false; }
+      return true;
+    });
 
     this._connect();
   }
+
+  getTurnCredentials() { return this._turn.get(); }
 
   addEventListener(type, fn) {
     if (!this._listeners.has(type)) this._listeners.set(type, new Set());
@@ -423,6 +499,7 @@ class RelayLobbyClient {
         }
       }
 
+      if (this.isCloudflare && this._turn.handle(msg, this.clientId)) return;
       if (!msg || msg.from !== 'host' || msg.to !== this.clientId) return;
 
       if (msg.type === 'bye') {
@@ -520,6 +597,7 @@ class RelayLobbyClient {
     this._flush();
     this.closed = true;
     this.readyState = 3;
+    this._turn.cancel();
     clearTimeout(this._reconnectTimer);
     if (notifyHost) {
       this._sendEnvelope({

@@ -9,6 +9,7 @@ const state = {
   lastUnlockResult: null,
   activeIsSc2Guest: false,
   globalPublishStatus: null,
+  connectionPath: null, // 'Direct IPv4' | 'Direct IPv6' | 'Relayed (TURN)'
   liveView: null, // this PC watching live: { state, behindMs }
   activeView: 'lobbies',
   serverStopped: false,
@@ -102,6 +103,7 @@ function connectWs() {
       state.activeIsSc2Guest = Boolean(msg.activeIsSc2Guest);
       state.globalPublishStatus = msg.globalPublishStatus || null;
       state.liveView = msg.liveView || null;
+      state.connectionPath = msg.connectionPath || null;
       renderAll();
     } else if (msg.type === 'lan_lobbies') {
       state.lanLobbies = msg.lobbies || [];
@@ -136,6 +138,9 @@ function connectWs() {
     } else if (msg.type === 'live_view') {
       state.liveView = msg.liveView || null;
       renderViewBar();
+    } else if (msg.type === 'connection_path') {
+      state.connectionPath = msg.connectionPath || null;
+      renderMatchStatus();
     } else if (msg.type === 'server_stopped') {
       showServerStopped();
     } else if (msg.type === 'toast') {
@@ -231,6 +236,39 @@ async function copyUnlockLogToClipboard() {
   }
 }
 
+async function copyDebugBundleToClipboard() {
+  try {
+    const { content } = await api('/api/debug-bundle');
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(content);
+      toast('Copied the debug bundle to the clipboard. Nothing was sent anywhere.');
+    } else {
+      window.prompt('Copy the debug bundle:', content);
+    }
+  } catch (err) {
+    toast(err.message || 'Failed to build the debug bundle', 'error');
+  }
+}
+
+const CONNECTION_PATHS = {
+  'Direct IPv4': ['ready', 'The two PCs are connected directly over IPv4'],
+  'Direct IPv6': ['ready', 'The two PCs are connected directly over IPv6'],
+  'Relayed (TURN)': ['syncing', 'No direct connection was possible, so the traffic goes through a TURN relay. This adds some delay'],
+};
+
+function formatPathBadgeHtml(label) {
+  const [cls, title] = CONNECTION_PATHS[label] || [];
+  return cls ? `<span class="mini-tag ${cls}" title="${escapeHtml(title)}">${escapeHtml(label)}</span>` : '';
+}
+
+function renderPathBadge(visible) {
+  const el = document.getElementById('match-path-badge');
+  const [cls, title] = (visible && CONNECTION_PATHS[state.connectionPath]) || [];
+  el.className = `mini-tag ${cls || 'hidden'}`;
+  el.textContent = cls ? state.connectionPath : '';
+  el.title = title || '';
+}
+
 function formatUnlockLiveBadgeHtml(res, inMatch) {
   if (!res && !inMatch) return '';
   if (!res || res.ok === null || res.status === 'pending') {
@@ -267,6 +305,7 @@ function renderTurnBadge(el, visible) {
 
 function renderMatchStatus() {
   renderTurnBadge(document.getElementById('match-turn-badge'), (state.matchStatus?.phase || 'idle') !== 'idle');
+  renderPathBadge((state.matchStatus?.phase || 'idle') !== 'idle');
   const banner = document.getElementById('match-status-banner');
   const text = document.getElementById('match-status-text');
   const unlockBadge = document.getElementById('match-unlock-badge');
@@ -648,6 +687,7 @@ function renderRoom() {
           badges.push(formatUnlockLiveBadgeHtml(slot.lastUnlockResult, inMatch));
         }
       }
+      if (slot.type === 'human') badges.push(formatPathBadgeHtml(slot.connectionPath));
       if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
       if (slot.type === 'human' && !slot.isHost) {
         badges.push(formatFileBadgeHtml('MAP', slot.mapSynced, lobby.fileChecks?.[slot.peerId]?.map));
@@ -704,6 +744,7 @@ function renderRoom() {
             const [cls, label, tip] = observerViewLabel(sp.view);
             badges.push(`<span class="mini-tag ${cls}" title="${escapeHtml(tip)}">${label}</span>`);
           }
+          badges.push(formatPathBadgeHtml(sp.connectionPath));
           if (sp.steersCamera) badges.push('<span class="mini-tag role-caster" title="Viewers can follow this camera: 3 in StarCraft II, C to stop or go on">CAMERA</span>');
           if (!sp.isHost) {
             const checks = lobby.fileChecks?.[sp.peerId];
@@ -1105,6 +1146,9 @@ document.getElementById('btn-test-relay')?.addEventListener('click', async () =>
 
 document.getElementById('btn-copy-unlock-log')?.addEventListener('click', copyUnlockLogToClipboard);
 document.getElementById('btn-match-copy-unlock-log')?.addEventListener('click', copyUnlockLogToClipboard);
+for (const id of ['btn-copy-debug-bundle', 'btn-match-copy-debug-bundle']) {
+  document.getElementById(id)?.addEventListener('click', copyDebugBundleToClipboard);
+}
 
 document.getElementById('btn-copy-addr').addEventListener('click', () => {
   if (!state.room?.state) return;

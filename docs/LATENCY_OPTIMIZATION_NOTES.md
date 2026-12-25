@@ -24,7 +24,7 @@ Code: `src/sc2/turnInterval.js`, `src/sc2/helper/turn_interval.py`.
 - The higher value of both PCs counts. The next tier is used if p90 RTT is above 2 turns.
 - **Above 275 ms RTT the lobby warns that the game may still run slowly.** Testing covered 250 ms with +/-25 ms jitter.
 - **Only the two players pick the tier.** Viewers have no influence on it ([live view](OBSERVER_AND_REFEREE_GUIDE.md#2-live-view)).
-- **Measuring:** after `launch_prepare` each PC waits up to 6 s for the game path, then sends 12 pings 100 ms apart. Relay lobbies measure direct UDP, others the lobby WebSocket, because that is where the turn frames travel.
+- **Measuring:** after `launch_prepare` each PC waits up to 6 s for the game path (12 s where TURN can step in), then sends 12 pings 100 ms apart. Relay lobbies measure the UDP path, direct or TURN, others the lobby WebSocket, because that is where the turn frames travel.
 - **Agreeing:** `turn_rtt` -> `turn_propose` -> `turn_accept` -> `turn_commit` / `launch_join`. An older client, a blocked helper, a refusal or a timeout means 62 ms on both.
 - **Applying:** the helper writes `g_netSession+0x12608` once (4 bytes, SC2 suspended) before match init, and waits until the engine has derived `136B0` from it. Writing it later makes things worse (0.424x), because `136B0` stays at its old value.
 - **Failing:** unless both PCs confirm the same value, `launch_abort` closes both SC2s, and that lobby uses 62 ms from then on.

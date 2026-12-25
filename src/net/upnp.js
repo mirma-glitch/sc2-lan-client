@@ -124,10 +124,10 @@ async function soapCall(service, action, bodyXml) {
   }
 }
 
-async function addPortMapping(service, { port, protocol, internalClient, description = 'SC2 LAN Client', leaseSeconds = 3600 }) {
+async function addPortMapping(service, { port, externalPort = port, protocol, internalClient, description = 'SC2 LAN Client', leaseSeconds = 3600 }) {
   const body =
     '<NewRemoteHost></NewRemoteHost>' +
-    `<NewExternalPort>${port}</NewExternalPort>` +
+    `<NewExternalPort>${externalPort}</NewExternalPort>` +
     `<NewProtocol>${protocol}</NewProtocol>` +
     `<NewInternalPort>${port}</NewInternalPort>` +
     `<NewInternalClient>${internalClient}</NewInternalClient>` +
@@ -150,6 +150,12 @@ async function deletePortMapping(service, { port, protocol }) {
     `<NewExternalPort>${port}</NewExternalPort>` +
     `<NewProtocol>${protocol}</NewProtocol>`;
   return soapCall(service, 'DeletePortMapping', body);
+}
+
+/** The router's own address on its outer side, or null. */
+async function getExternalIp(service) {
+  const res = await soapCall(service, 'GetExternalIPAddress', '');
+  return (res.ok && /<NewExternalIPAddress>\s*([\d.]+)\s*</i.exec(res.text)?.[1]) || null;
 }
 
 /**
@@ -215,6 +221,9 @@ async function removeForwardedPorts(service, mapped = []) {
 module.exports = {
   discoverGatewayLocation,
   resolveControlService,
+  addPortMapping,
+  deletePortMapping,
+  getExternalIp,
   autoForwardPorts,
   removeForwardedPorts,
 };

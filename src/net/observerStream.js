@@ -5,7 +5,8 @@ const wire = require('./sc2Wire');
 
 /**
  * Carries the Virtual Observer's match history from the lobby host to each viewer's PC, over the
- * lobby WebSocket or, for viewers who came through the relay, over direct UDP. Never over a relay.
+ * lobby WebSocket or, for viewers who came through the relay, over UDP: directly, or through a TURN
+ * relay if that fails. Never over the lobby's own relay connection.
  * Everything here only reads the history: a slow, stuck or vanished viewer affects nobody else.
  */
 const STREAM_PREFIX = 0x02; // first byte of a binary WebSocket message; 0x01 is a tunnel's TCP data
@@ -25,7 +26,7 @@ const MAX_BODY = 256 * 1024;
 const HIGH_WATER = 128 * 1024; // bytes on their way to one viewer
 const POLL_MS = 50;
 const STALL_MS = 30000;
-const PATH_TIMEOUT_MS = 15000;
+const PATH_TIMEOUT_MS = 20000; // 5 s for a direct path, the rest for TURN on either side
 
 // --- Records as bytes ---------------------------------------------------------------------------
 
@@ -149,15 +150,18 @@ function streamBytes(message) {
 }
 
 /**
- * Direct UDP between the lobby host and a viewer who has only a relay connection. Both sides open
- * one with the same token; `signal` and handle() exchange addresses through the lobby.
+ * UDP between the lobby host and a viewer who has only a relay connection. Both sides open one with
+ * the same token; `signal` and handle() exchange addresses through the lobby. `network` holds the
+ * tunnel's mapPort and getTurn. `onPath(label)` says how the two are connected, on each change.
  * State: checking -> ok | blocked. `onChange` is called on each change.
  */
 class DirectPath {
-  constructor({ role, token, signal, onBytes = () => {}, onChange = () => {}, onPing = () => {}, timeoutMs = PATH_TIMEOUT_MS, silenceMs = STALL_MS }) {
+  constructor({ role, token, signal, onBytes = () => {}, onChange = () => {}, onPing = () => {}, onPath = () => {}, network = {}, timeoutMs = PATH_TIMEOUT_MS, silenceMs = STALL_MS }) {
     this.state = 'checking';
     this._onChange = onChange;
+    this.label = null;
     this._tunnel = new SC2Tunnel({
+      ...network,
       role,
       token,
       wanUdpPort: 0,
@@ -165,8 +169,12 @@ class DirectPath {
       silenceMs,
       sendControl: signal,
       onStream: onBytes,
-      onStats: ({ pingMs }) => {
+      onStats: ({ pingMs, path }) => {
         if (pingMs === null) return;
+        if (path && path !== this.label) {
+          this.label = path;
+          onPath(path);
+        }
         this._set('ok'); // proven in both directions
         onPing(pingMs);
       },
@@ -186,7 +194,7 @@ class DirectPath {
 
   /** An address message from the other side. Nothing else gets through. */
   handle(m) {
-    if (['tunnel_stun', 'tunnel_candidates'].includes(m?.type)) this._tunnel.handleMessage(m);
+    if (['tunnel_stun', 'tunnel_candidates', 'tunnel_relay'].includes(m?.type)) this._tunnel.handleMessage(m);
   }
 
   send(chunk) { this._tunnel.sendStream(chunk); }
