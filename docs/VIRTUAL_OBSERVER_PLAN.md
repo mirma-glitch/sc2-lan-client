@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3, 3B and 4a-4d built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4e.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3, 3B and 4a-4e built; the 4e Worker is not deployed yet. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: deploy 4e, then Phase 4f.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -493,6 +493,18 @@ Only after Phase 3 passes. One commit per step.
 - Remove the blob routes, both blob tables and the cleanup alarm in `RelayRoomDO`. The constructor must create no tables, so a new room writes no rows. Keep an `alarm()` that calls `deleteAll()`, for alarms that are still pending in old rooms. Keep the class and its migration.
 - App versions from before 4c can then no longer download maps through the relay.
 - The lobby list still writes rows while a lobby is waiting (2.2).
+
+**Built 2026-12-25, not deployed** (tests against a mock, plus a run in the local Workers runtime with a fake TURN API). Everything listed is done; `RelayRoomDO` now uses no storage and sets no alarms. `left: true` passes through unchanged, with a test.
+
+Added by user request: **TURN credentials**, for Phase 4f. No client uses them yet.
+- A member sends `{ type: 'request_turn_credentials' }` on its room WebSocket, at the top level and not inside `batch`. Only that socket gets the answer: `turn_credentials { to, ttl: 3600, iceServers }` or `turn_unavailable { to, reason }`, with reason `disabled`, `no_host`, `rate_limited` or `error`. There is no HTTP route.
+- **The answers have no `from`.** Every message forwarded from another member has one, so 4f must reject a `turn_*` message with `from` as forged. Today's client ignores messages without `from`, so 4f must let these through.
+- Off when `TURN_DISABLED` is `true`, or when `TURN_KEY_ID` or `TURN_KEY_API_TOKEN` is missing. Credentials already given out stay valid for up to an hour.
+- Limits: 2 requests per peer ID in 10 minutes, 10 per room in an hour; failed API calls count. The host counts as a peer. A host must be connected.
+- Hibernation clears a Durable Object's memory after seconds of idling, so the counters are also kept in the WebSocket attachments (no rows).
+- **Not a cap for the whole account.** Rooms have no login: anyone can open new rooms, as host too, and each has its own 10 requests. The counters also start over once a room is empty. Decide on an account-wide limit before setting the TURN secrets.
+
+**4f. Client use of TURN** (not specified yet). It would send turn frames through Cloudflare when hole punching fails. That reverses "no relay fallback" in sections 1 and 2.1, so update those rules, 2.2 and the README with it.
 
 ### Phase 5: real PCs and docs
 Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide.

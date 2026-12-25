@@ -10,19 +10,22 @@ const MAX_ACTIVE_LOBBIES = 200;
 const MAX_LOBBY_BODY_BYTES = 8_192;
 
 const MAX_WS_MESSAGE_BYTES = 65_536;
-const MAX_BLOB_BYTES = 20 * 1024 * 1024; // 20 MB
-const BLOB_CHUNK_BYTES = 512 * 1024; // 512 KB per SQLite row
-const BLOB_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const ROOM_IDLE_TTL_MS = 15 * 60 * 1000;
+
+const TURN_API_BASE = 'https://rtc.live.cloudflare.com/v1/turn/keys';
+const TURN_API_TIMEOUT_MS = 5_000;
+const TURN_TTL_SECONDS = 3_600;
+const TURN_PEER_WINDOW_MS = 10 * 60 * 1000;
+const TURN_MAX_PER_PEER = 2;
+const TURN_ROOM_WINDOW_MS = 60 * 60 * 1000;
+const TURN_MAX_PER_ROOM = 10;
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
-const BLOB_KEY_RE = /^[a-zA-Z0-9._-]{1,80}$/;
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-File-Name, Filename',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
@@ -415,50 +418,20 @@ export class LobbyDirectoryDO {
 
 /**
  * Per-room Durable Object keyed by roomId.
- * Provides instant WebSocket Hibernation signaling between NAT-bound Host and Peers,
- * plus temporary SQLite-chunked binary blob storage for .SC2Map / .SC2Interface / /live-replay.
+ * Provides instant WebSocket Hibernation signaling between NAT-bound Host and Peers, and mints
+ * short-lived TURN credentials for sockets connected to the room.
+ * Stores nothing: no SQLite rows and no alarms.
  */
 export class RelayRoomDO {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
-    this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS blobs (
-        key TEXT PRIMARY KEY,
-        content_type TEXT NOT NULL,
-        file_name TEXT NOT NULL,
-        size INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS blob_chunks (
-        key TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        data BLOB NOT NULL,
-        PRIMARY KEY (key, seq)
-      );
-    `);
-  }
-
-  _pruneExpiredBlobs(now = Date.now()) {
-    const expired = this.ctx.storage.sql
-      .exec('SELECT key FROM blobs WHERE expires_at <= ?', now)
-      .toArray();
-    for (const row of expired) {
-      this.ctx.storage.sql.exec('DELETE FROM blob_chunks WHERE key = ?', row.key);
-      this.ctx.storage.sql.exec('DELETE FROM blobs WHERE key = ?', row.key);
-    }
-  }
-
-  async _scheduleCleanupAlarm() {
-    const rows = this.ctx.storage.sql
-      .exec('SELECT MIN(expires_at) AS next_exp FROM blobs')
-      .toArray();
-    const nextBlobExp = rows[0]?.next_exp;
-    const now = Date.now();
-    if (typeof nextBlobExp === 'number' && Number.isFinite(nextBlobExp)) {
-      await this.ctx.storage.setAlarm(Math.max(now + 1000, nextBlobExp));
-    } else if (this.ctx.getWebSockets().length === 0) {
-      await this.ctx.storage.setAlarm(now + ROOM_IDLE_TTL_MS);
+    // TURN requests of the last hour, as { peer, at }. Hibernation clears memory, so every socket's
+    // attachment carries a copy (at most 10 short entries), which costs no storage rows.
+    this._turnMints = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const mints = this._getSocketMeta(ws)?.mints;
+      if (Array.isArray(mints) && mints.length > this._turnMints.length) this._turnMints = mints;
     }
   }
 
@@ -480,6 +453,64 @@ export class RelayRoomDO {
     }
   }
 
+  _turnConfigured() {
+    const { TURN_DISABLED, TURN_KEY_ID, TURN_KEY_API_TOKEN } = this.env;
+    // A var set as a TOML boolean arrives as true, not 'true'.
+    if (String(TURN_DISABLED).trim().toLowerCase() === 'true') return false;
+    return Boolean(TURN_KEY_ID && TURN_KEY_API_TOKEN);
+  }
+
+  /** Counts the request against both limits, or returns false if one is used up. */
+  _takeTurnMint(peerId, now = Date.now()) {
+    this._turnMints = this._turnMints.filter((m) => now - m.at < TURN_ROOM_WINDOW_MS);
+    if (this._turnMints.length >= TURN_MAX_PER_ROOM) return false;
+    const byPeer = this._turnMints.filter((m) => m.peer === peerId && now - m.at < TURN_PEER_WINDOW_MS);
+    if (byPeer.length >= TURN_MAX_PER_PEER) return false;
+
+    this._turnMints.push({ peer: peerId, at: now });
+    for (const ws of this.ctx.getWebSockets()) {
+      const meta = this._getSocketMeta(ws);
+      if (meta) ws.serializeAttachment({ ...meta, mints: this._turnMints });
+    }
+    return true;
+  }
+
+  /**
+   * Answers only the socket that asked. Replies have no `from`: every message forwarded from another
+   * member has one, so nobody in the room can forge them.
+   */
+  async _handleTurnRequest(ws, meta) {
+    const unavailable = (reason) => this._sendJson(ws, { type: 'turn_unavailable', to: meta.peerId, reason });
+
+    if (!this._turnConfigured()) return unavailable('disabled');
+    if (!this.ctx.getWebSockets('role:host').length) return unavailable('no_host');
+    // Counted before the call, so that parallel and failed requests use up the limit too.
+    if (!this._takeTurnMint(meta.peerId)) return unavailable('rate_limited');
+
+    let iceServers;
+    try {
+      const resp = await fetch(`${TURN_API_BASE}/${this.env.TURN_KEY_ID}/credentials/generate-ice-servers`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.env.TURN_KEY_API_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ttl: TURN_TTL_SECONDS,
+          customIdentifier: String(meta.room || '').slice(0, 64),
+        }),
+        signal: AbortSignal.timeout(TURN_API_TIMEOUT_MS),
+      });
+      if (resp.ok) iceServers = (await resp.json())?.iceServers;
+    } catch {
+      // answered below
+    }
+    if (!Array.isArray(iceServers) || !iceServers.some((s) => s?.username && s?.credential)) {
+      return unavailable('error');
+    }
+    return this._sendJson(ws, { type: 'turn_credentials', to: meta.peerId, ttl: TURN_TTL_SECONDS, iceServers });
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     const pathname = url.pathname;
@@ -495,6 +526,7 @@ export class RelayRoomDO {
         return jsonResponse({ ok: false, error: 'Expected WebSocket upgrade.' }, 426);
       }
 
+      const room = decodeURIComponent(pathname.slice('/ws/room/'.length)).trim();
       const role = url.searchParams.get('role') === 'host' ? 'host' : 'peer';
       const peerId = role === 'host'
         ? 'host'
@@ -513,117 +545,15 @@ export class RelayRoomDO {
           try { oldHost.close(1000, 'Host reconnected'); } catch { /* ignore */ }
         }
         this.ctx.acceptWebSocket(server, ['role:host']);
-        if (server.serializeAttachment) {
-          server.serializeAttachment({ role: 'host', peerId: 'host' });
-        }
       } else {
         for (const oldPeer of this.ctx.getWebSockets(`peer:${peerId}`)) {
           try { oldPeer.close(1000, 'Peer reconnected'); } catch { /* ignore */ }
         }
         this.ctx.acceptWebSocket(server, ['role:peer', `peer:${peerId}`]);
-        if (server.serializeAttachment) {
-          server.serializeAttachment({ role: 'peer', peerId });
-        }
       }
+      server.serializeAttachment({ role, peerId, room, mints: this._turnMints });
 
       return new Response(null, { status: 101, webSocket: client });
-    }
-
-    // Binary blob transfer: PUT/GET /api/room/:roomId/blob/:key
-    const blobMatch = /^\/api\/room\/[^/]+\/blob\/([^/]+)$/.exec(pathname);
-    if (blobMatch) {
-      const key = decodeURIComponent(blobMatch[1]).trim();
-      if (!BLOB_KEY_RE.test(key)) {
-        return jsonResponse({ ok: false, error: 'Invalid blob key.' }, 400);
-      }
-
-      if (request.method === 'PUT') {
-        const contentLen = parseInt(request.headers.get('Content-Length') || '0', 10);
-        if (Number.isFinite(contentLen) && contentLen > MAX_BLOB_BYTES) {
-          return jsonResponse({ ok: false, error: `Blob exceeds ${MAX_BLOB_BYTES} byte limit.` }, 413);
-        }
-
-        const buf = new Uint8Array(await request.arrayBuffer());
-        if (buf.byteLength === 0) {
-          return jsonResponse({ ok: false, error: 'Empty blob body.' }, 400);
-        }
-        if (buf.byteLength > MAX_BLOB_BYTES) {
-          return jsonResponse({ ok: false, error: `Blob exceeds ${MAX_BLOB_BYTES} byte limit.` }, 413);
-        }
-
-        const now = Date.now();
-        this._pruneExpiredBlobs(now);
-        const expiresAt = now + BLOB_TTL_MS;
-        const contentType = request.headers.get('Content-Type') || 'application/octet-stream';
-        const fileName = (request.headers.get('X-File-Name') || request.headers.get('Filename') || key).slice(0, 120);
-
-        this.ctx.storage.sql.exec('DELETE FROM blob_chunks WHERE key = ?', key);
-        this.ctx.storage.sql.exec(
-          `INSERT INTO blobs (key, content_type, file_name, size, expires_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET
-             content_type = excluded.content_type,
-             file_name = excluded.file_name,
-             size = excluded.size,
-             expires_at = excluded.expires_at`,
-          key,
-          contentType,
-          fileName,
-          buf.byteLength,
-          expiresAt
-        );
-
-        let seq = 0;
-        for (let offset = 0; offset < buf.byteLength; offset += BLOB_CHUNK_BYTES) {
-          const end = Math.min(offset + BLOB_CHUNK_BYTES, buf.byteLength);
-          const chunk = buf.slice(offset, end);
-          this.ctx.storage.sql.exec(
-            'INSERT INTO blob_chunks (key, seq, data) VALUES (?, ?, ?)',
-            key,
-            seq++,
-            chunk
-          );
-        }
-
-        await this._scheduleCleanupAlarm();
-        return jsonResponse({ ok: true, key, size: buf.byteLength, expiresAt });
-      }
-
-      if (request.method === 'GET') {
-        const now = Date.now();
-        this._pruneExpiredBlobs(now);
-        const metaRows = this.ctx.storage.sql
-          .exec('SELECT content_type, file_name, size, expires_at FROM blobs WHERE key = ? AND expires_at > ?', key, now)
-          .toArray();
-        if (!metaRows.length) {
-          return jsonResponse({ ok: false, error: 'Blob not found or expired.' }, 404);
-        }
-
-        const meta = metaRows[0];
-        const chunkRows = this.ctx.storage.sql
-          .exec('SELECT data FROM blob_chunks WHERE key = ? ORDER BY seq ASC', key)
-          .toArray();
-
-        const out = new Uint8Array(meta.size);
-        let offset = 0;
-        for (const row of chunkRows) {
-          const bytes = row.data instanceof Uint8Array
-            ? row.data
-            : new Uint8Array(row.data);
-          out.set(bytes, offset);
-          offset += bytes.byteLength;
-        }
-
-        return new Response(out, {
-          status: 200,
-          headers: {
-            'Content-Type': meta.content_type || 'application/octet-stream',
-            'Content-Length': String(meta.size),
-            'X-File-Name': meta.file_name || key,
-            ...CORS_HEADERS,
-          },
-        });
-      }
     }
 
     return jsonResponse({ ok: false, error: 'Not found' }, 404);
@@ -647,6 +577,13 @@ export class RelayRoomDO {
     const meta = this._getSocketMeta(ws);
     if (!meta) return;
 
+    if (msg.type === 'request_turn_credentials') {
+      await this._handleTurnRequest(ws, meta);
+      return;
+    }
+
+    // Forward every other field unchanged. Clients rely on `left: true` to tell a deliberate leave
+    // from the plain 'bye' that webSocketClose sends for any closed socket.
     if (meta.role === 'host') {
       const target = msg.to;
       if (target === 'all' || target === '*') {
@@ -684,20 +621,18 @@ export class RelayRoomDO {
       }
     }
     try { ws.close(); } catch { /* ignore */ }
-    await this._scheduleCleanupAlarm();
   }
 
   async webSocketError(ws) {
     await this.webSocketClose(ws);
   }
 
+  /**
+   * This class sets no alarms. Rooms from before Phase 4e may still have one pending, and their old
+   * file tables; deleteAll() clears both (compatibility date 2026-02-24 or later).
+   */
   async alarm() {
-    this._pruneExpiredBlobs(Date.now());
-    const remainingBlobs = this.ctx.storage.sql.exec('SELECT MIN(expires_at) AS next_exp FROM blobs').toArray();
-    const nextExp = remainingBlobs[0]?.next_exp;
-    if (typeof nextExp === 'number' && Number.isFinite(nextExp)) {
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, nextExp));
-    }
+    await this.ctx.storage.deleteAll();
   }
 }
 
@@ -735,17 +670,6 @@ export default {
       return stub.fetch(request);
     }
 
-    const blobRoomMatch = /^\/api\/room\/([^/]+)\/blob\/([^/]+)$/.exec(pathname);
-    if (blobRoomMatch) {
-      const roomId = decodeURIComponent(blobRoomMatch[1]).trim();
-      if (!ROOM_ID_RE.test(roomId)) {
-        return jsonResponse({ ok: false, error: 'Invalid roomId.' }, 400);
-      }
-      const id = env.RELAY_ROOM.idFromName(roomId);
-      const stub = env.RELAY_ROOM.get(id);
-      return stub.fetch(request);
-    }
-
     return jsonResponse({ ok: false, error: 'Not found' }, 404);
   },
 };
@@ -753,9 +677,6 @@ export default {
 export {
   LOBBY_TTL_MS,
   MAX_ACTIVE_LOBBIES,
-  MAX_BLOB_BYTES,
-  BLOB_CHUNK_BYTES,
-  BLOB_TTL_MS,
   isValidIpv4,
   isPrivateOrNonPublicIp,
   isValidPort,

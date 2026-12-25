@@ -28,9 +28,11 @@ function createMockDOContext() {
   const db = new DatabaseSync(':memory:');
   const sockets = []; // { ws, tags: Set<string> }
   let scheduledAlarm = null;
+  const storageCalls = []; // everything that touches storage
 
   const sql = {
     exec(query, ...params) {
+      storageCalls.push(query);
       const trimmed = query.trim();
       const upper = trimmed.toUpperCase();
       if (upper.startsWith('SELECT')) {
@@ -49,10 +51,19 @@ function createMockDOContext() {
   };
 
   return {
+    storageCalls,
     storage: {
       sql,
       async setAlarm(ts) {
+        storageCalls.push('setAlarm');
         scheduledAlarm = ts;
+      },
+      async deleteAll() {
+        storageCalls.push('deleteAll');
+        for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
+          db.exec(`DROP TABLE "${name}"`);
+        }
+        scheduledAlarm = null; // as with compatibility_date 2026-02-24 or later
       },
       getAlarm() {
         return scheduledAlarm;
@@ -246,7 +257,7 @@ test('LobbyDirectoryDO supports authenticated create/refresh/delete, private-IP 
   }
 });
 
-test('RelayRoomDO relays host <-> peer WebSocket JSON messages and stores/streams chunked binary blobs', async () => {
+test('RelayRoomDO relays host <-> peer WebSocket JSON messages and reports closed sockets', async () => {
   const workerMod = await loadWorkerModule();
   const ctx = createMockDOContext();
   const roomDO = new workerMod.RelayRoomDO(ctx, {});
@@ -280,39 +291,237 @@ test('RelayRoomDO relays host <-> peer WebSocket JSON messages and stores/stream
   await roomDO.webSocketClose(peerPair[1]);
   const byeMsg = JSON.parse(hostPair[1].sent[hostPair[1].sent.length - 1]);
   assert.deepEqual(byeMsg, { from: 'g_1234', to: 'host', type: 'bye' });
+});
 
-  // 2. Binary blob PUT & GET spanning multiple 512 KB chunks (~1.1 MB)
-  const payload = Buffer.alloc(1_150_000);
-  for (let i = 0; i < payload.length; i += 4096) {
-    payload[i] = (i / 4096) & 0xff;
+const TURN_ENV = { TURN_KEY_ID: 'key1', TURN_KEY_API_TOKEN: 'secret1' };
+const ICE_SERVERS = [
+  { urls: ['stun:stun.cloudflare.com:3478'] },
+  { urls: ['turn:turn.cloudflare.com:3478?transport=udp'], username: 'opaque.user', credential: 'pw' },
+];
+
+/** A RelayRoomDO joined through its real /ws/room/ route, with a fake Cloudflare TURN API. */
+async function withRoom(env, run, { room = 'room1', apiReply } = {}) {
+  const workerMod = await loadWorkerModule();
+  const saved = { WebSocketPair: globalThis.WebSocketPair, Response: globalThis.Response, fetch: globalThis.fetch };
+  const NodeResponse = globalThis.Response;
+  let lastPair = null;
+  globalThis.WebSocketPair = function MockPair() {
+    lastPair = createMockWebSocketPair();
+    return lastPair;
+  };
+  // Node's Response rejects status 101
+  globalThis.Response = class extends NodeResponse {
+    constructor(body, init) {
+      if (init?.status === 101) return { status: 101, webSocket: init.webSocket };
+      super(body, init);
+    }
+  };
+  const apiCalls = [];
+  globalThis.fetch = async (url, opts) => {
+    apiCalls.push({ url, ...opts });
+    return apiReply ? apiReply() : NodeResponse.json({ iceServers: ICE_SERVERS }, { status: 201 });
+  };
+
+  const ctx = createMockDOContext();
+  const r = {
+    ctx,
+    apiCalls,
+    workerMod,
+    roomDO: new workerMod.RelayRoomDO(ctx, env),
+    /** Hibernation: memory is gone, sockets and their attachments stay. */
+    hibernate() { this.roomDO = new workerMod.RelayRoomDO(ctx, env); },
+    async join(query) {
+      const resp = await this.roomDO.fetch(new Request(`https://relay.example/ws/room/${room}?${query}`, {
+        headers: { Upgrade: 'websocket' },
+      }));
+      assert.equal(resp.status, 101);
+      return lastPair[1];
+    },
+    say(ws, msg) { return this.roomDO.webSocketMessage(ws, JSON.stringify(msg)); },
+    async askTurn(ws) {
+      const before = ws.sent.length;
+      await this.say(ws, { type: 'request_turn_credentials' });
+      assert.equal(ws.sent.length, before + 1, 'exactly one reply');
+      return JSON.parse(ws.sent.at(-1));
+    },
+  };
+  try {
+    await run(r);
+  } finally {
+    Object.assign(globalThis, saved);
   }
-  const putResp = await roomDO.fetch(new Request('https://relay.example/api/room/room1/blob/test.SC2Map', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': 'test.SC2Map' },
-    body: payload,
-  }));
-  assert.equal(putResp.status, 200);
-  const putJson = await putResp.json();
-  assert.equal(putJson.size, payload.length);
+}
 
-  const getResp = await roomDO.fetch(new Request('https://relay.example/api/room/room1/blob/test.SC2Map'));
-  assert.equal(getResp.status, 200);
-  const downloaded = Buffer.from(await getResp.arrayBuffer());
-  assert.equal(Buffer.compare(downloaded, payload), 0);
+test('Worker: the blob routes are gone and there is no HTTP route for TURN credentials', async () => {
+  await withRoom(TURN_ENV, async ({ workerMod, roomDO, apiCalls }) => {
+    const env = {
+      ...TURN_ENV,
+      RELAY_ROOM: { idFromName: (n) => n, get: () => assert.fail('must not reach a room') },
+      LOBBY_DIRECTORY: { idFromName: (n) => n, get: () => assert.fail('must not reach the directory') },
+    };
+    const cases = [
+      ['PUT', '/api/room/room1/blob/a.SC2Map'], ['GET', '/api/room/room1/blob/a.SC2Map'],
+      ['GET', '/turn'], ['POST', '/api/turn'], ['POST', '/api/room/room1/turn'],
+    ];
+    for (const [method, route] of cases) {
+      const request = () => new Request(`https://relay.example${route}`, { method, body: method === 'GET' ? undefined : 'x' });
+      assert.equal((await workerMod.default.fetch(request(), env)).status, 404, `${method} ${route}`);
+      assert.equal((await roomDO.fetch(request())).status, 404, `room: ${method} ${route}`);
+    }
+    assert.equal(apiCalls.length, 0);
+  });
+});
 
-  // 3. Enforce 20 MB cap via Content-Length
-  const tooBigResp = await roomDO.fetch(new Request('https://relay.example/api/room/room1/blob/huge.bin', {
-    method: 'PUT',
-    headers: { 'Content-Length': String(workerMod.MAX_BLOB_BYTES + 1) },
-    body: 'x',
-  }));
-  assert.equal(tooBigResp.status, 413);
+test('RelayRoomDO: a whole room lifetime, TURN included, never touches storage', async () => {
+  await withRoom(TURN_ENV, async (r) => {
+    const host = await r.join('role=host');
+    const peer = await r.join('role=peer&peerId=g_1');
+    await r.say(peer, { batch: [{ type: 'hello' }] });
+    await r.say(host, { to: 'all', batch: [{ type: 'state' }] });
+    assert.equal((await r.askTurn(peer)).type, 'turn_credentials');
+    await r.roomDO.webSocketClose(peer);
+    await r.roomDO.webSocketError(host);
+    assert.deepEqual(r.ctx.storageCalls, []);
+    assert.equal(r.ctx.storage.getAlarm(), null);
+  });
+});
 
-  // 4. Alarm cleans up expired blobs
-  ctx.storage.sql.exec('UPDATE blobs SET expires_at = ? WHERE key = ?', Date.now() - 1000, 'test.SC2Map');
-  await roomDO.alarm();
-  const missingResp = await roomDO.fetch(new Request('https://relay.example/api/room/room1/blob/test.SC2Map'));
-  assert.equal(missingResp.status, 404);
+test('RelayRoomDO: an alarm left from an older version clears the storage and is not set again', async () => {
+  await withRoom({}, async (r) => {
+    r.ctx.storage.sql.exec('CREATE TABLE blobs (key TEXT PRIMARY KEY)');
+    r.ctx.storage.sql.exec('INSERT INTO blobs (key) VALUES (?)', 'old.SC2Map');
+    await r.ctx.storage.setAlarm(1);
+    await r.roomDO.alarm();
+    assert.deepEqual(r.ctx.storage.sql.exec('SELECT name FROM sqlite_master').toArray(), []);
+    assert.equal(r.ctx.storage.getAlarm(), null);
+  });
+});
+
+test('RelayRoomDO: left: true survives a deliberate leave, and a dropped socket has none', async () => {
+  await withRoom({}, async (r) => {
+    const host = await r.join('role=host');
+    const peer = await r.join('role=peer&peerId=g_1');
+    const other = await r.join('role=peer&peerId=g_2');
+
+    await r.say(peer, { from: 'g_1', to: 'host', type: 'bye', left: true });
+    assert.deepEqual(JSON.parse(host.sent.at(-1)), { from: 'g_1', to: 'host', type: 'bye', left: true });
+    await r.say(host, { from: 'host', to: 'g_2', type: 'bye', left: true });
+    assert.deepEqual(JSON.parse(other.sent.at(-1)), { from: 'host', to: 'g_2', type: 'bye', left: true });
+
+    await r.roomDO.webSocketClose(other);
+    assert.deepEqual(JSON.parse(host.sent.at(-1)), { from: 'g_2', to: 'host', type: 'bye' });
+  });
+});
+
+test('TURN: a connected member gets credentials, and only that member', async () => {
+  const room = 'r'.repeat(80); // longer than the Worker allows, to check the cut
+  await withRoom(TURN_ENV, async (r) => {
+    const host = await r.join('role=host');
+    const peer = await r.join('role=peer&peerId=g_1');
+    const reply = await r.askTurn(peer);
+    assert.deepEqual(reply, { type: 'turn_credentials', to: 'g_1', ttl: 3600, iceServers: ICE_SERVERS });
+    assert.equal(host.sent.length, 0);
+
+    const [call] = r.apiCalls;
+    assert.equal(call.url, 'https://rtc.live.cloudflare.com/v1/turn/keys/key1/credentials/generate-ice-servers');
+    assert.equal(call.method, 'POST');
+    assert.equal(call.headers.Authorization, 'Bearer secret1');
+    assert.deepEqual(JSON.parse(call.body), { ttl: 3600, customIdentifier: room.slice(0, 64) });
+
+    assert.equal((await r.askTurn(host)).to, 'host');
+
+    // A member's forged reply always carries 'from'; a real one never does.
+    await r.say(host, { to: 'g_1', type: 'turn_credentials', iceServers: [] });
+    assert.equal(JSON.parse(peer.sent.at(-1)).from, 'host');
+  }, { room });
+});
+
+test('TURN: sockets outside the room, and rooms without a host, get nothing', async () => {
+  await withRoom(TURN_ENV, async (r) => {
+    const stranger = createMockWebSocketPair()[1]; // never joined, so no attachment
+    await r.say(stranger, { type: 'request_turn_credentials' });
+    assert.equal(stranger.sent.length, 0);
+
+    const peer = await r.join('role=peer&peerId=g_1');
+    assert.deepEqual(await r.askTurn(peer), { type: 'turn_unavailable', to: 'g_1', reason: 'no_host' });
+    assert.equal(r.apiCalls.length, 0);
+  });
+});
+
+test('TURN: the kill switch and missing secrets answer without calling the API', async () => {
+  const envs = [
+    { ...TURN_ENV, TURN_DISABLED: 'true' }, { ...TURN_ENV, TURN_DISABLED: true },
+    { TURN_KEY_ID: 'key1' }, { TURN_KEY_API_TOKEN: 'secret1' }, {},
+  ];
+  for (const env of envs) {
+    await withRoom(env, async (r) => {
+      await r.join('role=host');
+      const peer = await r.join('role=peer&peerId=g_1');
+      assert.deepEqual(await r.askTurn(peer), { type: 'turn_unavailable', to: 'g_1', reason: 'disabled' });
+      assert.equal(r.apiCalls.length, 0);
+    });
+  }
+  await withRoom({ ...TURN_ENV, TURN_DISABLED: 'false' }, async (r) => {
+    assert.equal((await r.askTurn(await r.join('role=host'))).type, 'turn_credentials');
+  });
+});
+
+test('TURN: 2 per peer in 10 minutes, also after a reconnect, hibernation or a parallel burst', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000_000 });
+  await withRoom(TURN_ENV, async (r) => {
+    await r.join('role=host');
+    let peer = await r.join('role=peer&peerId=g_1');
+    await Promise.all([1, 2, 3, 4].map(() => r.say(peer, { type: 'request_turn_credentials' })));
+    assert.equal(r.apiCalls.length, 2);
+
+    peer = await r.join('role=peer&peerId=g_1');
+    assert.equal((await r.askTurn(peer)).reason, 'rate_limited');
+    r.hibernate();
+    assert.equal((await r.askTurn(peer)).reason, 'rate_limited');
+    assert.equal((await r.askTurn(await r.join('role=peer&peerId=g_2'))).type, 'turn_credentials');
+
+    t.mock.timers.tick(10 * 60 * 1000 - 1);
+    assert.equal((await r.askTurn(peer)).reason, 'rate_limited');
+    t.mock.timers.tick(1);
+    assert.equal((await r.askTurn(peer)).type, 'turn_credentials');
+    assert.equal(r.apiCalls.length, 4);
+  });
+});
+
+test('TURN: 10 per room in an hour, whoever asks', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000_000 });
+  await withRoom(TURN_ENV, async (r) => {
+    const host = await r.join('role=host');
+    for (let i = 0; i < 10; i++) {
+      const peer = await r.join(`role=peer&peerId=g_${i}`);
+      assert.equal((await r.askTurn(peer)).type, 'turn_credentials');
+      await r.roomDO.webSocketClose(peer); // leaving does not give the request back
+    }
+    r.hibernate();
+    assert.equal((await r.askTurn(host)).reason, 'rate_limited');
+    t.mock.timers.tick(60 * 60 * 1000 - 1);
+    assert.equal((await r.askTurn(host)).reason, 'rate_limited');
+    assert.equal(r.apiCalls.length, 10);
+    t.mock.timers.tick(1);
+    assert.equal((await r.askTurn(host)).type, 'turn_credentials');
+  });
+});
+
+test('TURN: a failing API gives turn_unavailable without details, and still counts', async () => {
+  const replies = [
+    () => new Response('token secret1 rejected', { status: 401 }),
+    () => { throw new Error('network down: secret1'); },
+    () => Response.json({ iceServers: [ICE_SERVERS[0]] }), // STUN only, no credentials
+  ];
+  for (const apiReply of replies) {
+    await withRoom(TURN_ENV, async (r) => {
+      const host = await r.join('role=host');
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await r.askTurn(host), { type: 'turn_unavailable', to: 'host', reason: 'error' });
+      }
+      assert.equal((await r.askTurn(host)).reason, 'rate_limited');
+    }, { apiReply });
+  }
 });
 
 test('GlobalRelay in Cloudflare mode publishes with hostToken, handles WS push, and deletes cleanly', async () => {

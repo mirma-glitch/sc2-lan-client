@@ -1,6 +1,6 @@
 # SC2 LAN Relay — Cloudflare Worker (Free Tier)
 
-Self-hosted Global Lobby Browser + Zero-Port-Forward NAT Signaling & Blob Relay for **SC2 LAN Client**.
+Self-hosted Global Lobby Browser + Zero-Port-Forward NAT Signaling for **SC2 LAN Client**.
 
 - **100% Cloudflare Workers Free Plan compatible** — uses **SQLite-backed Durable Objects** (`new_sqlite_classes`) + **WebSocket Hibernation API** (idle connected Lobby Browsers do not burn GB-s duration).
 - **Zero external runtime dependencies** — end users never install Wrangler or `npm`. Only the developer runs `npx wrangler deploy` once.
@@ -37,5 +37,22 @@ Self-hosted Global Lobby Browser + Zero-Port-Forward NAT Signaling & Blob Relay 
 | `DELETE /api/lobbies/:lobbyId` | Remove a lobby (`Authorization: Bearer <hostToken>` required) |
 | `GET /ws/directory` | Live WebSocket push (`snapshot`, `lobby_upsert`, `lobby_removed`) |
 | `GET /ws/room/:roomId?role=host\|peer&peerId=...` | Instant NAT signaling WebSocket for `RelayLobbyHost` ↔ `RelayLobbyClient` |
-| `PUT /api/room/:roomId/blob/:key` | Temporary binary upload (`.SC2Map`, `.SC2Interface`, `/live-replay`, max 20 MB, 15 min TTL) |
-| `GET /api/room/:roomId/blob/:key` | Download temporary binary blob |
+
+The Worker stores and forwards no files.
+
+## TURN credentials (optional, off by default)
+
+A socket connected to a room can send `{"type":"request_turn_credentials"}` and gets `turn_credentials` or `turn_unavailable` back. There is no HTTP endpoint. The desktop client does not use this yet.
+
+Off until both secrets exist (create a TURN key in the Cloudflare dashboard under Realtime):
+```powershell
+npx wrangler secret put TURN_KEY_ID
+npx wrangler secret put TURN_KEY_API_TOKEN
+```
+
+**Kill switch:** enter `true` at the prompt. Credentials already given out stay valid for up to 1 hour.
+```powershell
+npx wrangler secret put TURN_DISABLED
+```
+
+Limits: 2 requests per peer in 10 minutes and 10 per room in an hour. **They do not cap the whole account:** anyone can open new rooms, and each room has its own limit. TURN traffic above Cloudflare's free allowance is billed, so add an account-wide limit before turning this on.
