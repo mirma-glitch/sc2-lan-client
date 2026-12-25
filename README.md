@@ -2,6 +2,8 @@
 
 **Play StarCraft II 1v1 with a friend, at home or over the internet, without logging in to Battle.net.** One of you creates a lobby, the other joins, you both click Ready and play. Friends can watch the match live in their own StarCraft II.
 
+> **The current UI is experimental and temporary.** A major redesign is planned before the public release.
+
 Ready to play? Go to the [Quick start](#quick-start).
 
 ### Who is who
@@ -22,13 +24,14 @@ Ready to play? Go to the [Quick start](#quick-start).
 
 ## Project Progress
 
-`[█████████░] ~90%` (rough estimate: the main features are built, but the current version still needs testing between real PCs)
+`[█████████░] ~90%` of the core networking and match features (rough estimate: they are built, but the current version still needs testing between real PCs). The UI redesign and Discord login come after Phase 5 and are not counted here.
 
 **What's left**
 
 - [ ] **Phase 5: matches on real PCs.** Two players over the internet, then with a spectator, including a full-length game.
+- [ ] **After Phase 5: major UI redesign**, before the public release. The current UI is experimental and temporary.
+- [ ] **After Phase 5: Discord login**, only for using the hosted Global relay / TURN servers, to help prevent abuse. Your Discord nickname is the default, and you can set your own. You stay signed in between app launches. **LAN and direct P2P will not need a login.**
 - [ ] *Optional, after Phase 5:* hide the Host's IP address from the public lobby list (`/api/lobbies`), so only people who join can see it.
-- [ ] *Optional:* Discord login.
 
 More ideas for later are in the [Roadmap](docs/ROADMAP.md).
 

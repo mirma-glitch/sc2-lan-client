@@ -18,6 +18,20 @@ The Virtual Observer, the live view for all spectators and the shared Caster cam
 - **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
 - **Phase 4:** built. The account-wide limits for TURN credentials (200 a day, 10 an hour per public IP, two members on different IPs) are live on `sc2-lan-relay` (`9b8971f`, Worker version `bcdc9a96-0e99-4ded-abdd-aa342c0fc86c`).
 
+## After Phase 5
+
+### Major UI overhaul (milestone, before the public release)
+The current UI is experimental and temporary.
+- Dense desktop layout that works down to 960x640: lobby table, two-column lobby view, short status strip.
+- Replays view with Watch, Rehost and Open Folder; keyboard shortcuts.
+- Plain HTML, CSS and JS; no frameworks.
+
+### Discord login for the Global relay / TURN
+- Discord OAuth login, required only for using the hosted Global relay / TURN servers. It helps prevent abuse.
+- **LAN and direct P2P do not require logging in.**
+- The player's Discord nickname is used by default, with an option to set a custom nickname.
+- Once signed in, the login persists across app launches.
+
 ## Later
 
 ### Hide host IPs in the public lobby list (option, after Phase 5)
@@ -27,11 +41,6 @@ The public `/api/lobbies` list shows each host's public IP to anyone. Option: le
 - Bo1 / Bo3 / Bo5 / Bo7 series score, map changes between games, and replays grouped by series.
 - Referee announcements in the game chat, coordinated abort, and pause if a clean method exists.
 - **Rehost from replay:** pick a replay and a time, then resume live. First check whether SC2's replay takeover works for two players through the API; that is unproven.
-
-### UI overhaul
-- Dense desktop layout that works down to 960x640: lobby table, two-column lobby view, short status strip.
-- Replays view with Watch, Rehost and Open Folder; keyboard shortcuts.
-- Plain HTML, CSS and JS; no frameworks.
 
 ### Connection quality
 - **LAN direct mode:** skip the tunnel when both PCs are on the same physical network.
