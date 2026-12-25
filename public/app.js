@@ -12,6 +12,7 @@ const state = {
   observerBufferStatus: null,
   observerBufferSeconds: 35,
   observerProgress: null,
+  liveView: null, // this PC watching live: { state, behindMs }
   activeView: 'lobbies',
   serverStopped: false,
   quitting: false,
@@ -105,6 +106,7 @@ function connectWs() {
       state.globalPublishStatus = msg.globalPublishStatus || null;
       state.observerBufferStatus = msg.observerBufferStatus || null;
       if (msg.observerBufferSeconds) state.observerBufferSeconds = msg.observerBufferSeconds;
+      state.liveView = msg.liveView || null;
       state.observerProgress = msg.observerProgress || null;
       renderAll();
     } else if (msg.type === 'lan_lobbies') {
@@ -139,6 +141,9 @@ function connectWs() {
       renderMatchStatus();
     } else if (msg.type === 'observer_buffer_status') {
       state.observerBufferStatus = msg.observerBufferStatus || null;
+      renderGotvBar();
+    } else if (msg.type === 'live_view') {
+      state.liveView = msg.liveView || null;
       renderGotvBar();
     } else if (msg.type === 'observer_progress') {
       state.observerProgress = msg.observerProgress || null;
@@ -1392,10 +1397,18 @@ function observerViewLabel({ mode, reason }) {
   const why = reason ? `: ${reason}` : '';
   return {
     native: ['ready', 'NATIVE', 'Watches live in their own SC2, with sound and full frame rate'],
-    checking: ['syncing', 'CHECKING', 'Checking the connection for a live view'],
+    live: ['ready', 'LIVE', 'Watches the match in their own SC2, a little behind the players'],
+    checking: ['syncing', 'WAITING', `The live view is getting ready${why}`],
     replay: ['syncing', 'DELAYED REPLAY', `No live view${why}`],
     closed: ['sac-blocked', 'ENDED', `The live view ended${why}`],
   }[mode] || ['syncing', 'DELAYED REPLAY', `No live view${why}`];
+}
+
+/** This PC's own live view: [pill style, pill, text]. */
+function liveViewLabel({ state: phase, behindMs }) {
+  if (phase === 'waiting') return ['syncing', 'WAITING', 'StarCraft II is opening or loading the match'];
+  if (phase === 'ended') return ['sac-blocked', 'ENDED', 'The match is over. Close StarCraft II whenever you like'];
+  return ['ready', 'LIVE', `${((behindMs || 0) / 1000).toFixed(1)} s behind the players. You can close StarCraft II at any time`];
 }
 
 function renderGotvBar() {
@@ -1409,8 +1422,8 @@ function renderGotvBar() {
 
   const isSpectator = Boolean(state.room?.mySpectatorRole);
   const myView = (lobby.spectators || []).find((sp) => sp.peerId === state.room?.myPeerId)?.view;
-  if (isSpectator && lobby.status !== 'waiting' && myView && myView.mode !== 'replay') {
-    const [cls, label, tip] = observerViewLabel(myView);
+  if (state.liveView || (isSpectator && lobby.status !== 'waiting' && myView && myView.mode !== 'replay')) {
+    const [cls, label, tip] = state.liveView ? liveViewLabel(state.liveView) : observerViewLabel(myView);
     bar.classList.remove('hidden');
     document.getElementById('gotv-pill').textContent = label;
     document.getElementById('gotv-pill').className = `mini-tag ${cls}`;

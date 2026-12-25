@@ -30,9 +30,12 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages and file uploads over the relay |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
-| [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Ports for the three-way mesh with a native Observer; copies the SC2 host's lobby announcement to it |
+| [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC; the native Observer's mesh code is unused |
 | [src/net/sc2Wire.js](../src/net/sc2Wire.js) | Codec for SC2's own LAN frames |
-| [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers. The viewers' side is not built yet ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
+| [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
+| [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, direct UDP path for relay lobbies |
+| [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players towards the viewer's SC2, on ports from 5740 up |
+| [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
 | [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native and replay observing, saves replays |
@@ -54,7 +57,7 @@ Helper subcommands:
 | `probe` | Every PC, at app start | Can the helper run here? |
 | `guest-unlock` | SC2 Guest | 3D input; `--dry-run` only reads |
 | `turn-interval` | Both players, scaled turns only | Set the turn length |
-| `observer-gate` | SC2 match host, native Observer only | Hold the start until all three are ready |
+| `observer-gate` | SC2 match host, with a Virtual Observer only | Hold the start until all three are ready |
 | `observer-attach` | Observer | Observer role, view, sound and input; stays until that SC2 exits |
 
 Turn scaling is built into `observer-gate` and `observer-attach`, so only one helper touches an SC2 at a time.
@@ -64,12 +67,12 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 1. **Startup.** `Launch-SC2-LAN.bat` starts the server hidden through the inbox `powershell.exe` (no wrapper executable or script host, for Smart App Control); `scripts/launch.js` checks the port, rotates `data/server.log` and opens the UI as an Edge or Chrome `--app` window with its own profile. `src/appWindow.js` finds that browser process by its profile path, closes it on quitting (never by force) and, if the user closes it while no lobby or match is active, stops the server. The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
 2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Missing maps sync to `<SC2>\Maps\SC2LAN\`. Launch stays blocked until every human player is Ready and everyone, spectators included, has the map and any observer mod; changing map, race or slot clears Ready.
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
-4. **Agreement.** `launch_prepare` opens the tunnels. The PCs measure their connections and agree on the turn length and on whether a native Observer is admitted. SC2 starts only after that.
+4. **Agreement.** `launch_prepare` opens the tunnels. The PCs measure their connections and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
-6. **Match.** Players' SC2s get only a small ping every 750 ms. If someone watches the delayed replay, the lobby host also saves a replay snapshot after 6 s and then every 10 s.
+6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms. If someone watches the delayed replay, the lobby host also saves a replay snapshot after 6 s and then every 10 s.
 7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
 
-If any PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on every PC. The next launch in that lobby then uses 62 ms turns or no native Observer.
+If any PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on every PC. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
 
 ### Match traffic
 
@@ -77,9 +80,9 @@ If any PC cannot confirm a scaled turn length or an observed start, `launch_abor
 |---|---|---|
 | Direct | Direct UDP with FEC (`SC2R`); lobby WebSocket if UDP is blocked | Lobby WebSocket |
 | Relay | Direct UDP with FEC | Reliable TCP-over-UDP (`SC2T` / `SC2F` / `SC2K`) on the same direct UDP path |
-| Native Observer, to each player | Direct UDP with FEC | Reliable TCP-over-UDP |
+| Live viewer, from the lobby host | None | Match history over the lobby WebSocket, or over direct UDP (`SC2T`, with a random token on every packet) in a relay lobby |
 
-**The cloud relay never carries match traffic.** In the last two rows there is no fallback: without direct UDP, a relay-lobby match cannot connect, and a spectator gets the delayed replay instead of the native view.
+**The cloud relay never carries match traffic.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator gets the delayed replay instead of the live view.
 
 ### Lobby list timing
 
@@ -119,7 +122,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 ### Fair play
 - The writes do not touch fog of war, vision, units, resources or random numbers.
 - Both players must use the same turn length. It changes input delay equally for both.
-- A native Observer has the input unlock, so command buttons are visible, but SC2 dropped every order in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
+- A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
 - Players join with `raw: false`: no bot-style observation data.
 
 ### Network exposure
@@ -132,6 +135,6 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 
 ## 5. Related documents
 - [Guest native input](GUEST_NATIVE_INPUT_SPEC.md): root cause, addresses, helper contract.
-- [Observer and referee guide](OBSERVER_AND_REFEREE_GUIDE.md): native Observer, replay fallback, engine findings.
+- [Observer and referee guide](OBSERVER_AND_REFEREE_GUIDE.md): live view, replay fallback, engine findings.
 - [Latency notes](LATENCY_OPTIMIZATION_NOTES.md): turn scaling, tunnel design, measurements.
 - [Roadmap](ROADMAP.md): what is not built yet.

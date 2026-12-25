@@ -2,9 +2,7 @@
 
 How spectators watch a match today, what was measured, and the engine findings behind it (`SC2_x64.exe` `Base98745`). Planned referee features are in [ROADMAP.md](ROADMAP.md).
 
-> **Test status:** everything measured here ran on one PC, partly with simulated ping. The native Observer passed with Smart App Control on and off. A match on three real PCs is still open.
-
-> **In transition (PR 4):** the lobby no longer starts the native Observer of section 2. A [Virtual Observer](VIRTUAL_OBSERVER_PLAN.md) takes the lobby's observer slot instead. Until its viewer side (Phase 3) is built, every spectator gets the delayed replay.
+> **Test status:** everything measured here ran on one PC. The live view has not been tried on several real PCs, with real latency, or in a match over a minute.
 
 ## 1. Roles
 
@@ -12,57 +10,51 @@ Up to 6 spectators can join a lobby. They take no player slot and need no Ready,
 
 | Role | Watching | Lobby rights |
 |---|---|---|
-| Observer, Caster | Native view for one, delayed replay for the rest | None |
+| Observer, Caster | Live view, or the delayed replay with the reason | None |
 | Referee | Same | Same role controls as the host: move peers between slots and roles, kick |
 
 - The lobby host can take a spectator role but cannot watch their own lobby.
 - Every member's ping is shown in the lobby and during the match.
-- The host can pick an `.SC2Interface` observer mod; it syncs to spectators and is set in their `Variables.txt`. SC2 ignores that setting for API replays. Whether the native Observer shows it was not tested.
+- The host can pick an `.SC2Interface` observer mod; it syncs to spectators and is set in their `Variables.txt`. SC2 ignores that setting for API replays. Whether the live view shows it was not tested.
 
-## 2. Native Observer
+## 2. Live view
 
-One spectator joins the match as a real SC2 observer: live, with sound, full frame rate, free camera and SC2's own observer panels.
+Each spectator watches in their own SC2: with sound, full frame rate, free camera and SC2's own observer panels. Any number of the 6 spectators can do so.
+
+Their SC2 is not connected to the players. A [Virtual Observer](VIRTUAL_OBSERVER_PLAN.md) in the lobby host's app takes the match's observer slot and records every turn. It sends that record to each viewer's app, which plays it into the viewer's SC2.
 
 ### Who gets it
-The first spectator for whom all of these hold:
-- The match is the lobby host against one other human player, and no earlier native launch failed in this lobby.
-- The other player and the spectator run a compatible app version.
+- The match is the lobby host against one other human player, no earlier launch with an observer failed in this lobby, and both players run a compatible app version.
 - The helper works on the SC2 match host's PC and on the spectator's PC.
-- All three games run on one PC, or on three different PCs. Two on one PC is refused.
-- The spectator has a direct UDP connection to **both** players.
-- Both connections fit the match's turn length.
+- The spectator runs a compatible app version and has a direct connection to the **lobby host**: the lobby connection itself or, for someone who joined through the relay, direct UDP. Match data never goes through the relay. In the second case the two see each other's IP address; the lobby chat says so.
 
-**Only the players' connection picks the turn length.** An Observer never makes it longer. Limits for the Observer's slower connection:
+The lobby shows `LIVE`, `WAITING`, `DELAYED REPLAY` or `ENDED` for each spectator. Everyone without a live view gets the replay, with the reason.
 
-| Turn | Highest median RTT | Highest p90 RTT |
-|---|---|---|
-| 62 ms | 100 ms | 124 ms |
-| 100 ms | 165 ms | 200 ms |
-| 150 ms | 275 ms | 300 ms |
-
-The lobby shows `NATIVE`, `CHECKING`, `DELAYED REPLAY` or `ENDED` for each spectator. Everyone who is refused gets the replay, with the reason.
+### Delay
+- Viewers who are in the lobby before the launch are usually within about a second. The app shows the current number.
+- **It never shrinks.** SC2 plays the record at normal speed only, so every hitch adds to it.
+- **Joining during a match works, from the first turn.** That viewer stays behind by the time already played plus loading: 24 s when joining about 3 s into play.
 
 ### Leaving
-An Observer is part of SC2's lockstep, so how they leave matters. Measured on localhost with 62 ms turns, 1-3 runs each:
+Viewers can close SC2, crash or lose the network at any time. Turn gaps at the players' side, 62 ms turns, everything on one PC:
 
-| Event | Both players' game stops for |
+| Phase | Longest gap, Host / Guest |
 |---|---|
-| Observer leaves through F10 | 0 s |
-| App's Stop button or Alt+F4, then Yes in SC2 | 0 s |
-| Observer's SC2 crashes or is killed | 14.7-15.0 s |
-| Observer loses the network | 16.6 s |
+| No viewer yet | 93 / 65 ms |
+| Viewer's SC2 starts, loads and joins mid-match (20 s) | 104 / 100 ms |
+| Viewer watches | 94 / 68 ms |
+| After the viewer's SC2 was killed | 93 / 65 ms |
 
-- After a stall the match resumes by itself with "Observer has left the game!".
-- After a lost connection or a failed view, the spectator falls back to the delayed replay.
-- **Use F10 or Stop to leave.** A second Stop within 20 s forces SC2 closed and causes the stall.
-- A slow Observer can slow both players. Changing display mode or fullscreen on the Observer's PC cost about 2 s once or twice in tests.
-- The app closes a silent connection after 5 s (`EDGE_SILENCE_MS`). Waiting 16 s instead gave a 27.8 s stall.
+A viewer whose connection takes no data for 30 s is dropped and gets the replay.
 
-### Performance
-Observer frame rate was 170-240 FPS with its window in front and about 30 FPS in the background. In 12-15 s runs through the app, the three game loops stayed within 1 of each other at 62 ms turns, and at 150 ms turns with about 260 ms ping. An earlier 5-minute harness session had a 286 FPS median and loops within 3.
+### Match end
+The viewer sees the end as SC2 shows it, up to the "VICTORY!" screen with the winner's name, and closes SC2 whenever they like. Viewers who are behind still get the rest after the players have finished. If the lobby host's app disappears before anyone has won, the view plays what it has and then closes.
+
+### The earlier native Observer
+Until the Virtual Observer, one spectator's SC2 joined the match itself. It was part of the lockstep: a crash or lost network on that PC stopped both players for 15-17 s. Leaving through F10 cost nothing. Its code is unused and goes in Phase 4b of the plan.
 
 ### Observer orders
-The input unlock shows command cards on the Observer, but **no order landed** in 4 runs. Tried on both players' units: move, attack, stop, train, rally, cancel and build, by hotkey, right-click and button. The same inputs on the match host worked. Only Terran workers and a Command Center were tested, and no modified client.
+Measured with the earlier native Observer; a viewer's input reaches no player. The input unlock shows command cards on the Observer, but **no order landed** in 4 runs. Tried on both players' units: move, attack, stop, train, rally, cancel and build, by hotkey, right-click and button. The same inputs on the match host worked. Only Terran workers and a Command Center were tested, and no modified client.
 
 Both flag bits are needed: with Bit 10 alone, SC2 froze about 2 s into the match (2 of 2 runs).
 

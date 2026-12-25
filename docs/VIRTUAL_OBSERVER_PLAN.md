@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-2 done: a match with spectators has a Virtual Observer, but viewers get no live view before Phase 3.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3 built. Open from Phase 3's exit list: two viewers at once and a 20-minute match on real SC2s. Next: Phase 3B.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -8,7 +8,7 @@ Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in cap
 
 - A **Node Virtual Observer (VO)** joins each match that has spectators as the third lobby member. It answers every turn, so no spectator can slow or stop the players.
 - The VO's Node process sends the players' turns to **any number of viewer SC2s**. Each one is fed by Node on the viewer's own PC and never connects to a player.
-- **Viewers must be in the lobby before launch.** Late arrivals wait for the next game: a late SC2 starts at loop 0, plays at 1x and never catches up.
+- **Viewers should be in the lobby before launch.** Late arrivals can watch too (changed in Phase 3; they first had to wait for the next game), but a late SC2 starts at loop 0, plays at 1x and never catches up.
 - **The delayed replay is removed**, not kept as a fallback.
 - **`src/sc2/helper/` stays unchanged for the core (Phases 1-3).** `observer_gate.py` already accepted one VO, and `observer_attach.py` already serves the viewers [proven]. A Lead Observer adds a second slot, and the unchanged gate accepts that too [proven]. No new executables in either case, so nothing changes for Smart App Control.
 - **Cloudflare carries signaling only.** Turn frames, maps and observer mods never go through it. A viewer without a direct path is `UNAVAILABLE`; there is no relay fallback.
@@ -370,6 +370,20 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 - Viewer states: `WAITING`, `LIVE` (with seconds behind), `ENDED`, `UNAVAILABLE` with a reason. Joining during a match shows "Watching starts with the next game".
 - Tests: a relay socket never receives a frame; loss, reordering and duplicates; a blocked path gives `UNAVAILABLE` and the match still starts; an `ntfy.sh`-signaled lobby streams.
 **Exit:** 2 viewers at once (needs approval for 4 SC2s, or a second PC); killing either causes no stall; a 20-minute match crosses turn 16384; the relay sees no frames.
+
+**Built 2026-12-25.** Differences from the text above:
+- The viewer's PC side is `src/liveViewer.js`; `observerStream.js` also has the direct UDP path (`DirectPath`, `SC2Tunnel` in stream-only mode with a token on every packet).
+- The viewer asks for the stream (`observer_ready`) after `observer_launch`, so no record can arrive before it is expected. Streams always start at the first record. There is no resume: after a lost connection the viewer gets the replay.
+- Joining during a match is allowed (section 1). The states are `LIVE`, `WAITING`, `ENDED` and, instead of `UNAVAILABLE`, `DELAYED REPLAY` until Phase 4a removes the replay.
+- If the recording ends after one player left but without the other one's `12`, the feed makes up that goodbye, so that no "Waiting for players" box covers the result. Only a fake SC2 has seen this.
+- Not done: keeping the viewer's window in front while it loads.
+
+**Live, localhost, 3 SC2s, 62 ms turns** (`probes/phase3/smoke.js`, git-ignored):
+- `sync`: the VO takes the viewer's identity and events, as in 3.8. 272 of 273 and 273 of 274 hashes equal Host's, through the match end; the one other is the viewer's opening turn, which always carries hash 0.
+- `kill`: a viewer joins mid-match and is force-killed. Longest turn gap Host / Guest: 93 / 65 ms before, 104 / 100 while its SC2 starts and loads, 94 / 68 while watching, 93 / 65 after the kill.
+- `end`: Guest leaves; the viewer shows "VICTORY!" with Host's name, with no box over it, and stays open.
+- The shipped path uses the viewer's own identity, so its hashes differ by design and cannot be compared.
+- **Not tested live:** two viewers, the UDP path with a real SC2 or a real NAT, 100/150 ms turns, long matches, two PCs.
 
 ### Phase 3B: Lead Observer
 Phase 0 proved two slots and following, with the shipped helper unchanged.

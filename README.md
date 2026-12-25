@@ -10,7 +10,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 - **Lobbies without port forwarding.** If a direct connection to the host fails, the lobby itself runs over a relay (a Cloudflare Worker, or `ntfy.sh` if no relay URL is set). See [What the relay does](#what-the-relay-does).
 - **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
 - **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay.
-- **Native live Observer.** One spectator per match can watch live in their own SC2, with sound, full frame rate and the native observer panels. Other spectators get a delayed replay in a single SC2 window.
+- **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone without a direct connection to the lobby host gets a delayed replay.
 - **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, automatic map sync, chat, Ready gating, match history and saved replays.
 - **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.
 
@@ -20,15 +20,15 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 |---|---|---|
 | Guest 3D input | Localhost match, Smart App Control (SAC) on and off | One external Guest had no 3D input in an earlier build; the fix is not confirmed on that PC |
 | Turn scaling | Localhost with simulated ping up to 250 ms, SAC on and off | Two real PCs; ping above 250 ms |
-| Native Observer | Localhost with three SC2s, SAC on and off | Three real PCs; matches longer than 40 s in the app (an earlier 5-minute test harness run passed) |
-| Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the native Observer | The current version between real PCs |
+| Live view | Localhost with three SC2s: joining, killing the viewer, match end | Real PCs; two or more viewers at once; matches over a minute; a relay lobby |
+| Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the live view | The current version between real PCs |
 
 ## Quick start
 
 > **Maps are not included.** A fresh download has no `.SC2Map` files, so the Host's map list stays empty until you add some. See [Adding maps](#adding-maps). Guests and Observers can skip this.
 
 1. **Requirements**
-   - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and native Observer work only on build `Base98745` (`5.0.17.98745`).
+   - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and live view work only on build `Base98745` (`5.0.17.98745`).
    - **Node.js 22 or later** (`node -v`).
    - **Host only:** at least one `.SC2Map` file ([Adding maps](#adding-maps)).
 2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it. If you close the window during a lobby or match, the server keeps running; start the `.bat` again to get the window back.
@@ -76,7 +76,7 @@ The relay carries **lobby messages and files only** (maps, observer interfaces, 
 | Directly (LAN, VPN, forwarded port) | Direct UDP for SC2's UDP, with the lobby WebSocket as fallback; SC2's TCP goes over the lobby WebSocket |
 | Through the relay | Direct UDP only. **If hole punching fails, the match cannot connect** |
 
-If hole punching fails, for example with a strict or symmetric NAT on both sides, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier. The native Observer always needs direct UDP to both players, unless all three games run on one PC.
+If hole punching fails, for example with a strict or symmetric NAT on both sides, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier. In a relay lobby, the live view needs direct UDP between the spectator and the lobby host.
 
 ## Ports and Windows Firewall
 
@@ -107,7 +107,7 @@ netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow
 - **First run:** the app downloads the package from python.org (about 12 MB) into `data/python/`.
 - **Offline PC:** download [python-3.14.11-embed-amd64.zip](https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip) elsewhere and put the zip in `data\python\` before starting the app. After that, LAN play needs no internet.
 - **Every start:** each runtime file must match a pinned SHA-256, extra files are refused, and every executable file must carry its vendor's signature. If a check fails, the helper does not run.
-- **If the helper cannot run on one PC,** the app makes that PC the SC2 match host, which does not need the Guest unlock. If it cannot run on either PC, the Guest has no 3D input. Turn scaling needs the helper on both players' PCs; the native Observer needs it on the SC2 match host's and the Observer's PC.
+- **If the helper cannot run on one PC,** the app makes that PC the SC2 match host, which does not need the Guest unlock. If it cannot run on either PC, the Guest has no 3D input. Turn scaling needs the helper on both players' PCs; the live view needs it on the SC2 match host's and the spectator's PC.
 
 ## Network and privacy
 

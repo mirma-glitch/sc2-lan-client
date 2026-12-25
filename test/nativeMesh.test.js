@@ -3,6 +3,7 @@
 const dgram = require('dgram');
 const fs = require('fs');
 const net = require('net');
+const { EventEmitter } = require('events');
 const os = require('os');
 const path = require('path');
 const test = require('node:test');
@@ -10,6 +11,7 @@ const assert = require('node:assert/strict');
 const { TurnCoordinator, startObserverGate, startObserverAttach, fitsTurn } = require('../src/sc2/turnInterval');
 const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay } = require('../src/net/nativeMesh');
 const { LobbyHost } = require('../src/net/lobbyHost');
+const { StreamReader, streamBytes } = require('../src/net/observerStream');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { SC2MatchRunner, buildPortConfig } = require('../src/sc2/launcher');
 const { LocalAppDaemon } = require('../src/server');
@@ -347,7 +349,7 @@ function wsFor(port, hello) {
     ws.addEventListener('message', (e) => { if (typeof e.data === 'string') got.push(JSON.parse(e.data)); });
     ws.addEventListener('error', reject, { once: true });
     ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ type: 'hello', hasMap: true, guestHelperStatus: { helperState: 'ok' }, turnScaling: 1, nativeObserver: 2, ...hello }));
+      ws.send(JSON.stringify({ type: 'hello', hasMap: true, guestHelperStatus: { helperState: 'ok' }, turnScaling: 1, nativeObserver: 2, viewerStream: 1, ...hello }));
       resolve({ ws, got, send: (m) => ws.send(JSON.stringify(m)), last: (type) => got.filter((m) => m.type === type).at(-1) });
     }, { once: true });
   });
@@ -416,11 +418,13 @@ test('LobbyHost: a launch with a spectator has a Virtual Observer, and the match
   assert.deepEqual([await canListen(voPort), await canListen(relayTcp)], [false, false]);
   assert.equal(o.last('launch_prepare') || o.last('turn_commit'), undefined, 'the spectator is not part of the launch');
 
-  // Until viewers get their feed (Phase 3) they watch the replay, and are told why.
-  assert.equal(view(host).mode, 'replay');
-  assert.match(view(host).reason, /not finished in this version/);
+  // The spectator gets the match itself, not the replay.
+  assert.deepEqual([view(host).mode, host.replayViewers().length], ['live', 0]);
+  await until(() => o.last('observer_launch'), 'live view');
+  assert.deepEqual([o.last('observer_launch').turnMs, o.last('observer_launch').map.name], [62, 'M']);
   host.signalJoinGame(payload);
-  await until(() => o.last('observer_match_started') && p.last('launch_join'), 'start');
+  await until(() => p.last('launch_join'), 'start');
+  assert.equal(o.last('observer_match_started'), undefined);
 
   // Verified needs the start gate and the observer.
   host.turn.report('host', { ok: true, turnMs: 62 });
@@ -495,6 +499,104 @@ test('LobbyHost: a new launch, an abort and closing the lobby release the observ
   assert.equal(observer.stopped, true);
 });
 
+test('LobbyHost: viewers join at the start or later, end alone, and get the whole match', async (t) => {
+  const l = await lobby(t, { lobbyPort: 7893, base: 6480 });
+  const { host, p, o } = l;
+  assert.equal(host.getState().spectators[0].view.mode, 'live', 'shown before the launch');
+  const listen = (who) => {
+    who.ws.binaryType = 'arraybuffer';
+    who.records = () => new StreamReader().push(Buffer.concat(who.bytes)).map((x) => x.record.type);
+    who.bytes = [];
+    who.ws.addEventListener('message', (e) => { if (typeof e.data !== 'string') who.bytes.push(streamBytes(Buffer.from(e.data))); });
+    return who;
+  };
+  listen(o);
+  const payload = await admit(l);
+  const { observer } = host.virtual;
+  const gone = (n) => ({ type: 'closed', member: 'guest', turn: n });
+  observer.history.append(gone(1));
+  await until(() => o.last('observer_launch'), 'launch');
+  await tick(80);
+  assert.equal(o.bytes.length, 0, 'nothing before they are ready');
+  o.send({ type: 'observer_ready', stream: 999 });
+  o.send({ type: 'observer_ready', stream: o.last('observer_launch').stream });
+  await until(() => o.bytes.length === 1, 'first record');
+  host.signalJoinGame(payload);
+  host.turn.report('host', { ok: true, turnMs: 62 });
+  observer.started = true;
+  observer.emit('started');
+
+  // One comes during the match, without the map at first.
+  const late = listen(await wsFor(7893, { name: 'Late', preferRole: 'caster', hasMap: false }));
+  t.after(() => late.ws.close());
+  await until(() => host.spectators.length === 2, 'late');
+  assert.deepEqual(host.spectators[1].view, { mode: 'checking', reason: 'getting the map' });
+  late.send({ type: 'map_synced' });
+  await until(() => late.last('observer_launch'), 'late launch');
+  late.send({ type: 'observer_ready', stream: late.last('observer_launch').stream });
+  await until(() => late.bytes.length === 1, 'from the first record');
+
+  // The first one's SC2 fails: only they fall back to the replay.
+  o.send({ type: 'observer_left', stream: o.last('observer_launch').stream, failed: true, reason: 'no luck' });
+  await until(() => o.last('observer_match_started'), 'replay instead');
+  assert.deepEqual([view(host).mode, view(host).reason, host.spectators[1].view.mode], ['replay', 'no luck', 'live']);
+  assert.equal(observer.stopped, false);
+  host._syncViewers();
+  assert.equal(host._viewers.size, 1, 'and they are not started again');
+
+  // The match ends. The late one still gets the rest, then the end.
+  host.resetToWaiting('Match finished');
+  observer.history.append(gone(2));
+  observer.emit('closed');
+  await until(() => late.records().at(-1) === 'end', 'complete');
+  assert.deepEqual(late.records(), ['closed', 'closed', 'end']);
+  assert.equal(late.last('observer_stop'), undefined);
+  assert.equal(host._viewers.size, 0);
+
+  // A stopped launch tells the viewers; kicking one ends their stream.
+  await readyAgain(l);
+  await admit(l);
+  host.assignPeerRole('host', host.spectators[1].peerId, 'kick');
+  assert.equal(host._viewers.size, 1);
+  host.resetToWaiting('stopped');
+  await until(() => o.last('observer_stop')?.reason === 'stopped', 'told');
+  assert.equal(host._viewers.size, 0);
+});
+
+test('LobbyHost: a spectator from the relay gets a direct path or the replay, never match data by relay', async (t) => {
+  const l = await lobby(t, { lobbyPort: 7894, base: 6500 });
+  const { host } = l;
+  const [spec] = host.spectators;
+  const peer = host.peers.get(spec.peerId);
+  const sent = [];
+  peer.ws = { isRelay: true, send: (m) => { assert.equal(Buffer.isBuffer(m), false, 'no binary data'); sent.push(m); } };
+  const of = (type) => sent.filter((m) => m.type === type);
+  host._syncViewers();
+  assert.match(of('observer_path')[0].token, /^[0-9a-f]{32}$/);
+  assert.deepEqual(host.getState().spectators[0].view, { mode: 'checking', reason: 'testing the direct connection' });
+
+  // Still unknown at the launch: the players start anyway, and the viewer follows once it works.
+  await admit(l);
+  assert.equal(view(host).mode, 'checking');
+  assert.equal(of('observer_launch').length, 0);
+  const path = host._viewerPaths.get(spec.peerId);
+  path._set('ok');
+  assert.deepEqual([view(host).mode, of('observer_launch').length], ['live', 1]);
+  path._set('blocked');
+  assert.deepEqual([view(host).mode, host.virtual.observer.stopped], ['replay', false]);
+  assert.match(view(host).reason, /direct connection was lost/);
+  assert.equal(of('observer_stop').length, 1);
+
+  // Back in the lobby it is tried again, with another token. Blocked then means no observer.
+  host.resetToWaiting('stopped');
+  assert.equal(of('observer_path').length, 2);
+  assert.notEqual(of('observer_path')[1].token, of('observer_path')[0].token);
+  host._viewerPaths.get(spec.peerId)._set('blocked');
+  assert.match(host.getState().spectators[0].view.reason, /no direct connection/);
+  await readyAgain(l);
+  assert.equal(host.prepareLaunch().launchId.length > 0 && host.virtual, null);
+});
+
 test('LobbyHost: a taken observer port means no observer, not a failed launch', async (t) => {
   const l = await lobby(t, { lobbyPort: 7892, base: 6440 });
   const busy = net.createServer();
@@ -515,6 +617,7 @@ test('LobbyHost: who prevents the Virtual Observer, and why', async (t) => {
   for (const [opts, why] of [
     [{ player: { nativeObserver: 1 } }, /P uses an older app version/],
     [{ observer: { nativeObserver: undefined } }, /older app version/],
+    [{ observer: { viewerStream: undefined } }, /older app version/],
     [{ observer: { guestHelperStatus: { helperState: 'blocked_sac' } } }, /helper is not available on their PC/],
   ]) {
     const { host, p, o } = await lobby(t, { lobbyPort: 7900 + n, base: 6460 + 20 * n, ...opts });
@@ -576,6 +679,49 @@ test('LobbyHost: players on two PCs, with either one as Match Host', async (t) =
     host.resetToWaiting('done');
     assert.equal(virtual.observer.stopped, true);
   }
+});
+
+test('app as spectator: opens the live view, keeps it when the lobby closes, and closes it on leaving', async (t) => {
+  const l = await lobby(t, { lobbyPort: 7895, base: 6600 });
+  const { host } = l;
+  const daemon = new LocalAppDaemon();
+  const runners = [];
+  daemon.guestHelperStatus = { helperState: 'ok', canRunHelper: true };
+  daemon._syncGuestMap = async () => { daemon.guestWs.send(JSON.stringify({ type: 'map_synced' })); return 'C:/m'; };
+  daemon.liveViewer.createRunner = () => {
+    const r = Object.assign(new EventEmitter(), {
+      nativeObserver: true, askToClose: () => false, launchMatch: async (o) => { r.options = o; }, abortLaunch: async () => { r.killed = true; },
+    });
+    runners.push(r);
+    return r;
+  };
+  t.after(() => daemon._leaveLobby());
+  const join = (port) => daemon._connectGuestTransport(() => Object.assign(new WebSocket(`ws://127.0.0.1:${port}`), { binaryType: 'arraybuffer' }), { playerName: 'App' }, 3000, '127.0.0.1', port, { preferRole: 'observer' });
+  const start = async (h) => {
+    await until(() => h.host.getLaunchReadiness().canLaunch, 'ready');
+    await admit(h);
+    h.host.virtual.observer.history.append({ type: 'relayed', frame: Buffer.from('x') });
+    await until(() => daemon.liveViewer.session?.runner.options, 'SC2 started');
+    await until(() => daemon.liveViewer.session.feed._relayed.length, 'stream arrives');
+  };
+  await join(7895);
+  await start(l);
+  assert.equal(daemon.matchRunner, runners[0]);
+  assert.deepEqual([runners[0].options.native.role, runners[0].options.turnMs], ['observer', 62]);
+  assert.equal(daemon.liveView.state, 'waiting');
+  assert.equal(host._viewers.size, 2, 'this one and the other spectator');
+
+  daemon._leaveLobby();
+  assert.deepEqual([runners[0].killed, daemon.matchRunner, daemon.liveView, daemon.role], [true, null, null, null]);
+  await until(() => host.spectators.length === 1 && host._viewers.size === 1, 'gone at the host');
+  assert.equal(host.virtual.observer.stopped, false, 'the match does not notice');
+
+  const second = await lobby(t, { lobbyPort: 7896, base: 6620 });
+  await join(7896);
+  await start(second);
+  second.host.close();
+  await until(() => daemon.role === null, 'lobby closed');
+  assert.deepEqual([runners[1].killed, daemon.liveViewer.active], [undefined, true], 'plays what it has');
 });
 
 test('peer PC: answers, commits and closes the native view', async () => {

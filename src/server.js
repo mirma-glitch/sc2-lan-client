@@ -12,6 +12,8 @@ const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
 const { LobbyAnnouncer } = require('./net/nativeMesh');
+const { VIEWER_STREAM_PROTOCOL, streamBytes } = require('./net/observerStream');
+const { LiveViewer } = require('./liveViewer');
 const { ConfigStore } = require('./store/config');
 const { AppWindow, profileDirFor } = require('./appWindow');
 const {
@@ -140,6 +142,8 @@ class LocalAppDaemon {
     this._guestTurn = null; // this PC's part of the lobby host's launch: { launchId, prepareMsg, turnMs, aborted, native }
     this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
     this._guestHelperProbePromise = null;
+    this.liveView = null; // this PC as a viewer: { state, behindMs }
+    this.liveViewer = this._createLiveViewer();
   }
 
   async start() {
@@ -275,6 +279,7 @@ class LocalAppDaemon {
       observerBufferStatus: this.observerBufferStatus,
       observerBufferSeconds: this.observerBufferSeconds,
       observerProgress: this.observerProgress,
+      liveView: this.liveView,
     };
   }
 
@@ -613,7 +618,8 @@ class LocalAppDaemon {
           const runner = this.matchRunner;
           await runner.stop();
           this.matchRunner = null;
-          if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
+          if (this.liveViewer.active) this.liveViewer.leave();
+          else if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
         }
         this._guestTurn = null;
         this.lastUnlockResult = null;
@@ -898,6 +904,7 @@ class LocalAppDaemon {
           hasMap: false,
           turnScaling: TURN_PROTOCOL,
           nativeObserver: NATIVE_OBSERVER_PROTOCOL,
+          viewerStream: VIEWER_STREAM_PROTOCOL,
           guestHelperStatus: this.guestHelperStatus,
           guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
         }));
@@ -905,7 +912,13 @@ class LocalAppDaemon {
 
       ws.addEventListener('message', async (ev) => {
         if (ev.data instanceof ArrayBuffer || Buffer.isBuffer(ev.data)) {
-          const frame = decodeBinaryTcpFrame(Buffer.from(ev.data));
+          const bytes = Buffer.from(ev.data);
+          const stream = streamBytes(bytes);
+          if (stream) {
+            if (this.guestWs === ws) this.liveViewer.receive(stream);
+            return;
+          }
+          const frame = decodeBinaryTcpFrame(bytes);
           if (frame && this.guestTunnel) {
             this.guestTunnel.handleBinaryTcpData(frame.connId, frame.data);
           }
@@ -1019,9 +1032,18 @@ class LocalAppDaemon {
           this._guestCommitTurn(msg);
         } else if (msg.type === 'launch_abort') {
           this._guestAbortLaunch(msg);
+        } else if (msg.type === 'observer_path') {
+          this.liveViewer.openPath(msg);
+        } else if (msg.type === 'observer_signal') {
+          this.liveViewer.signal(msg.m);
+        } else if (msg.type === 'observer_launch') {
+          this._watchLive(msg);
+        } else if (msg.type === 'observer_stop') {
+          this.liveViewer.stopped(msg);
         } else if (msg.type === 'native_stop') {
           this._guestNativeStop(msg);
         } else if (msg.type === 'launch_prepare') {
+          this.liveViewer.leave('A new match is starting');
           this._stopGuestTunnels();
           this._guestTurn = { launchId: msg.launchId, prepareMsg: null, turnMs: DEFAULT_TURN_MS, aborted: false, native: null };
           this._setMatchStatus('preparing', `Host is launching ${msg.map.name}...`);
@@ -1076,7 +1098,7 @@ class LocalAppDaemon {
           }
         } else if (msg.type === 'kicked' || msg.type === 'lobby_closed') {
           this._broadcastUi({ type: 'toast', level: 'warn', message: msg.message || 'Disconnected from lobby.' });
-          this._leaveLobby();
+          this._leaveLobby({ keepWatching: msg.type === 'lobby_closed' });
         } else if (msg.type === 'error') {
           if (!settled) {
             settled = true;
@@ -1088,7 +1110,7 @@ class LocalAppDaemon {
 
       ws.addEventListener('close', () => {
         if (this.guestWs === ws) {
-          this._leaveLobby();
+          this._leaveLobby({ keepWatching: true });
         }
       });
 
@@ -1253,13 +1275,17 @@ class LocalAppDaemon {
   }
 
   /** Leaves at once. The returned promise never rejects; it settles when lists and router are cleaned up too. */
-  _leaveLobby() {
+  /** `keepWatching`: the lobby is gone, but a live view here still plays what it has received. */
+  _leaveLobby({ keepWatching = false } = {}) {
     const cleanup = [];
+    const watching = this.liveViewer.active;
+    if (keepWatching) this.liveViewer.disconnected();
+    else this.liveViewer.close();
     // Without the lobby host nobody can confirm that both PCs use the same turn length.
     if (isScaledTurn(this._guestTurn?.turnMs) && this.guestLobbyState?.turnInterval?.phase !== 'verified') {
       this._guestAbortLaunch({ launchId: this._guestTurn.launchId, reason: 'Lost the lobby connection during launch' });
     }
-    if (this.role === 'guest' && this.matchRunner?.nativeObserver) this._leaveNativeMatch('The observer left the lobby');
+    if (this.role === 'guest' && !watching && this.matchRunner?.nativeObserver) this._leaveNativeMatch('The observer left the lobby');
     this._guestTurn = null;
     this._stopHostLiveReplayProducer();
     this._stopObserverInitialBufferCountdown();
@@ -1943,6 +1969,45 @@ class LocalAppDaemon {
     return { data, seq, matchEnded };
   }
 
+  // --- Watching live: this PC's own SC2 plays the match history of the lobby host's observer ---
+
+  _createLiveViewer() {
+    return new LiveViewer({
+      send: (msg) => {
+        if (this.guestWs?.readyState !== 1) return;
+        try { this.guestWs.send(JSON.stringify(msg)); } catch { /* the connection is closing */ }
+      },
+      createRunner: () => {
+        const config = this.configStore.get();
+        const sc2Root = config.sc2Root || detectSC2Root();
+        return new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+      },
+      prepareFiles: async ({ map, observerInterface }) => {
+        if (observerInterface) await this._syncGuestInterface(observerInterface).catch(() => {});
+        return this.guestSyncedMapPath || this._syncGuestMap(map);
+      },
+      onView: (view) => {
+        this.liveView = view;
+        this._broadcastUi({ type: 'live_view', liveView: view });
+      },
+      onRunner: (runner, message, failed) => {
+        this.matchRunner = runner;
+        runner?.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+        this._setMatchStatus(runner ? 'preparing' : failed ? 'error' : 'idle', message);
+      },
+    });
+  }
+
+  _watchLive(msg) {
+    if (this.matchRunner && !this.liveViewer.active) {
+      this.liveViewer.send({ type: 'observer_left', stream: msg.stream, failed: true, reason: 'StarCraft II is already in use on their PC' });
+      return;
+    }
+    this._stopObserverInitialBufferCountdown();
+    this._observerAutoLaunchPending = false;
+    this.liveViewer.launch(msg);
+  }
+
   _startObserverInitialBufferCountdown() {
     this._stopObserverInitialBufferCountdown();
     this._tickObserverInitialBuffer();
@@ -2110,7 +2175,8 @@ class LocalAppDaemon {
         // SC2 goes first: the tunnels must still be up for it to leave the match properly.
         if (!await settleWithin(runner.stop(), RUNNER_STOP_LIMIT_MS)) await settleWithin(runner.abortLaunch(), 1000);
         this.matchRunner = null;
-        if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
+        if (this.liveViewer.active) this.liveViewer.leave();
+        else if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
       }
       const inLobby = Boolean(this.role);
       const left = this._leaveLobby();

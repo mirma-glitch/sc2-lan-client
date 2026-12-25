@@ -294,6 +294,10 @@ class SC2MatchRunner extends EventEmitter {
       message: `Connected to SC2 ${pingResp.ping?.gameVersion || ''} (Base ${baseBuild || '?'})`,
     });
 
+    this._closesFreely = Boolean(native?.lobbyOpen); // a viewer: no player waits for this SC2
+    await native?.lobbyOpen;
+    if (this._endedEmitted) throw new Error('Launch was cancelled');
+
     const watchesStart = native && native.role !== 'guest';
     if (watchesStart || turnMs !== DEFAULT_TURN_MS) await this._armHelper(turnMs, baseBuild, native?.role);
 
@@ -1036,7 +1040,7 @@ class SC2MatchRunner extends EventEmitter {
    * @returns {boolean} false: not observing, or the user already asked and wants to force it
    */
   askToClose() {
-    if (!this.observing || !this.proc?.pid || Date.now() - this._askedToCloseAt < FORCE_CLOSE_MS) return false;
+    if (!this.observing || this._closesFreely || !this.proc?.pid || Date.now() - this._askedToCloseAt < FORCE_CLOSE_MS) return false;
     this._askedToCloseAt = Date.now();
     execFile('taskkill', ['/PID', String(this.proc.pid)], { windowsHide: true, timeout: 5000 }, () => {}); // no /F
     return true;

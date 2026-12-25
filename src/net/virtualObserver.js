@@ -65,13 +65,18 @@ class MatchHistory {
   }
 }
 
-/** One TCP link to a player: framing, sequence numbers and the acknowledgements SC2 expects. */
+/**
+ * One TCP link to an SC2: framing, sequence numbers and the acknowledgements it expects.
+ * `session`: number of the next session frame from here, needed by whoever sends a leave frame.
+ */
 class PlayerLink {
-  constructor(socket, sender, { onFrame, onData = () => {}, onBroken, onClose }) {
+  constructor(socket, sender, { onFrame, onData = () => {}, onBroken, onClose, session = null }) {
     this.socket = socket;
     this.closed = false;
+    this._session = session;
+    this._sessionExpected = 0;
     this.newestTurn = null; // full counter value, not the 16 bits on the wire
-    this._sender = sender;
+    this.sender = sender;
     this._loadSent = 0;
     this._loadExpected = 0;
     this._lastLeave = null;
@@ -103,12 +108,25 @@ class PlayerLink {
   }
 
   sendLoad(value) {
-    this.send(wire.buildLoad({ seq: this._loadSent, ack: this._loadExpected, sender: this._sender, value }));
+    this.send(wire.buildLoad({ seq: this._loadSent, ack: this._loadExpected, sender: this.sender, value }));
     this._loadSent = wire.next(this._loadSent);
   }
 
+  /** Passes on another member's parsed leave frame with this link's own numbers. */
+  sendLeave({ memberCode, member, lastTurn, reason }) {
+    this.send(wire.buildLeave({
+      seq: this._nextSession(), ack: this._sessionExpected, sender: this.sender, memberCode, member, lastTurn, reason,
+    }));
+  }
+
+  _nextSession() {
+    const n = this._session;
+    this._session = wire.next(n);
+    return n;
+  }
+
   _short(op, seq, ack) {
-    this.send(wire.buildShort(op, { seq, ack, sender: this._sender }));
+    this.send(wire.buildShort(op, { seq, ack, sender: this.sender }));
   }
 
   /** Answers what needs an answer. False: a repeated leave frame, already handled. */
@@ -116,8 +134,9 @@ class PlayerLink {
     const op = wire.opcode(frame);
     const seq = wire.seqOf(frame);
     const expected = wire.next(seq);
+    if ([OP.HELLO, OP.JOIN, OP.KEEPALIVE, OP.KEEPALIVE_REPLY, OP.LEAVE].includes(op)) this._sessionExpected = expected;
     if (op === OP.KEEPALIVE) {
-      this._short(OP.KEEPALIVE_REPLY, wire.ackOf(frame), expected);
+      this._short(OP.KEEPALIVE_REPLY, this._session === null ? wire.ackOf(frame) : this._nextSession(), expected);
     } else if (op === OP.TURN_ACK) {
       const n = wire.next((this.newestTurn ?? 0) & 0xffff);
       this._short(OP.TURN_ACK, n, n);
@@ -470,4 +489,4 @@ class LobbyWatcher {
   }
 }
 
-module.exports = { VirtualObserver, MatchHistory, LobbyWatcher, TIMEOUTS };
+module.exports = { VirtualObserver, MatchHistory, PlayerLink, LobbyWatcher, TIMEOUTS };

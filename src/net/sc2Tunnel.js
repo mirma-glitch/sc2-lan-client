@@ -2,6 +2,7 @@
 
 const os = require('os');
 const net = require('net');
+const crypto = require('crypto');
 const dgram = require('dgram');
 const { discoverStunEndpoint } = require('./stun');
 
@@ -18,6 +19,7 @@ const MAGIC_TACK = Buffer.from('SC2K');  // 12B: [4B magic][4B cumulativeAckSeq]
 const RUDP_OP_OPEN = 1;
 const RUDP_OP_DATA = 2;
 const RUDP_OP_CLOSE = 3;
+const RUDP_OP_STREAM = 4; // bytes for onStream, no TCP connection
 const RUDP_MAX_CHUNK = 960;
 const RUDP_WINDOW = 64;        // Pipelined sliding window: up to 64 unacked SC2T frames in flight simultaneously
 const RUDP_FEC_DEPTH = 3;      // 3x redundant FEC bundling on SC2T frames (eliminates 250-500ms HoL stalls on 1% loss)
@@ -80,6 +82,8 @@ class SC2Tunnel {
     onRemoteUdp = () => {}, // every UDP packet from the remote SC2
     onTcpData = () => {}, // (connId, chunk, inbound) for every piece of TCP data
     extraTcp = null, // second TCP link: { bind } listens here, { target } is where the peer's end leads
+    onStream = null, // stream only: no SC2 on either side, just sendStream() to the peer's onStream(bytes)
+    token = null, // Buffer that ends every UDP packet; packets without it are ignored. Both peers need the same
   }) {
     this.role = role;
     this.sc2Role = sc2Role || role;
@@ -100,13 +104,17 @@ class SC2Tunnel {
     this.onRemoteUdp = onRemoteUdp;
     this.onTcpData = onTcpData;
     this.extraTcp = extraTcp || {};
+    this.onStream = onStream;
+    this.token = token;
     this.lastHeardAt = 0;
     this.failed = false;
 
     const srv = portConfig?.serverPorts;
     const cli = portConfig?.clientPorts[clientIndex] || portConfig?.clientPorts[0];
 
-    if (ports) {
+    if (onStream) {
+      this.relayMode = true; // the reliable link over direct UDP is all there is
+    } else if (ports) {
       this.bindUdpPort = ports.bind.gamePort;     // Impersonate the remote SC2 locally
       this.bindTcpPort = ports.bind.basePort;
       this.targetUdpPort = ports.target.gamePort; // Deliver to the local SC2
@@ -178,6 +186,7 @@ class SC2Tunnel {
 
     // 1. Start Direct WAN UDP socket + FEC + ping probe
     await this._startWanUdp();
+    if (this.onStream) return;
 
     // 2. Bind local UDP proxy socket (talks to local SC2_x64.exe on 127.0.0.1)
     this.localUdp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -294,6 +303,33 @@ class SC2Tunnel {
     }
   }
 
+  /** Stream only. Everything arrives once and in order, or not at all if the path is gone. */
+  sendStream(bytes) {
+    for (let off = 0; off < bytes.length; off += RUDP_MAX_CHUNK) {
+      this._sendRudpControl(RUDP_OP_STREAM, '', bytes.subarray(off, off + RUDP_MAX_CHUNK));
+    }
+  }
+
+  /** Stream bytes the peer has not confirmed yet (rounded up to whole packets). */
+  get unconfirmedBytes() {
+    return this.rudpUnacked.size * RUDP_MAX_CHUNK;
+  }
+
+  _sendWan(pkt, peer) {
+    if (!this.wanUdp || !peer) return;
+    const out = this.token ? Buffer.concat([pkt, this.token]) : pkt;
+    try {
+      this.wanUdp.send(out, 0, out.length, peer.port, peer.address);
+    } catch { /* closing, or a transient send error */ }
+  }
+
+  /** The packet without its token, or null if it has none. */
+  _checkToken(msg) {
+    if (!this.token) return msg;
+    const at = msg.length - this.token.length;
+    return at >= 0 && crypto.timingSafeEqual(msg.subarray(at), this.token) ? msg.subarray(0, at) : null;
+  }
+
   _getRudpRtoMs() {
     const srtt = this.rudpSrttMs !== null ? this.rudpSrttMs : this.pingMs;
     if (srtt === null || !Number.isFinite(srtt)) return RUDP_DEFAULT_RTO_MS;
@@ -315,9 +351,7 @@ class SC2Tunnel {
     }
 
     if (frames.length === 1) {
-      try {
-        this.wanUdp.send(primaryPkt, 0, primaryPkt.length, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
-      } catch { /* ignore */ }
+      this._sendWan(primaryPkt, this.remoteUdpPeer);
       return;
     }
 
@@ -330,9 +364,7 @@ class SC2Tunnel {
       f.copy(out, offset + 2);
       offset += 2 + f.length;
     }
-    try {
-      this.wanUdp.send(out, 0, out.length, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
-    } catch { /* ignore */ }
+    this._sendWan(out, this.remoteUdpPeer);
   }
 
   _sendRudpControl(op, connId, dataBuf) {
@@ -414,6 +446,9 @@ class SC2Tunnel {
         this.handleBinaryTcpData(item.connId, item.data);
       } else if (item.op === RUDP_OP_CLOSE) {
         this._closeLocalTcpConn(item.connId);
+      } else if (item.op === RUDP_OP_STREAM) {
+        this.onStream?.(item.data);
+        if (this.closed) return; // stopped by the receiver
       }
     }
 
@@ -431,9 +466,7 @@ class SC2Tunnel {
     MAGIC_TACK.copy(ack, 0);
     ack.writeUInt32BE(cumAck, 4);
     ack.writeUInt32BE(sackMask >>> 0, 8);
-    try {
-      this.wanUdp.send(ack, 0, 12, rinfo.port, rinfo.address);
-    } catch { /* ignore */ }
+    this._sendWan(ack, rinfo);
   }
 
   _handleRudpPacket(buf, rinfo) {
@@ -534,11 +567,7 @@ class SC2Tunnel {
       offset += 6 + item.payload.length;
     }
 
-    try {
-      this.wanUdp.send(out, 0, out.length, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
-    } catch {
-      // ignore transient send errors
-    }
+    this._sendWan(out, this.remoteUdpPeer);
   }
 
   _handleRedundantUdp(buf) {
@@ -639,9 +668,7 @@ class SC2Tunnel {
     const pkt = Buffer.allocUnsafe(12);
     MAGIC_PING.copy(pkt, 0);
     pkt.writeBigUInt64BE(BURST_PING_FLAG | BigInt(seq), 4); // peers echo these 8 bytes as they are
-    try {
-      this.wanUdp.send(pkt, 0, 12, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
-    } catch { /* counts as lost */ }
+    this._sendWan(pkt, this.remoteUdpPeer);
   }
 
   _emitStats() {
@@ -657,8 +684,9 @@ class SC2Tunnel {
       this.wanUdp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       this.wanUdp.on('error', () => {});
 
-      this.wanUdp.on('message', (msg, rinfo) => {
-        if (this.closed || msg.length < 4) return;
+      this.wanUdp.on('message', (packet, rinfo) => {
+        const msg = this._checkToken(packet);
+        if (this.closed || !msg || msg.length < 4) return;
         this.lastHeardAt = Date.now();
         const tag = msg.subarray(0, 4);
 
@@ -666,9 +694,7 @@ class SC2Tunnel {
           this.remoteUdpPeer = { address: rinfo.address, port: rinfo.port };
           const becameReady = !this.directUdpReady;
           this.directUdpReady = true;
-          try {
-            this.wanUdp.send(MAGIC_ACK, 0, MAGIC_ACK.length, rinfo.port, rinfo.address);
-          } catch { /* ignore */ }
+          this._sendWan(MAGIC_ACK, rinfo);
           if (becameReady) {
             this._emitStats();
             this._flushRudp();
@@ -720,9 +746,7 @@ class SC2Tunnel {
           const pong = Buffer.allocUnsafe(12);
           MAGIC_PONG.copy(pong, 0);
           msg.copy(pong, 4, 4, 12);
-          try {
-            this.wanUdp.send(pong, 0, 12, rinfo.port, rinfo.address);
-          } catch { /* ignore */ }
+          this._sendWan(pong, rinfo);
           return;
         }
 
@@ -801,9 +825,7 @@ class SC2Tunnel {
           }
         }
         for (const t of targets) {
-          try {
-            this.wanUdp.send(MAGIC_HELLO, 0, MAGIC_HELLO.length, t.port, t.address);
-          } catch { /* ignore */ }
+          this._sendWan(MAGIC_HELLO, t);
         }
       };
 
@@ -835,9 +857,7 @@ class SC2Tunnel {
         const pkt = Buffer.allocUnsafe(12);
         MAGIC_PING.copy(pkt, 0);
         pkt.writeBigUInt64BE(BigInt(Date.now()), 4);
-        try {
-          this.wanUdp.send(pkt, 0, 12, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
-        } catch { /* ignore */ }
+        this._sendWan(pkt, this.remoteUdpPeer);
       }, this.silenceMs ? 500 : 2000);
     } catch {
       if (this.wanUdp) {
@@ -880,9 +900,7 @@ class SC2Tunnel {
     if (msg.type === 'tunnel_stun' && msg.ip && msg.port) {
       this.stunPeer = { address: String(msg.ip), port: parseInt(msg.port, 10) };
       if (!this.directUdpReady && this.wanUdp) {
-        try {
-          this.wanUdp.send(MAGIC_HELLO, 0, MAGIC_HELLO.length, this.stunPeer.port, this.stunPeer.address);
-        } catch { /* ignore */ }
+        this._sendWan(MAGIC_HELLO, this.stunPeer);
       }
       return;
     }

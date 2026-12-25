@@ -7,22 +7,17 @@ Only work that is **not built yet**. What exists today is in the [README](../REA
 ### 1. Real-PC verification
 Everything since turn scaling was tested on one PC only.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
-- **Three PCs:** native Observer with real hole punching between Observer and Guest, a match longer than 40 s, clean exit, and a dropped connection.
+- **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, and the match end.
 - Also cover packet loss and a relay lobby whose hole punch fails.
 
 ### 2. Turn pacing at 150 ms
 The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: check motion, speed and input delay by hand on two real PCs at 170-275 ms RTT. SC2 does not save the value when it closes (checked).
 
-### 3. PR 4 R&D: wire-side virtual observer
-**Goal:** observers who cannot slow the players down, and more than one of them.
-- **Virtual Observer:** the app takes the observer's place in the lockstep, so a slow or crashed spectator never stalls the match.
-- **1-to-N live fan-out:** the app passes the live turn stream on to several spectator SC2s.
-- **Lead Observer camera follow:** spectators can follow one lead observer's camera inside their own SC2.
-
-Open questions, to answer before any code in `src/`:
-- How the `value16` field in each `0x0b` turn frame is derived. Raw replay of host frames failed, and this is the main suspect ([wire format](OBSERVER_AND_REFEREE_GUIDE.md#lan-wire-format)).
-- Whether a spectator SC2 fed this way can take an observer slot instead of a player's.
-- How to read and move the camera: a native Observer answers no API requests.
+### 3. PR 4: Lead Observer and clean-up
+The Virtual Observer and the live view for all spectators are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
+- **Phase 3 exit list:** two viewers at once and a 20-minute match on real SC2s.
+- **Phase 3B, Lead Observer:** spectators can follow one person's camera inside their own SC2.
+- **Phase 4:** remove the delayed replay and the native Observer's code, and stop Cloudflare use during matches.
 
 ## Later
 
