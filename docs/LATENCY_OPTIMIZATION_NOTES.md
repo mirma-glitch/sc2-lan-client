@@ -1,182 +1,96 @@
-# Global WAN & Cross-Region Latency Optimization Notes
+# Latency Notes
 
-**Project:** SC2 LAN Client (`e:\sc2 lan`, `SC2_x64.exe` `Base98745`)  
-**Target Regions:** Primary **NA, EU, KR**, plus full global support for **LA/SA (Latin & South America), CN (China), Middle East (ME), Africa (AF), SEA/Other Asia, and AUS/OCE**.  
-**Already Implemented:** STUN bidirectional UDP NAT hole-punching (`src/net/stun.js`), Zero-Port-Forward Relay Lobby + **Pipelined 64-Frame Reliable TCP-over-UDP (`SC2T`/`SC2F`/`SC2K`) with 3x FEC Bundling, 32-bit SACK Bitmask, 2-OOO Fast Retransmit & SRTT-Based Adaptive RTO** (`src/net/sc2Tunnel.js`, `src/net/relayLobby.js`), 3x Sliding-Window FEC (`REDUNDANCY_DEPTH = 3` for `SC2R` UDP), zero-Base64 binary WebSocket TCP bridge (`TCP_NODELAY` on all local `127.0.0.1` sockets), live UDP RTT & recovered-packet telemetry (**verified live NL ↔ LT behind NAT with ~1s punch and low ping**).
+What limits speed and responsiveness at high ping, what is built, and which ideas are still open. SC2 `Base98745`.
 
----
+> **Test status:** measurements are from one PC with simulated ping, unless noted. Two real PCs are still open.
 
-## 0. 250 ms RTT Diagnosis: Slow Motion vs. Input Delay (`SC2Tunnel` + SC2 `-listen` Lockstep)
+## 1. How SC2 behaves in LAN mode
 
-During live ~250 ms RTT testing, matches exhibited **slow-motion simulation** instead of normal `1.0x` game speed with ~250 ms click delay. Because SC2's ~16 Hz lockstep turn frames (`0x0b`) run over the **TCP `basePort`** (see `GUEST_NATIVE_INPUT_SPEC.md` §9.1), both the transport layer and SC2's `-listen` lockstep behavior were audited:
+- Each player sends one turn frame per turn over TCP (`basePort`). A turn is 62 ms, about 16 per second.
+- SC2 keeps about 2 turns of lead. **If 2 turns do not cover the RTT, the whole game slows down** instead of only adding input delay: about 0.47x speed at 250 ms RTT.
+- Both players get the same delay, whoever hosts.
+- **No dynamic turn buffer was found for LAN.** The turn length is a constant in the LAN setup code. The adaptive buffer names in the binary belong to Battle.net code or have no reference in the network code. `ClientTurnBuffer` in `Variables.txt` only changes the local catch-up threshold and does not fix the slowdown.
 
-### 1. Root Cause Found & Fixed in `SC2Tunnel` (`src/net/sc2Tunnel.js`)
-- **Hardcoded 80 ms Retransmit Storm:** The previous `SC2T`/`SC2K` RUDP loop used a fixed `80 ms` retransmit timeout. At `250 ms` RTT, **every single `SC2T` turn frame timed out and retransmitted 3+ times before its `SC2K` ACK could return**, flooding the UDP link and creating reordering/queuing stalls.
-- **No SACK / No Fast Retransmit & 1x Unbundled `SC2T`:** Unlike UDP (`SC2R`), `SC2T` had no FEC bundling and only cumulative ACKs — losing a single `SC2T` packet at 250 ms RTT caused a **250–500 ms head-of-line stall** on SC2's lockstep TCP stream.
-- **Implemented Upgrade:**
-  - **64-frame pipelined sliding window** (`RUDP_WINDOW = 64`), zero stop-and-wait throttling.
-  - **3x redundant FEC bundling (`SC2F`)** on `SC2T` frames (MTU-safe `<= 1200B`), recovering single-packet drops in ~50–60 ms instead of 250–500 ms.
-  - **12-byte `SC2K` cumulative ACK + 32-bit SACK bitmask** with **Fast Retransmit** after 2 out-of-order SACKed packets.
-  - **Adaptive SRTT-based RTO** (`max(40 ms, 1.25 * srtt)`, `350 ms` initial default) — zero spurious retransmit storms at 250 ms RTT.
-  - **`socket.setNoDelay(true)` (`TCP_NODELAY`)** verified on every local `127.0.0.1` TCP socket on both Host and Guest.
-  - **Verified via `test/sc2Tunnel.test.js`:** Sustains **16+ Hz in-order delivery** under simulated **250 ms RTT + 5% deterministic packet loss** with FEC/SACK recovery and zero timeout storms.
+## 2. Turn length scaled to RTT (built)
 
-### 2. Remaining Engine-Level Factor: SC2 `-listen` Mode's LAN Lockstep Turn-Delay Floor
-- Even over **raw direct TCP** (with zero tunnel overhead), `SC2_x64.exe` in offline `-listen` LAN mode initializes `NNet::Game` with a **LAN-tuned lockstep turn-delay window** (typically 2–3 game turns ≈ 125–187 ms at 16 Hz).
-- When real end-to-end RTT exceeds `turnDelay * turnInterval` (e.g. `250 ms RTT > ~187 ms`) and SC2's LAN lockstep estimator does not expand the turn-delay cap fast enough (or caps it for LAN), each simulation turn briefly waits on the remote peer's `0x0b` frame before stepping — causing slow motion (measured: about `0.47x` at 250 ms RTT with default 62 ms turns) rather than `1.0x` speed with a longer command buffer.
-- Eliminating all tunnel-induced stalls via `SC2F` 3x FEC + SACK + adaptive RTO ensures SC2 receives the cleanest possible 16+ Hz turn stream at the true fiber RTT floor; the remaining slowdown is fixed by longer turns (next section).
+Code: `src/sc2/turnInterval.js`, `src/sc2/helper/turn_interval.py`.
 
-### 3. Implemented: turn length scaled to RTT (`src/sc2/turnInterval.js`, `src/sc2/helper/turn_interval.py`)
-Full speed needs about 2 turns to cover the RTT, so high-ping matches use longer turns. The cost is input delay, so low-ping matches keep SC2's default and never run the helper.
-
-| Median RTT (higher of both peers) | Turn | Derived `136B0` |
-| :--- | :---: | :---: |
-| up to 100 ms, same PC, AI, or RTT unknown | 62 ms (default) | 258 |
+| Median RTT between the players | Turn | Derived `136B0` |
+|---|---|---|
+| Up to 100 ms, same PC, AI, or unknown | 62 ms (default) | 258 |
 | 101-165 ms | 100 ms | 413 |
-| above 165 ms | 150 ms | 618 |
+| Above 165 ms | 150 ms | 618 |
 
-- The next tier up is used if p90 RTT is above 2 turns.
-- **Measuring:** after `launch_prepare` both peers wait up to 6 s for the game path, then send 12 pings 100 ms apart. Relay lobbies use direct UDP, others the lobby WebSocket, because that is where the turn frames travel. The normal lobby ping is not used: on relay lobbies it times the cloud relay.
-- **Agreeing:** `turn_rtt` -> `turn_propose` -> `turn_accept` -> `turn_commit` / `launch_join`. Older clients, a blocked helper, a refusal or a timeout mean 62 ms on both. SC2 starts only after this.
-- **Applying:** the helper is armed before `CreateGame`/`JoinGame`, polls every 5 ms without suspending SC2, then suspends it once to re-check, write `g_netSession+0x12608` (4 bytes) and read it back. It then waits for the engine to derive `136B0`. The Guest unlock starts only after that.
-- **Failing:** unless both PCs confirm the same value, `launch_abort` closes both SC2s, and that lobby uses 62 ms from then on. Nothing is saved to the config.
-- **Known trade-off, for later:** at 250 ms RTT with 150 ms turns, speed held about 1.01x but motion looked noticeably choppy (user, hands-on, 2026-12-25). Likely causes, not confirmed: the smoothing write `0x05686024` is left out, and the single-PC delay proxy adds jitter. Follow-up: check pacing on two real PCs, with and without `0x05686024 = 4096` (in the earlier A/B it evened out motion but cost about 3% speed and 45 ms input delay).
+- The higher value of both PCs counts. The next tier is used if p90 RTT is above 2 turns.
+- **Above 275 ms RTT the lobby warns that the game may still run slowly.** Testing covered 250 ms with +/-25 ms jitter.
+- **Only the two players pick the tier.** A native Observer whose connection does not fit it gets the delayed replay ([limits](OBSERVER_AND_REFEREE_GUIDE.md#who-gets-it)).
+- **Measuring:** after `launch_prepare` each PC waits up to 6 s for the game path, then sends 12 pings 100 ms apart. Relay lobbies measure direct UDP, others the lobby WebSocket, because that is where the turn frames travel.
+- **Agreeing:** `turn_rtt` -> `turn_propose` -> `turn_accept` -> `turn_commit` / `launch_join`. An older client, a blocked helper, a refusal or a timeout means 62 ms on both.
+- **Applying:** the helper writes `g_netSession+0x12608` once (4 bytes, SC2 suspended) before match init, and waits until the engine has derived `136B0` from it. Writing it later makes things worse (0.424x), because `136B0` stays at its old value.
+- **Failing:** unless both PCs confirm the same value, `launch_abort` closes both SC2s, and that lobby uses 62 ms from then on.
 
----
+### Results
 
-## 1. Fundamental Physics, Regional Corridors & Engine Constraints
+| Test | Speed | Notes |
+|---|---|---|
+| 62 ms turns, 250 ms RTT | 0.47x | The original problem |
+| 150 ms turns, 250 ms RTT, 20 s | 1.01x | Through the app |
+| 100 ms turns, 130 and 165 ms RTT, 20 s | 1.01x | Through the app; one run forced to 100 ms at 165 |
+| 150 ms turns, 250 ms RTT +/-25 ms, 2% loss, 3 min | 0.989x | Harness, about 500 commands, none lost, no desync seen |
+| Same, plus `0x05686024 = 4096` | 0.958x | Smoother, see below |
 
-The total perceived delay between clicking a unit and seeing it react is:
+The PR 2 app runs probably bypassed the delayed path for TCP. The later 150 ms runs with an Observer (about 260 ms ping) did go through it and held 1.01x. The 100 ms tier was not repeated that way.
 
-```text
-Total Delay = T_OS_Input (1–8ms)
-            + T_SC2_TurnBuffer (45–250ms)   <-- Huge optimization target!
-            + T_Tunnel_Runtime (2–25ms)     <-- Fixable (Node GC / timer jitter)
-            + T_Network_RTT (Physics floor) <-- Subsea/terrestrial fiber floor by corridor
-            + T_Render_DWM (5–50ms)         <-- Fixable (DWM / VSync / FPS)
-```
+### Known trade-off: choppy motion at 150 ms
+At 250 ms RTT with 150 ms turns, speed was right but motion looked noticeably choppy (hands-on, 2026-12-25). The cause is not confirmed. Two candidates: jitter from the one-PC test setup, and the missing smoothing write.
 
-### Typical Fiber-Floor RTTs & Regional Routing Quirks
-| Corridor | Approximate Fiber-Floor RTT | Common ISP / Routing Bottlenecks |
-| :--- | :---: | :--- |
-| **NA East ↔ EU West** | ~75–105 ms | Cleanest transatlantic fiber; main issues are home Wi-Fi & bufferbloat |
-| **NA West ↔ KR / JP / TW** | ~110–145 ms | Transpacific subsea cables; consumer ISP BGP detours & CGNAT |
-| **EU ↔ KR / SEA** | ~175–220 ms | Often misrouted via US instead of direct Eurasia/Red Sea fiber (IPv6 / Mesh Relay huge win) |
-| **NA ↔ LA / SA (Brazil/Chile/Arg)** | ~110–170 ms | Asymmetric ISP transit & packet loss spikes (Adaptive FEC huge win) |
-| **EU ↔ Middle East / Africa** | ~60–160 ms | Subsea cable detours (e.g., Africa routed via Marseille/London); high CGNAT/Symmetric NAT rate |
-| **CN (China) ↔ Global** | ~130–250+ ms | Heavy international gateway congestion, **UDP QoS throttling/policing**, & Symmetric NAT (Smart Adaptive FEC + Multi-Port ECMP + Peer Mesh/Relay critical) |
-| **AUS / OCE ↔ NA / SEA / EU** | ~90–290 ms | Long subsea hops (Sydney↔Singapore ~90 ms, Sydney↔LA ~155 ms, Sydney↔EU ~260–300 ms) |
+| 3-minute test at 250 ms RTT | Without smoothing (shipped) | `0x05686024 = 4096` |
+|---|---|---|
+| Speed | 0.989x | 0.958x |
+| Input delay, p50 / p90 | 240 / 304 ms | 288 / 352 ms |
+| Time between game steps, p10 / p50 / p90 (ideal 45 ms) | 23 / 45 / 77 ms | 44 / 46 / 47 ms |
+| Gaps over 70 ms | 13.7% | 1.1% |
 
-### Why True ShieldBattery-Style Rollback Is Not Feasible in `SC2_x64.exe`
-- **Brood War (ShieldBattery):** ~15–30 MB flat single-threaded simulation state (24 FPS, 28 years of RE) — snapshotting and re-simulating 4–8 frames in `<10 ms` is feasible.
-- **StarCraft II (`SC2_x64.exe`):** Live simulation heap is **~1.15 GB across 1.31 million heap blocks**, heavily multithreaded (Havok physics, NavMesh, Actor/Sound/Galaxy VM), with `.text` mapped `SEC_NO_CHANGE`. External state snapshotting + multi-frame re-simulation in `<10 ms` is impossible without Blizzard's source code.
+Smoothing was left out by user decision. A comparison on two real PCs is on the [roadmap](ROADMAP.md).
 
-### Why Direct P2P Already Gives Equal Ping (Host-Independent)
-- Unlike Battle.net (where a KR server gives Korea 10 ms and Europe 260 ms), SC2's `PortSet` lockstep over direct P2P is **inherently symmetric**: Host cannot execute turn $T + d$ until Guest's turn packet arrives, and vice versa. Both players experience the exact same command latency regardless of who hosts.
+### Engine details
+- `0x12608 = 1000 / session[+0xB0]`; `+0xB0` = 16 turns/s, set as a constant in the LAN config builder at `0x0157F160`.
+- The `136xx` fields belong to a static object at `0x05686370`: `136A4` = game-loop length, `136B0` = turn length, `136AC` = loop budget (fixed-point, `0x1000` = 1.0).
+- `136B0 = (turnMs + 1) * 4096 / 1000`, set in match init at `0x01541B84`, about 4.5 s after the session appears.
+- Speed model: `(136B0 / 136A4) * 1000 / turnMs / 22.4`. It predicted 22.86 loops/s; 22.85 was measured.
+- Changing `136B0` during a match risks a desync: both clients would have to switch on the same turn.
 
----
+## 3. Tunnel (built)
 
-## 2. Dramatic Ping & Responsiveness Improvements **WITHOUT** Midpoint Servers
+Code: `src/net/sc2Tunnel.js`. Which lobby uses which path: [Match traffic](ARCHITECTURE_AND_SAFETY.md#match-traffic).
 
-You cannot beat the speed of light in fiber (~180–210 ms RTT for KR↔EU), **but** real-world KR↔EU matches often feel like **350–500 ms** due to bad ISP routing, jitter-induced lockstep over-buffering, Node.js GC stalls, and DWM display lag. Eliminating those can cut **100–200 ms of real + perceived latency** with **zero self-hosted servers**.
+- **UDP:** STUN, two-way hole punching, and each packet bundled with the previous two (`SC2R`), so a single loss needs no resend.
+- **Reliable TCP-over-UDP** for relay lobbies and Observer connections: 64-frame window, 3x FEC (`SC2F`), 32-bit SACK, fast retransmit after 2 later packets, retransmit timeout `max(40 ms, 1.25 x srtt)` (350 ms before the first sample).
+- `TCP_NODELAY` on every local socket; bundles stay below 1200 bytes.
+- A fixed 80 ms retransmit timeout used to cause resend storms at 250 ms RTT.
+- `test/sc2Tunnel.test.js` holds 16+ frames/s in order at 250 ms RTT with 5% loss.
+- One earlier version was checked on a real cross-country link (Netherlands - Lithuania): about 1 s to punch, low ping.
 
-### A. Dual-Stack IPv4 + IPv6 Packet Racing (0 Servers, Free — Often 20–60 ms Lower RTT)
-- Many Korean and European ISPs use **completely different BGP routing tables for IPv6 vs. IPv4** — IPv6 often bypasses congested CGNAT/NAT444 gateways and takes newer, shorter submarine/terrestrial fiber paths.
-- **How to implement in `SC2Tunnel`:**
-  - Open **both** a `udp4` and a `udp6` socket during NAT hole-punching.
-  - Send each `SC2R` FEC datagram over **both** IPv4 and IPv6 simultaneously.
-  - Your existing `seenSeq` deduplicator automatically accepts whichever packet arrives first on every single tick!
-  - **Bonus:** Zero extra latency, instant failover if one stack has a transient routing hiccup.
+## 4. Ideas, not built
 
-### B. Multi-Interface Racing (Direct ISP + Free Backbone VPN like Cloudflare WARP — 30–70 ms Lower RTT)
-- Without *you* hosting or paying for any relay servers, players can optionally run a free backbone tunnel (e.g., **Cloudflare WARP** / WireGuard, which routes KR↔EU over Cloudflare's private backbone fiber instead of cheap consumer ISP transit).
-- **How to implement in `SC2Tunnel`:**
-  - Bind a second UDP socket to the secondary OS network interface (if present) and race packets over **Direct ISP UDP + Secondary Interface UDP** simultaneously, deduplicating by `seq`.
-  - Automatically gets $\min(\text{RTT}_{\text{ISP}}, \text{RTT}_{\text{Backbone}})$ on every single packet with zero manual server picking.
+No gain below has been measured in this app. Earlier versions of this file listed large savings from shrinking an adaptive SC2 buffer; section 1 shows no such buffer in LAN mode, so those numbers were dropped.
 
-### C. Move the UDP Hot-Path Out of Node.js Into a Native High-Priority Bridge (Eliminates Lockstep Over-Buffering: 45–135 ms Saved!)
-- **Why this matters massively for SC2:** SC2's adaptive lockstep turn-buffer measures **peak jitter / worst-case RTT**, not average RTT. A single 40–80 ms V8 garbage-collection pause or Windows 15.6 ms default timer tick in Node.js causes SC2 to bump its command delay up by **+1 to +3 full game loops (+45 to +135 ms!)** for every command!
-- **How to implement (Zero external deps — note: the C# helper pattern was retired; an unsigned `.exe` is blocked by Smart App Control):**
-  - Build a tiny native x64 UDP forwarder (`SC2UdpBridge.exe`) launched only during a match:
-    - Calls `timeBeginPeriod(1)` (1 ms OS timer resolution instead of 15.6 ms).
-    - Sets `HIGH_PRIORITY_CLASS` + dedicated socket thread (`ThreadPriority.Highest`).
-    - Zero-allocation ring buffer (zero GC pauses for the entire match).
-    - Sets `SO_SNDBUF` / `SO_RCVBUF` appropriately and keeps `SC2R` FEC + `seenSeq` deduplication in native memory.
-  - Keeps SC2's adaptive lockstep turn buffer pinned at its **absolute mathematical minimum**!
+| Idea | Why it might help | Caveat |
+|---|---|---|
+| Skip the tunnel on a real LAN | Removes a hop through Node.js | Needs reliable LAN detection |
+| Race IPv4 and IPv6, or a second interface such as a VPN | Some routes are shorter; duplicates are already dropped | Doubles traffic |
+| Several UDP port pairs | Avoids a congested parallel route | Benefit unknown |
+| Adaptive FEC depth | Less traffic without loss, more with loss | Needs live loss data |
+| Path MTU probe | Avoids drops on PPPoE or VPN links | 1200 bytes is already cautious |
+| Observer or VPS as a second route | Better path, or a way in when punching fails | See below |
+| Native UDP bridge process | Avoids Node.js timer and GC jitter | Must be signed, or SAC blocks it |
+| QoS tagging, Wi-Fi keep-alive | Less router or radio jitter | Many routers ignore tags |
+| Network check in the UI | Points out Wi-Fi, adapter settings and bufferbloat | Advice only |
+| Exclusive fullscreen, VSync off, driver low-latency mode | Less display delay | Player's own settings |
 
-### D. Windows Network Stack, Router QoS & Wi-Fi Anti-Sleep Tuning (15–80 ms Jitter Saved)
-1. **DSCP / QoS Packet Tagging (`IP_TOS = 0xB8` / DSCP EF 46):** Tag `SC2Tunnel` UDP packets as Expedited Forwarding so home routers (SQM / CAKE / `fq_codel` / gaming routers) put SC2 lockstep turns at the front of the queue ahead of background traffic.
-2. **Anti-Sleep Micro-Heartbeats (50–100 ms Wi-Fi Jitter Fix):** Consumer Wi-Fi adapters (`WMM-PS`) and Gigabit NICs (Energy-Efficient Ethernet) enter micro-sleep states between sparse packets, adding 30–100 ms spikes. Sending tiny 12-byte UDP keepalives during idle gaps keeps the radio/NIC awake.
-3. **Adaptive FEC Depth + Selective Retransmit:**
-   - Dynamically scale `REDUNDANCY_DEPTH` from `2` (LAN / 0% loss) to `3–4` (intercontinental / >0.5% loss) based on live `recoveredPackets` telemetry.
-   - Ensure `TCP_NODELAY` is set on every local loopback TCP socket (`127.0.0.1`) between `SC2Tunnel` and `SC2_x64.exe`.
+**Rules for any peer or server relay**
+- Always keep sending on the direct path; drop duplicates by sequence number. The relay then cannot make ping worse.
+- One hop only, and only packets with the lobby's session ID, so that nobody can bounce traffic off a peer.
+- Let the relaying player switch it off, and stop by itself if their own jitter rises.
 
-### E. Local Input-to-Photon Latency Reduction (25–50 ms Perceived Latency Saved!)
-Even if network RTT is fixed at 190 ms, cutting 40 ms of local display lag makes a 190 ms match *feel* like 150 ms:
-- **Exclusive Fullscreen (`displayMode = 1`)** instead of Windowed/Borderless (`displayMode = 0/2`) bypasses Windows DWM's 2–3 frame compositor queue (**33–50 ms saved at 60 Hz**!).
-- **Disable VSync + High Frame Rate** (rendering at 240+ FPS cuts frame-delivery latency from 16.6 ms to ~4 ms).
-- **NVIDIA Low Latency Mode = Ultra / AMD Anti-Lag** cuts the CPU-to-GPU render queue from 1–3 frames down to 0.
-
-### F. Multi-Port UDP Spraying (ECMP Backbone Flow-Hash Diversity — 5–30 ms + Jitter Killer)
-- Core internet routers between KR and EU use **ECMP (Equal-Cost Multi-Path)** hashing on `(srcIP, dstIP, srcPort, dstPort, proto)` to assign your UDP flow to one of several parallel fiber links. One ECMP link can be congested (+25 ms queuing or 2% loss) while a sibling link on the *same* ISP is completely clean.
-- **How to implement in `SC2Tunnel`:**
-  - Open **2–3 UDP port pairs** (e.g., `5685`, `5687`, `5689`) and probe RTT/jitter on each every 5 seconds.
-  - Route traffic on the lowest-jitter port (or race the top 2 ports simultaneously) — zero servers, pure UDP, bypasses congested backbone ECMP links automatically.
-
-### G. Piggybacked ACK Bitmask + Smart Adaptive FEC (Avoids ISP UDP Flood-Policing)
-- Blindly sending `3x` redundant packets at all times can trigger UDP flood-policers / rate-limiters on some KR/EU ISPs and gaming routers, which ironically *creates* packet loss.
-- **How to implement:**
-  - Piggyback a 6-byte `(lastAckSeq, 32-bit ackMask)` header on every outgoing `SC2R` packet.
-  - When loss = `0%`: send `1x`–`2x` (minimal bandwidth, zero policer risk).
-  - The instant a missing bit appears in `ackMask` or jitter rises: automatically boost `REDUNDANCY_DEPTH` to `3–4` and re-bundle the exact missing sequence numbers.
-
-### H. Path-MTU Discovery (PMTUD) + Fast Header/Padding Compression
-- On PPPoE, DS-Lite, IPv6, or WireGuard/WARP links, datagrams above ~1232–1280 bytes get silently fragmented or dropped, causing instant lockstep stalls.
-- Run a 1-second `DF` (Don't Fragment) binary-search probe at lobby connect time to cap `MAX_UDP_BUNDLE_BYTES` strictly below the true Path MTU, and strip/RLE-compress zero-padding in SC2 turn packets so 3x–4x FEC always fits in one unfragmented frame.
-
-### I. Zero-Cost Peer-Assisted Mesh Relay (Observer/Friend as Dynamic Relay!)
-- When playing KR vs. EU **with an Observer or Referee** (Milestone 1) located geographically in-between or on a better-peered ISP, the Observer's `SC2Tunnel` can act as a **free secondary UDP relay hop**:
-  - Race `Direct KR ↔ EU` against `KR → Observer → EU` and deduplicate by `seq`.
-  - Zero rented servers, 100% peer-powered!
-
-### J. Hybrid Spin-Wait + Core-Pinned Native Socket Thread (Eliminates OS C-State Wakeup Jitter)
-- In `SC2UdpBridge.exe`, pin the UDP forwarding thread to a dedicated physical CPU core (`SetThreadAffinityMask`) with a short hybrid spin-wait (`100–200 µs` before blocking) to avoid Windows CPU C-state (`C1E`/`C6`) wakeup delays (`0.5–3 ms` jitter per hop).
-
-### K. Built-In Windows & NIC Pre-Flight Diagnostics (Real Latency Killers, No Placebo Tweaks)
-Add a one-click **Network Diagnostics** check in the SC2 LAN Client UI that inspects real, measurable latency sources:
-- **Wi-Fi vs. Ethernet warning** (Wi-Fi CSMA/CA contention + power-save adds 15–80 ms random spikes).
-- **NIC Hardware Properties** (`Get-NetAdapterAdvancedProperty`): flag **Interrupt Moderation**, **Energy-Efficient Ethernet (EEE)**, and **Flow Control** (disabling them saves 2–10 ms of NIC queuing).
-- **Windows `NetworkThrottlingIndex`**: Windows throttles non-multimedia sockets when audio (like SC2) is playing.
-- **2-Second Bufferbloat Check**: measure unloaded vs. loaded RTT to detect home-router queuing and recommend SQM/CAKE or capping background uploads.
-
-### L. Engine-Level Lockstep Buffer & Manual Turn-Delay Lock (`NNet::Game` Research)
-- Just as we located `CWorldPanel` and `0x00B4BEE8` in `SC2_x64.exe`, we can inspect `NNet::Game`'s lockstep turn-delay estimator in `Base98745` to check:
-  - Whether `-listen` multiplayer mode enforces an artificially high minimum turn-delay floor or slow decay timer after a jitter spike.
-  - Whether a **Manual Fixed Turn-Delay Mode** (like Brood War's `Low`/`High`/`Extra High` or ShieldBattery's manual turn-rate lock) is possible — preventing SC2's auto-buffer from wildly oscillating on 180–220 ms KR↔EU links while staying 100% deterministic lockstep.
-
----
-
-## 3. Server-Side / Midpoint Relay Notes (For Future Optional Use)
-
-*(Kept for reference if you ever deploy lightweight VPS relays later, ShieldBattery `rally-point` style:)*
-- **Dual-Path Racing (Direct P2P + Regional Midpoint UDP Relay):** Deploy tiny stateless UDP forwarders in well-peered global hubs matching your player corridors:
-  - **Core Hubs (NA / EU / KR):** **US-West (LA/San Jose)**, **US-East (Ashburn/NY)**, **Frankfurt / Amsterdam**, **Tokyo / Seoul**
-  - **Extended Global Hubs (LA/SA, CN, ME, AF, SEA, AUS):** **Singapore** (SEA/AUS/CN/EU-Asia bridge), **Hong Kong** (CN↔Global), **São Paulo / Miami** (LA/SA↔NA/EU), **Dubai / Bahrain / Marseille** (ME/AF↔EU/Asia), **Sydney** (AUS/OCE).
-- Race FEC datagrams over both Direct P2P and the lowest-sum-RTT hub simultaneously and deduplicate by `seq` — guarantees $\min(\text{RTT}_{\text{direct}}, \text{RTT}_{\text{relay}})$ and 100% host-independent symmetric ping worldwide.
-- **Cost:** A single \$4–5/mo VPS handles hundreds of concurrent SC2 1v1 matches (SC2 lockstep uses only ~10–30 KB/s per player).
-
----
-
-## 4. SC2 Rollback-Lite (Experimental R&D — Milestone X)
-
-For long-haul global corridors where fiber physics alone sets RTT at **150–290 ms** (e.g., **EU ↔ KR**, **CN ↔ Global**, **AUS ↔ NA/EU**, **NA ↔ SA**), pure network transport optimization eventually hits the speed-of-light floor. **Rollback-Lite** attacks the remaining *perceived* latency and lockstep-buffer inflation without requiring full GGPO heap snapshotting:
-
-1. **Optimistic Local Feedback (`0 ms` Click & Selection Feel):**
-   - Research `CWorldPanel` / `CGameUI` local feedback paths in `SC2_x64.exe` (`Base98745`) so selection highlights, green move-click markers, attack-move cursors, and click acknowledgments react immediately at `0 ms` locally while the authoritative lockstep command executes deterministically on its scheduled turn.
-   - Zero desync risk — only local visual/audio feedback is optimistic, never simulation state.
-2. **Tight Lockstep Turn-Delay Lock (`NNet::Game`):**
-   - Paired with `SC2UdpBridge.exe` (zero-GC) + Smart Adaptive FEC, investigate SC2's internal turn-delay estimator in `Base98745` to test a **ShieldBattery-style manual/tight turn-delay mode** (`Auto` / `Tight` / `Fixed`).
-   - Prevents SC2 from conservatively over-buffering to 8–10+ loops (`360–450 ms`) on 180–250 ms corridors, cutting **45–135 ms of baseline input lag** on every click while staying 100% deterministic lockstep.
-3. **Engine Snapshot Benchmark (`RequestQuickSave` / `RequestQuickLoad`):**
-   - Benchmark SC2's built-in in-memory snapshot/restore speed in `Base98745` to evaluate whether it can power **instant in-session "Micro-Rewind" / disconnect recovery** without restarting `SC2_x64.exe`.
-
+**Full rollback is not feasible.** SC2's live state is about 1.15 GB in 1.3 million heap blocks and heavily multithreaded, so it cannot be saved and re-simulated within a frame from outside.

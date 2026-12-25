@@ -1,69 +1,118 @@
 # SC2 LAN Client
 
-A standalone, zero-dependency LAN multiplayer client for **StarCraft II** (inspired by ShieldBattery for Brood War), powered by Blizzard's official `s2clientprotocol` (`SC2_x64.exe` local API).
+A standalone 1v1 LAN and internet multiplayer client for **StarCraft II**, inspired by ShieldBattery for Brood War. It drives `SC2_x64.exe` through Blizzard's official `s2clientprotocol` API, without a Battle.net login.
+
+It is written in Node.js with **zero `npm` dependencies**. A small memory helper runs on the official, signed portable Python, which the app downloads once (see [Portable Python](#portable-python)).
 
 ## Features
 
-- **True Local LAN & Zero-Port-Forward WAN Multiplayer (No Battle.net Required)**: Coordinates multiple `SC2_x64.exe` instances using Blizzard's official `s2clientprotocol` (`RequestCreateGame` / `RequestJoinGame` + `PortSet`), with STUN bidirectional UDP hole-punching, 3x FEC (`SC2R`), Reliable TCP-over-UDP (`SC2T`/`SC2K`), and automatic relay fallback for NAT-bound hosts.
-- **Zero External Dependencies**: Pure Node.js (v22+) — works completely offline on air-gapped LANs with no `npm install` needed.
-- **Zero-Config SC2 Auto-Detection**: Automatically locates StarCraft II across any Windows drive (Registry → Battle.net config → `C:`–`Z:`) and selects the preferred supported build (`Base98745`).
-- **Native 3D Guest Input & Smart App Control Resilience**: Restores full Host-identical 3D unit clicking, green drag-box selection, and building placement on Guest peers (`src/sc2/helper/`, plain Python run by a signed portable runtime) with SHA-256 binary pinning (`Base98745`), post-`JoinGame` watchdog, NDJSON logging (`data/guest-unlock.log`), manual in-game `Re-apply Unlock`, diagnostic CLI (`scripts/unlock-diag.js`), and automatic SC2 Match-Host swap when one peer has Windows 11 Smart App Control enabled.
-- **Auto LAN & Global Lobby Discovery + Automatic Map Sync**: Broadcasts & discovers lobbies on your subnet via UDP port `41234` and via the built-in Global Lobby Relay (`30s` heartbeat / `90s` TTL, HTTP `429` rate-limit surfacing, private-IP guard, and public-IP privacy notice), plus Direct IP Connect and automatic `.SC2Map` sync into `StarCraft II\Maps\SC2LAN\`.
-- **Full Lobby Experience & Live GOTV Observing**: ShieldBattery-inspired dark desktop UI with player slots, enforced Ready launch gating, Spectators (`Caster` / `Observer` / `Referee`), DX11-safe dual-buffer GOTV live observing (configurable `15s`/`30s`/`45s` buffer, 0 Hz default raw telemetry, Pro Caster HUD at `/caster-hud`), live lobby chat, match history, and automatic `.SC2Replay` saving.
+- **1v1 over LAN or internet.** The app bridges the two SC2s through its own tunnel, with STUN and UDP hole punching, forward error correction and reliable TCP-over-UDP.
+- **Lobbies without port forwarding.** If a direct connection to the host fails, the lobby itself runs over a relay (a Cloudflare Worker, or `ntfy.sh` if no relay URL is set). See [What the relay does](#what-the-relay-does).
+- **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
+- **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay, and motion can look choppy at 150 ms.
+- **Native live Observer.** One spectator per match can watch live in their own SC2, with sound, full frame rate and the native observer panels. Other spectators get a delayed replay in a single SC2 window.
+- **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, automatic map sync, chat, Ready gating, match history and saved replays.
+- **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.
 
-## Documentation
+## What has been tested
 
-- [Architecture & Safety Overview](docs/ARCHITECTURE_AND_SAFETY.md)
-- [Guest Native Input Spec & Both-SAC Matrix](docs/GUEST_NATIVE_INPUT_SPEC.md)
-- [Custom Lobby, Observers/Referees & Roadmap](docs/OBSERVER_REFEREE_UI_ROADMAP.md)
-- [Global WAN & Cross-Region Latency Optimization Notes](docs/LATENCY_OPTIMIZATION_NOTES.md)
+| Area | Tested | Still open |
+|---|---|---|
+| Guest 3D input | Localhost match, Smart App Control (SAC) on and off | One external Guest had no 3D input in an earlier build; the fix is not confirmed on that PC |
+| Turn scaling | Localhost with simulated ping up to 250 ms, SAC on and off | Two real PCs; ping above 250 ms |
+| Native Observer | Localhost with three SC2s, SAC on and off | Three real PCs; matches longer than 40 s in the app (an earlier 5-minute test harness run passed) |
+| Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the native Observer | The current version between real PCs |
 
-## Quick Start
+## Quick start
 
-1. **Requirements**:
-   - Windows with **StarCraft II** installed (free to play via Battle.net).
-   - **Node.js v22+** (`node -v`).
-   - At least one `.SC2Map` file in `C:\Program Files (x86)\StarCraft II\Maps\` (Blizzard's official Melee map packs are free to download from [Blizzard s2client-proto](https://github.com/Blizzard/s2client-proto#map-packs)).
-2. **Launch**:
-   - Double-click **`Launch-SC2-LAN.bat`** (opens as a standalone desktop app window), or run:
-     ```powershell
-     node src/server.js
-     ```
-     and open `http://127.0.0.1:7777`.
-3. **Play on LAN**:
-   - **Both players**: Open **Settings**, verify your **SC2 Installation Folder**, pick the same **SC2 Base Version** (important for multiplayer sync!), and select your **LAN Network Adapter / IP** (e.g., `192.168.1.x`).
-   - **Host**: Go to **Host Game**, pick a map, and click **Create LAN Lobby**.
-   - **Guest**: The lobby appears automatically under **LAN Lobbies** (or enter the Host's IP & port in **Direct IP Connect**).
-   - Pick races, click **Ready Up**, and the Host clicks **Launch Match**. Both PCs launch `SC2_x64.exe` and connect directly over LAN!
+1. **Requirements**
+   - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and native Observer work only on build `Base98745` (`5.0.17.98745`).
+   - **Node.js 22 or later** (`node -v`).
+   - At least one `.SC2Map` in StarCraft II's `Maps\` folder. Blizzard's [map packs](https://github.com/Blizzard/s2client-proto#map-packs) are free.
+2. **Start the app:** double-click `Launch-SC2-LAN.bat`, or run the line below and open `http://127.0.0.1:7777`.
+   ```powershell
+   node src/server.js
+   ```
+3. **Both players:** in **Settings**, check the SC2 folder, pick the same SC2 version, and select your network adapter.
+4. **Host:** open **Host Game**, choose a map and create the lobby.
+5. **Guest:** pick the lobby from the list, or enter the host's IP and port under Direct IP Connect.
+6. Choose races and click **Ready**. The host then clicks **Launch Match**.
 
-## Windows Firewall
+## What the relay does
 
-If another PC on your LAN cannot see or connect to your hosted lobby, run these two commands once in an **Administrator** Command Prompt / PowerShell:
+The relay carries **lobby messages and files only** (maps, observer interfaces, replay snapshots). It never carries the game itself.
 
-```bat
+| How the Guest joined the lobby | Path of the match traffic |
+|---|---|
+| Directly (LAN, VPN, forwarded port) | Direct UDP for SC2's UDP, with the lobby WebSocket as fallback; SC2's TCP goes over the lobby WebSocket |
+| Through the relay | Direct UDP only. **If hole punching fails, the match cannot connect** |
+
+If hole punching fails, for example with a strict or symmetric NAT on both sides, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier. The native Observer always needs direct UDP to both players, unless all three games run on one PC.
+
+## Ports and Windows Firewall
+
+| Port | Use |
+|---|---|
+| TCP 7777 | App UI, this PC only |
+| TCP 7780 | Lobby and file sync (the next free port if it is taken) |
+| UDP 41234 | LAN discovery |
+| TCP/UDP 5677-5695 | Match ports; UDP 5685-5687 carry the tunnels |
+
+If another PC cannot see or join your lobby, run these once in an **administrator** PowerShell:
+
+```powershell
 netsh advfirewall firewall add rule name="SC2 LAN Client" dir=in action=allow protocol=TCP localport=5677-7900
+```
+
+```powershell
+netsh advfirewall firewall add rule name="SC2 LAN Match UDP" dir=in action=allow protocol=UDP localport=5677-5695
+```
+
+```powershell
 netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow protocol=UDP localport=41234
 ```
 
-## Testing & Troubleshooting
+## Portable Python
 
-Run the full unit test suite:
+- The helper is readable Python in `src/sc2/helper/`. It runs on the official Python 3.14.11 embeddable package, signed by the Python Software Foundation, so Smart App Control can allow it.
+- **First run:** the app downloads the package from python.org (about 12 MB) into `data/python/`.
+- **Offline PC:** download [python-3.14.11-embed-amd64.zip](https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip) elsewhere and put the zip in `data\python\` before starting the app. After that, LAN play needs no internet.
+- **Every start:** each runtime file must match a pinned SHA-256, extra files are refused, and every executable file must carry its vendor's signature. If a check fails, the helper does not run.
+- **If the helper cannot run on one PC,** the app makes that PC the SC2 match host, which does not need the Guest unlock. If it cannot run on either PC, the Guest has no 3D input. Turn scaling needs the helper on both players' PCs; the native Observer needs it on the SC2 match host's and the Observer's PC.
+
+## Network and privacy
+
+There is no analytics or telemetry. The app does contact these services:
+
+| Service | When | Why |
+|---|---|---|
+| Relay in Settings (default: the project's Cloudflare Worker), or `ntfy.sh` | From app start | Lobby list; also lobby messages and files for relay lobbies |
+| `api.ipify.org`, then `ifconfig.me` | App start and IP refresh | Find your public IP |
+| `python.org` | First run | Portable Python |
+| Google and Cloudflare STUN servers | Match launch | Hole punching |
+| Your router (UPnP) | Hosting in Global mode | Open ports automatically |
+
+Hosting **publishes your lobby to the relay, including your IP address**: your public IP in Global mode, your local IP in LAN mode. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
+
+## Testing and troubleshooting
 
 ```powershell
 node --test test\*.test.js
 ```
 
-Diagnose live Guest 3D input unlock state (verifies `SC2_x64.exe` `Base98745` SHA-256 and runs `--dry-run` against running `-listen` processes):
+With an SC2 match running, this checks the SC2 build and the Guest input flags:
 
 ```powershell
 node scripts\unlock-diag.js
 ```
 
-Every helper run is also logged as NDJSON to `data/guest-unlock.log` (gitignored). Note that hosting in **Global Internet (Public IP)** mode broadcasts your public IP address on the public lobby relay so friends can see your game; if the relay is temporarily rate-limited (`HTTP 429`), the Host lobby shows a warning pill so you can share your `IP:Port` directly.
+Helper runs are logged to `data/guest-unlock.log` (not in git). The app's **Copy Unlock Log** button copies it.
 
-## Signed Runtime & Privacy
+## Documentation
 
-- **No unsigned executables:** the Guest unlock helper is readable Python in `src/sc2/helper/`. It runs on the official Python 3.14.11 embeddable package, signed by the Python Software Foundation, so Windows Smart App Control can trust it.
-- **First run:** the app downloads that package once from python.org (about 12 MB) into `data/python/`. For an offline PC, download [python-3.14.11-embed-amd64.zip](https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip) elsewhere and put the zip in `data\python\` before starting the app.
-- **Checked at every start:** the app compares each runtime file with a pinned SHA-256, rejects extra files, and checks the vendor signature of every `.exe`, `.dll` and `.pyd`. If a check fails, the helper is not run.
-- **Privacy Policy:** This program will not transfer any information to other networked systems unless specifically requested by the user (e.g., connecting to a peer's LAN/relay lobby or STUN server during multiplayer matchmaking), apart from the one-time Python download above. The helper performs strictly local offline memory verification/unlock on the spawned `SC2_x64.exe -listen` child process and makes zero network connections.
+- [Architecture and safety](docs/ARCHITECTURE_AND_SAFETY.md)
+- [Guest native input](docs/GUEST_NATIVE_INPUT_SPEC.md)
+- [Observer and referee guide](docs/OBSERVER_AND_REFEREE_GUIDE.md)
+- [Latency notes](docs/LATENCY_OPTIMIZATION_NOTES.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Relay deployment](cloudflare-relay/README.md)
