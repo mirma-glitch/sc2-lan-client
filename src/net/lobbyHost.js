@@ -21,6 +21,9 @@ const NO_DELAY = { medianMs: 0, p90Ms: 0 };
 // (measured). So closing late makes the players' freeze longer, and closing early turns a short
 // network gap into a full one.
 const EDGE_SILENCE_MS = 5000;
+// The Worker deletes an uploaded file after 15 min. Counted from the start of the upload, so a
+// peer that gets the URL at the last moment still has about 3 min to download.
+const RELAY_URL_REUSE_MS = 12 * 60 * 1000;
 
 function isSamePc(ws) {
   return ws.remoteAddress === '127.0.0.1' || ws.remoteAddress === '::1';
@@ -123,11 +126,11 @@ class LobbyHost extends EventEmitter {
     this.relayUrl = String(relayUrl || '').trim();
     this.lanOnly = Boolean(lanOnly); // no relay room, so the lobby is reachable by direct connection only
     this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
-    this._relayMapUrlCache = new Map(); // sha256 -> url
+    this._relayMapUrlCache = new Map(); // sha256 -> { promise, expiresAt }
     this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded, durationSec }
     this._liveReplaySeq = 0;
     this._matchStartedAt = null;
-    this._relayLiveReplayUrlCache = new Map(); // seq -> url
+    this._relayLiveReplayUrlCache = new Map(); // seq -> { promise, expiresAt }
     this.turn = null; // TurnCoordinator of the current launch
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
     this.native = null; // the native Observer of the current launch, see _prepareNativeObserver()
@@ -1109,20 +1112,29 @@ class LobbyHost extends EventEmitter {
     this._broadcastState();
   }
 
+  /** Uploads once per key: peers asking at the same time share the upload, later ones its URL. */
+  _relayUploadUrl(cache, key, fileName, readData) {
+    const now = Date.now();
+    const cached = cache.get(key);
+    if (cached && now < cached.expiresAt) return cached.promise;
+    const entry = { promise: null, expiresAt: now + RELAY_URL_REUSE_MS };
+    entry.promise = uploadMapToRelay(this.id, fileName, readData(), { relayUrl: this.relayUrl }).then((url) => {
+      if (!url && cache.get(key) === entry) cache.delete(key); // failed, so the next request retries
+      return url;
+    });
+    cache.set(key, entry);
+    return entry.promise;
+  }
+
   async _handleMapRelayRequest(ws) {
     if (!this.map?.fullPath || !fs.existsSync(this.map.fullPath)) {
       ws.send({ type: 'map_relay_url', error: 'Map file not found on host' });
       return;
     }
-    const cacheKey = this.map.sha256 || this.map.fileName;
-    let url = this._relayMapUrlCache.get(cacheKey);
-    if (!url) {
-      const buf = fs.readFileSync(this.map.fullPath);
-      url = await uploadMapToRelay(this.id, this.map.fileName, buf, { relayUrl: this.relayUrl });
-      if (url) this._relayMapUrlCache.set(cacheKey, url);
-    }
+    const { fullPath, fileName, sha256 } = this.map; // the host may pick another map during the upload
+    const url = await this._relayUploadUrl(this._relayMapUrlCache, sha256 || fileName, fileName, () => fs.readFileSync(fullPath));
     if (url) {
-      ws.send({ type: 'map_relay_url', url, fileName: this.map.fileName, sha256: this.map.sha256 });
+      ws.send({ type: 'map_relay_url', url, fileName, sha256 });
     } else {
       ws.send({ type: 'map_relay_url', error: 'Relay map upload failed' });
     }
@@ -1133,19 +1145,14 @@ class LobbyHost extends EventEmitter {
       ws.send({ type: 'interface_relay_url', error: 'Observer interface mod not found on host' });
       return;
     }
-    const cacheKey = `if:${this.observerInterface.sha256 || this.observerInterface.fileName}`;
-    let url = this._relayMapUrlCache.get(cacheKey);
-    if (!url) {
-      const buf = fs.readFileSync(this.observerInterface.fullPath);
-      url = await uploadMapToRelay(this.id, this.observerInterface.fileName, buf, { relayUrl: this.relayUrl });
-      if (url) this._relayMapUrlCache.set(cacheKey, url);
-    }
+    const { fullPath, fileName, sha256 } = this.observerInterface;
+    const url = await this._relayUploadUrl(this._relayMapUrlCache, `if:${sha256 || fileName}`, fileName, () => fs.readFileSync(fullPath));
     if (url) {
       ws.send({
         type: 'interface_relay_url',
         url,
-        fileName: this.observerInterface.fileName,
-        sha256: this.observerInterface.sha256,
+        fileName,
+        sha256,
       });
     } else {
       ws.send({ type: 'interface_relay_url', error: 'Relay observer mod upload failed' });
@@ -1200,11 +1207,7 @@ class LobbyHost extends EventEmitter {
       return;
     }
     const { seq, data, size, matchEnded, durationSec } = this.liveReplay;
-    let url = this._relayLiveReplayUrlCache.get(seq);
-    if (!url) {
-      url = await uploadMapToRelay(this.id, `live_${seq}.SC2Replay`, data, { relayUrl: this.relayUrl });
-      if (url) this._relayLiveReplayUrlCache.set(seq, url);
-    }
+    const url = await this._relayUploadUrl(this._relayLiveReplayUrlCache, seq, `live_${seq}.SC2Replay`, () => data);
     if (url) {
       ws.send({ type: 'live_replay_relay_url', url, seq, size, matchEnded, durationSec: durationSec || 0 });
     } else {

@@ -84,6 +84,10 @@ function settleWithin(promise, ms) {
   ]).finally(() => clearTimeout(timer));
 }
 
+const LOBBY_PING_MS = 2000;
+// Each relayed ping costs three Worker messages (ping, pong, report) from the free daily quota.
+const RELAY_LOBBY_PING_MS = 15000;
+
 class LocalAppDaemon {
   constructor() {
     this._exitProcess = (code) => process.exit(code); // replaced in tests
@@ -1194,7 +1198,7 @@ class LocalAppDaemon {
       } catch { /* ignore */ }
     };
     sendPing();
-    this.guestPingTimer = setInterval(sendPing, 2000);
+    this.guestPingTimer = setInterval(sendPing, ws.isRelay ? RELAY_LOBBY_PING_MS : LOBBY_PING_MS);
   }
 
   async _syncGuestInterface(modMeta) {
