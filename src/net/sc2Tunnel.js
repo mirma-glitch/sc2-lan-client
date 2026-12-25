@@ -1,5 +1,6 @@
 'use strict';
 
+const os = require('os');
 const net = require('net');
 const dgram = require('dgram');
 const { discoverStunEndpoint } = require('./stun');
@@ -26,6 +27,7 @@ const RUDP_FAST_RETX_OUT_OF_ORDER = 2; // Fast retransmit after 2 higher SACKed 
 
 const BIN_TCP_DATA = 0x01; // Binary WS frame prefix for zero-Base64 TCP tunnel chunks
 const MAX_UDP_BUNDLE_BYTES = 1200; // Safe under PPPoE/VPN MTU (avoids IP fragmentation)
+const MAX_CANDIDATES = 8;
 const REDUNDANCY_DEPTH = 3; // Bundle current packet + up to 2 previous packets (instant loss recovery!)
 
 function encodeBinaryTcpFrame(clientIndex, connId, chunk) {
@@ -69,6 +71,12 @@ class SC2Tunnel {
     sendControl,
     sendBinary,
     onStats,
+    ports = null, // { bind, target } port sets; default: Host <-> Guest from portConfig
+    lanCandidates = false, // also offer this PC's LAN addresses for the hole punch
+    silenceMs = 0, // report a path that was up and then carried nothing for this long
+    onSilent = () => {},
+    onLocalUdp = () => {}, // every UDP packet from the local SC2
+    onRemoteUdp = () => {}, // the remote SC2 has sent UDP
   }) {
     this.role = role;
     this.sc2Role = sc2Role || role;
@@ -81,10 +89,24 @@ class SC2Tunnel {
     this.sendBinary = sendBinary || null;
     this.onStats = onStats || (() => {});
 
-    const srv = portConfig.serverPorts;
-    const cli = portConfig.clientPorts[clientIndex] || portConfig.clientPorts[0];
+    this.lanCandidates = lanCandidates;
+    this.candidates = []; // the peer's LAN addresses
+    this.silenceMs = silenceMs;
+    this.onSilent = onSilent;
+    this.onLocalUdp = onLocalUdp;
+    this.onRemoteUdp = onRemoteUdp;
+    this.lastHeardAt = 0;
+    this.failed = false;
 
-    if (this.sc2Role === 'host') {
+    const srv = portConfig?.serverPorts;
+    const cli = portConfig?.clientPorts[clientIndex] || portConfig?.clientPorts[0];
+
+    if (ports) {
+      this.bindUdpPort = ports.bind.gamePort;     // Impersonate the remote SC2 locally
+      this.bindTcpPort = ports.bind.basePort;
+      this.targetUdpPort = ports.target.gamePort; // Deliver to the local SC2
+      this.targetTcpPort = ports.target.basePort;
+    } else if (this.sc2Role === 'host') {
       this.bindUdpPort = cli.gamePort;     // Impersonate SC2 Guest UDP locally (5680)
       this.targetUdpPort = srv.gamePort;   // Deliver to local SC2 Host UDP (5678)
       this.bindTcpPort = cli.basePort;     // Impersonate SC2 Guest TCP locally (5681)
@@ -137,6 +159,15 @@ class SC2Tunnel {
   }
 
   async start() {
+    try {
+      await this._start();
+    } catch (err) {
+      this.failed = true; // e.g. another SC2 session on this PC already uses these ports
+      throw err;
+    }
+  }
+
+  async _start() {
     this.closed = false;
 
     // 1. Start Direct WAN UDP socket + FEC + ping probe
@@ -146,18 +177,8 @@ class SC2Tunnel {
     this.localUdp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     this.localUdp.on('message', (msg) => {
       if (this.closed) return;
-      if (this.directUdpReady && this.wanUdp && this.remoteUdpPeer) {
-        this._sendRedundantUdp(msg);
-        return;
-      }
-      // Avoid flooding HTTP relay with high-rate UDP packets when in relayMode
-      if (this.relayMode) return;
-      // Fallback path only if direct UDP is blocked on a direct WebSocket connection
-      this.sendControl({
-        type: 'tunnel_udp',
-        clientIndex: this.clientIndex,
-        data: msg.toString('base64'),
-      });
+      this.onLocalUdp(msg);
+      this.sendLocalUdp(msg);
     });
     this.localUdp.on('error', () => {});
     await new Promise((resolve, reject) => {
@@ -211,6 +232,23 @@ class SC2Tunnel {
     await new Promise((resolve, reject) => {
       this.tcpServer.once('error', reject);
       this.tcpServer.listen(this.bindTcpPort, '127.0.0.1', () => resolve());
+    });
+  }
+
+  /** Delivers a UDP packet to the remote SC2 as if the local SC2 had sent it. */
+  sendLocalUdp(msg) {
+    if (this.closed) return;
+    if (this.directUdpReady && this.wanUdp && this.remoteUdpPeer) {
+      this._sendRedundantUdp(msg);
+      return;
+    }
+    // Avoid flooding HTTP relay with high-rate UDP packets when in relayMode
+    if (this.relayMode) return;
+    // Fallback path only if direct UDP is blocked on a direct WebSocket connection
+    this.sendControl({
+      type: 'tunnel_udp',
+      clientIndex: this.clientIndex,
+      data: msg.toString('base64'),
     });
   }
 
@@ -509,6 +547,7 @@ class SC2Tunnel {
     if (fresh.length > 1) {
       fresh.sort((a, b) => a.seq - b.seq);
     }
+    if (fresh.length) this.onRemoteUdp();
     for (const item of fresh) {
       this.totalUdpReceived++;
       try {
@@ -533,7 +572,7 @@ class SC2Tunnel {
   async measureRtt({ count = 12, intervalMs = 100, pathTimeoutMs = 6000, timeoutMs = 4000, graceMs = 1500 } = {}) {
     const pathDeadline = performance.now() + pathTimeoutMs;
     while (this.relayMode && !this.directUdpReady) {
-      if (this.closed || performance.now() > pathDeadline) return [];
+      if (this.closed || this.failed || performance.now() > pathDeadline) return [];
       await new Promise((r) => setTimeout(r, 25));
     }
     const sentAt = new Map();
@@ -546,7 +585,7 @@ class SC2Tunnel {
         clearInterval(sendTimer);
         clearTimeout(endTimer);
         this._burst = null;
-        resolve(!this.closed && samples.length * 2 >= count ? samples : []);
+        resolve(!this.closed && !this.failed && samples.length * 2 >= count ? samples : []);
       };
       this._burst = (id) => {
         if (!sentAt.has(id)) return; // unknown or duplicate
@@ -598,6 +637,7 @@ class SC2Tunnel {
 
       this.wanUdp.on('message', (msg, rinfo) => {
         if (this.closed || msg.length < 4) return;
+        this.lastHeardAt = Date.now();
         const tag = msg.subarray(0, 4);
 
         if (tag.equals(MAGIC_HELLO)) {
@@ -707,6 +747,14 @@ class SC2Tunnel {
         });
       }
 
+      if (this.lanCandidates) {
+        const { port } = this.wanUdp.address();
+        const list = Object.values(os.networkInterfaces()).flat()
+          .filter((a) => a.family === 'IPv4' && !a.internal)
+          .map((a) => ({ ip: a.address, port }));
+        this.sendControl({ type: 'tunnel_candidates', list: list.slice(0, MAX_CANDIDATES) });
+      }
+
       // Discover our NAT-mapped external UDP endpoint via STUN and share with peer
       discoverStunEndpoint(this.wanUdp).then((ep) => {
         if (this.closed || !ep) return;
@@ -722,9 +770,10 @@ class SC2Tunnel {
       // Bidirectional UDP hole-punching loop (punches both STUN peer and direct hostIp:wanUdpPort)
       const sendPunch = () => {
         if (this.closed || !this.wanUdp) return;
-        const targets = [];
-        if (this.stunPeer) targets.push(this.stunPeer);
-        if (this.role === 'guest' && this.remoteHostIp && this.wanUdpPort) {
+        const targets = this.directUdpReady ? [] : [...this.candidates];
+        if (this.lanCandidates && this.directUdpReady && this.remoteUdpPeer) targets.push(this.remoteUdpPeer);
+        else if (this.stunPeer) targets.push(this.stunPeer);
+        if (this.role === 'guest' && this.remoteHostIp && this.wanUdpPort && !(this.lanCandidates && this.directUdpReady)) {
           if (!this.stunPeer || this.stunPeer.address !== this.remoteHostIp || this.stunPeer.port !== this.wanUdpPort) {
             targets.push({ address: this.remoteHostIp, port: this.wanUdpPort });
           }
@@ -753,16 +802,21 @@ class SC2Tunnel {
         this.rudpTimer = setInterval(() => this._flushRudp(), 20);
       }
 
-      // Live UDP RTT probe every 2s once punched
+      // Live UDP RTT probe every 2s once punched (faster when the path is watched for silence)
       this.pingTimer = setInterval(() => {
         if (this.closed || !this.directUdpReady || !this.wanUdp || !this.remoteUdpPeer) return;
+        if (this.silenceMs && Date.now() - this.lastHeardAt > this.silenceMs) {
+          this.silenceMs = 0; // report once
+          this.onSilent();
+          return;
+        }
         const pkt = Buffer.allocUnsafe(12);
         MAGIC_PING.copy(pkt, 0);
         pkt.writeBigUInt64BE(BigInt(Date.now()), 4);
         try {
           this.wanUdp.send(pkt, 0, 12, this.remoteUdpPeer.port, this.remoteUdpPeer.address);
         } catch { /* ignore */ }
-      }, 2000);
+      }, this.silenceMs ? 500 : 2000);
     } catch {
       if (this.wanUdp) {
         try { this.wanUdp.close(); } catch { /* ignore */ }
@@ -828,6 +882,14 @@ class SC2Tunnel {
       return;
     }
 
+    if (msg.type === 'tunnel_candidates' && Array.isArray(msg.list)) {
+      this.candidates = msg.list
+        .filter((c) => net.isIPv4(String(c?.ip)) && Number.isInteger(c.port) && c.port > 0 && c.port < 65536)
+        .slice(0, MAX_CANDIDATES)
+        .map((c) => ({ address: c.ip, port: c.port }));
+      return;
+    }
+
     if (msg.type === 'tunnel_rtt_ping') {
       this.sendControl({ type: 'tunnel_rtt_pong', clientIndex: this.clientIndex, seq: msg.seq });
       return;
@@ -839,6 +901,7 @@ class SC2Tunnel {
 
     if (msg.type === 'tunnel_udp' && msg.data && this.localUdp) {
       const buf = Buffer.from(msg.data, 'base64');
+      this.onRemoteUdp();
       try {
         this.localUdp.send(buf, 0, buf.length, this.targetUdpPort, '127.0.0.1');
       } catch { /* ignore */ }

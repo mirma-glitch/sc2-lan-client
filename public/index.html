@@ -228,31 +228,25 @@
                   <span id="room-autoswap-text"></span>
                 </div>
 
-                <!-- GOTV Live Observer Bar -->
+                <!-- Observer Bar: native view, or delayed replay -->
                 <div id="room-gotv-bar" class="gotv-bar hidden">
                   <div class="gotv-info">
-                    <span id="gotv-pill" class="mini-tag gotv-live">GOTV LIVE</span>
-                    <span id="gotv-status" class="gotv-status-text">Waiting for first live snapshot...</span>
+                    <span id="gotv-pill" class="mini-tag gotv-live">DELAYED REPLAY</span>
+                    <span id="gotv-status" class="gotv-status-text">Waiting for the first replay data...</span>
                   </div>
                   <div id="gotv-controls" class="gotv-controls">
-                    <button id="btn-gotv-watch" class="btn btn-primary btn-sm hidden">Watch Live in SC2</button>
-                    <button id="btn-gotv-watch-now" class="btn btn-secondary btn-sm hidden" title="Skip initial buffer and launch immediately (may reload in ~10s chunks)">Watch Immediately (10s chunks)</button>
+                    <button id="btn-gotv-watch" class="btn btn-primary btn-sm hidden">Watch in SC2</button>
+                    <button id="btn-gotv-watch-now" class="btn btn-secondary btn-sm hidden" title="Start without a buffer; playback pauses often to load more">Watch now</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="0">Pause</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="1">1x</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="2">2x</button>
                     <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="4">4x</button>
                     <button id="btn-gotv-sync" class="btn btn-secondary btn-sm">Sync Live</button>
-                    <select id="gotv-buffer-select" title="GOTV playback buffer behind live" style="padding:4px 8px;font-size:12px;">
+                    <select id="gotv-buffer-select" title="How far the replay stays behind the match" style="padding:4px 8px;font-size:12px;">
                       <option value="20">Buffer: 20s</option>
                       <option value="35" selected>Buffer: 35s</option>
                       <option value="50">Buffer: 50s</option>
                     </select>
-                    <select id="gotv-follow-select" class="hidden" title="Lock your 3D camera to follow an Observer" style="padding:4px 8px;font-size:12px;">
-                      <option value="">Camera: Free</option>
-                    </select>
-                    <button id="btn-gotv-hide-bar" class="btn btn-ghost btn-sm" title="Collapse SC2 Replay Timeline (Ctrl+Shift+T)">Hide Bar</button>
-                    <button id="btn-gotv-pure-3d" class="btn btn-ghost btn-sm" title="Toggle Pure 3D Viewport (Ctrl+W) for OBS + Caster HUD">Pure 3D</button>
-                    <button id="btn-gotv-caster-hud" class="btn btn-secondary btn-sm" title="Open Transparent Pro Caster HUD (Observer++ / WCS 3.0 / Minimal — OBS Browser Source ready)">Caster HUD</button>
                   </div>
                 </div>
 

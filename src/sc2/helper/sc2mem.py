@@ -38,6 +38,18 @@ def load_profile(build, path=PROFILES_PATH):
     return {k: int(v, 16) if k.startswith(("rva", "off")) else v for k, v in raw.items()}
 
 
+def unpack_u32(raw):
+    return struct.unpack("<I", raw)[0]
+
+
+def raise_own_priority(high):
+    """HIGH_PRIORITY_CLASS while a write has to land within a few ms, NORMAL otherwise."""
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.SetPriorityClass(k32.GetCurrentProcess(), 0x80 if high else 0x20)
+
+
 def sha256_file(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -169,6 +181,15 @@ class Sc2Process:
 
     def read_rva(self, rva, size):
         return self.read(self.module_base + rva, size)
+
+    def u8(self, rva):
+        return self.read_rva(rva, 1)[0]
+
+    def u32(self, rva):
+        return unpack_u32(self.read_rva(rva, 4))
+
+    def pointer(self, address):
+        return struct.unpack("<Q", self.read(address, 8))[0]
 
     def write_all(self, writes):
         """Writes [(address, new, old)]. If one fails, puts the old bytes back and raises."""

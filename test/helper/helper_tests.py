@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "src", "sc2", "helper"))
 
 import guest_unlock  # noqa: E402
 import main  # noqa: E402
+import observer_attach  # noqa: E402
+import observer_gate  # noqa: E402
 import sc2mem  # noqa: E402
 import turn_interval  # noqa: E402
 from sc2mem import HelperError  # noqa: E402
@@ -138,6 +140,116 @@ class FakeTurnApi(FakeApi):
         self.writes.append((address, struct.unpack("<I", data)[0]))
         if self.bad_readback and len(self.writes) == 1:
             self.mem[address] = struct.pack("<I", 99)
+
+
+LATCH, CREATED = BASE + PROFILE["rvaStartLatch"], BASE + PROFILE["rvaLobbyCreated"]
+PHASE = BASE + PROFILE["rvaLobbyState"]
+READY_OWNER, READY_LIST = 0x30000000, 0x31000000
+
+
+def u32(value):
+    return struct.pack("<I", value)
+
+
+class TimedApi(FakeTurnApi):
+    """Runs `script[tick]` when SC2 has been polled that often. Ticks are 1 ms, by sleep or by read."""
+
+    def __init__(self, image, script, turn=62, **kw):
+        super().__init__(image, session_at=None, init_at=None, turn=turn, **kw)
+        self.mem = {**FakeApi(image).mem, **self.mem}
+        self.script, self.events = script, []
+        self.mem[SESSION_PTR], self.mem[TURN] = struct.pack("<Q", SESSION), u32(turn)
+
+    def sleep(self, _=0):
+        assert not self.frozen, "sleeping while SC2 is suspended"
+        self.ticks += 1
+        action = self.script.pop(self.ticks, None)
+        if action:
+            action()
+
+    def read(self, handle, address, size):
+        if self.mem is None:
+            raise HelperError(sc2mem.EXIT_WIN32, "ReadProcessMemory failed")
+        return super().read(handle, address, size)
+
+    def emit(self, name, **fields):
+        self.events.append({"event": name, "tick": self.ticks, **fields})
+
+    def names(self):
+        return [e["event"] for e in self.events]
+
+
+class GateApi(TimedApi):
+    def __init__(self, image, roles=(0, 0, 1), **kw):
+        super().__init__(image, {
+            5: lambda: self.mem.update({CREATED: b"\1"}),
+            20: lambda: self.ready(0, 2),
+            60: lambda: self.ready(0, 1, 2),
+        }, **kw)
+        self.released_ready = None
+        self.mem.update({CREATED: b"\0", LATCH: b"\0", PHASE: u32(0), BASE + PROFILE["rvaReadyList"]: struct.pack("<Q", READY_OWNER),
+                         READY_OWNER + 0x10: struct.pack("<Q", READY_LIST), READY_OWNER + 0x18: struct.pack("<Q", READY_LIST + 32)})
+        self.ready(0)
+        for i in range(3):
+            self.mem[PHASE + 0x20 + 0x988 * i] = u32(roles[i])
+
+    def ready(self, *slots):
+        self.mem[READY_LIST] = b"".join(b"\1\1" if i in slots else b"\0\0" for i in range(16))
+
+    def write(self, handle, address, data):
+        if READY_LIST <= address < READY_LIST + 32:
+            assert self.frozen
+            raw = bytearray(self.mem[READY_LIST])
+            raw[address - READY_LIST] = data[0]
+            self.mem[READY_LIST] = bytes(raw)
+            self.writes.append((address, data[0]))
+            return
+        FakeApi.write(self, handle, address, data)
+        self.writes.append((address, int.from_bytes(data, "little")))
+
+    def resume(self, handle):
+        super().resume(handle)
+        if self.mem[LATCH] == b"\0" and CREATED in self.mem and self.mem[CREATED] == b"\1":
+            self.released_ready = self.mem[READY_LIST].count(b"\1\1")
+            self.script[self.ticks + 5] = lambda: (self.mem.update({PHASE: u32(1)}), self.match_init())
+
+
+PEER = 0x32000000
+ROLE = PEER + PROFILE["offPeerObserve"]
+STATE, LISTEN = BASE + PROFILE["rvaApiState"], BASE + PROFILE["rvaListenValue"]
+RENDER = BASE + PROFILE["rvaGameStateRender"]
+
+
+class ObserverApi(TimedApi):
+    def __init__(self, image, listen=0x39, script=None, **kw):
+        super().__init__(image, {
+            10: lambda: self.mem.update({SESSION + PROFILE["offLocalPeer"]: struct.pack("<Q", PEER)}),
+            50: lambda: (self.match_init(), self.mem.update({STATE: u32(5), LATCH: b"\1", PHASE: u32(4)})),
+            9000: self.exit_process,
+            **(script or {}),
+        }, **kw)
+        self.mem.update({SESSION + PROFILE["offLocalPeer"]: bytes(8), PEER + PROFILE["offPeerState"]: u32(0), ROLE: u32(0),
+                         STATE: u32(3), LISTEN: u32(listen), LATCH: b"\0", RENDER: b"\0", PHASE: u32(0)})
+
+    def exit_process(self):
+        self.mem = None
+
+    def write(self, handle, address, data):
+        frozen, self.frozen = self.frozen, True  # the role and view writes go to running SC2
+        try:
+            FakeApi.write(self, handle, address, data)
+        finally:
+            self.frozen = frozen
+        self.writes.append((address, int.from_bytes(data, "little")))
+
+    def clock(self):
+        if not self.frozen and "role" not in self.names():
+            self.sleep()  # the tight loop does not sleep
+        return self.ticks * 0.001
+
+    def slow(self, seconds):
+        for _ in range(max(1, round(seconds * 1000))):
+            self.sleep()
 
 
 class HelperTest(unittest.TestCase):
@@ -274,6 +386,89 @@ class HelperTest(unittest.TestCase):
         self.assertNotIn("suspend", api.calls)
         self.assertEqual(api.writes, [])
 
+    def gate(self, api, turn_ms=62):
+        with sc2mem.open_sc2(42, self.profile, writable=True, api=api) as sc2:
+            return observer_gate.gate(sc2, self.profile, turn_ms, api.emit, clock=lambda: api.ticks * 0.002, sleep=api.sleep)
+
+    def test_gate_holds_until_three_are_ready_and_starts_with_two(self):
+        for turn_ms, fixed in ((62, 258), (150, 618)):
+            api = GateApi(self.image)
+            res = self.gate(api, turn_ms)
+            self.assertEqual((res["status"], res["observerSlot"], res["turnMs"], res["turnFixed"]), ("started", 2, turn_ms, fixed))
+            self.assertEqual([n for n in api.names() if n != "written"], ["armed", "held", "released"])
+            self.assertEqual([w for w in api.writes if w[0] != TURN], [(LATCH, 1), (READY_LIST + 5, 0), (LATCH, 0)])
+            self.assertEqual([w for w in api.writes if w[0] == TURN], [] if turn_ms == 62 else [(TURN, turn_ms)])
+            self.assertEqual(api.released_ready, 2, "the engine must see exactly two ready members")
+            held, released = (next(e["tick"] for e in api.events if e["event"] == n) for n in ("held", "released"))
+            self.assertTrue(5 <= held < 20 and released >= 60 + 150, "held before anyone joined, released once settled")
+
+    def test_gate_refuses_wrong_roles_late_holds_and_silence(self):
+        def refused(status, api, writes):
+            with self.assertRaises(HelperError) as ctx:
+                self.gate(api)
+            self.assertEqual((ctx.exception.fields.get("status"), api.writes, api.frozen), (status, writes, False))
+
+        for roles in ((0, 0, 0), (0, 1, 0), (0, 0, 2)):
+            refused("unexpected_roles", GateApi(self.image, roles=roles), [(LATCH, 1)])
+        late = GateApi(self.image)
+        late.mem[CREATED] = b"\1"
+        refused("hold_missed", late, [])
+        alone = GateApi(self.image)
+        del alone.script[60]
+        refused("timeout", alone, [(LATCH, 1)])
+
+    def observe(self, api, turn_ms=62):
+        with sc2mem.open_sc2(42, self.profile, writable=True, api=api) as sc2:
+            return observer_attach.observe(sc2, self.profile, turn_ms, api.emit, clock=api.clock, sleep=api.slow)
+
+    def test_observer_writes_in_order_and_stays_until_exit(self):
+        for turn_ms in (62, 150):
+            api = ObserverApi(self.image)
+            self.assertEqual(self.observe(api, turn_ms)["status"], "exited")
+            self.assertEqual([n for n in api.names() if n != "written"], ["armed", "role", "turn", "attached", "unlock"])
+            order = [w for w in api.writes if w[0] in (ROLE, STATE, LISTEN, TURN)]
+            self.assertEqual(order, [(ROLE, 1), *([(TURN, 150)] if turn_ms == 150 else []), (STATE, 3), (LISTEN, 0)])
+            unlock = api.events[-1]
+            self.assertEqual((unlock["ok"], unlock["status"], unlock["bytesWritten"]), (True, "unlocked", 16))
+            self.assertGreaterEqual(unlock["tick"], 1550)
+            self.assertTrue(next(e for e in api.events if e["event"] == "attached")["sound"])
+
+    def test_observer_watchdog_puts_back_known_values_only(self):
+        api = ObserverApi(self.image, script={3000: lambda: api.mem.update({STATE: u32(5)}), 4000: lambda: api.mem.update({LISTEN: u32(0x39)})})
+        self.observe(api)
+        self.assertEqual([e["what"] for e in api.events if e["event"] == "rewritten"], ["state", "listen"])
+        for change in ({STATE: u32(8)}, {LISTEN: u32(7)}):
+            api = ObserverApi(self.image, script={3000: lambda c=change: api.mem.update(c)})
+            with self.assertRaises(HelperError) as ctx:
+                self.observe(api)
+            self.assertEqual(ctx.exception.fields["status"], "view_closed")
+            self.assertGreaterEqual(api.ticks, 3000)
+            self.assertEqual([w for w in api.writes if w[0] in (STATE, LISTEN)], [(STATE, 3), (LISTEN, 0)], "nothing written after the change")
+
+    def test_observer_ends_when_the_user_leaves_the_match(self):
+        api = ObserverApi(self.image, script={3000: lambda: api.mem.update({PHASE: u32(0)})})
+        self.assertEqual(self.observe(api)["status"], "left")
+        self.assertLess(api.ticks, 3500)
+
+    def test_observer_failures(self):
+        api = ObserverApi(self.image, listen=0x5000)  # unknown -listen value: keep it, use the render flag
+        self.observe(api)
+        self.assertIn((RENDER, 1), api.writes)
+        self.assertNotIn(LISTEN, [a for a, _ in api.writes])
+        self.assertFalse(next(e for e in api.events if e["event"] == "attached")["sound"])
+
+        api = ObserverApi(self.image)
+        api.mem[PEER + PROFILE["offPeerState"]] = u32(3)
+        with self.assertRaises(HelperError) as ctx:
+            self.observe(api)
+        self.assertEqual((ctx.exception.fields["status"], api.writes), ("role_missed", []))
+
+        api = ObserverApi(self.image, derived=413)  # the match started with another turn length
+        with self.assertRaises(HelperError) as ctx:
+            self.observe(api)
+        self.assertEqual(ctx.exception.fields["status"], "verify_failed")
+        self.assertNotIn("turn", api.names())
+
     def cli(self, *argv):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -286,7 +481,10 @@ class HelperTest(unittest.TestCase):
         self.assertEqual((code, res["type"], res["ok"], res["probe"]), (0, "result", True, True))
         for argv in ((), ("nope",), ("guest-unlock",), ("guest-unlock", "--pid", "x", "--build", "98745"),
                      ("guest-unlock", "--pid", "1", "--build", "98745", "--rva-table", "0x1"),
-                     ("turn-interval", "--pid", "1", "--build", "98745", "--turn-ms", "125")):
+                     ("turn-interval", "--pid", "1", "--build", "98745", "--turn-ms", "125"),
+                     ("turn-interval", "--pid", "1", "--build", "98745", "--turn-ms", "62"),
+                     ("observer-gate", "--pid", "1", "--build", "98745"),
+                     ("observer-attach", "--pid", "1", "--build", "98745", "--turn-ms", "50")):
             code, res = self.cli(*argv)
             self.assertEqual((code, res["ok"], res["code"]), (1, False, 1), argv)
         code, res = self.cli("guest-unlock", "--pid", "1", "--build", "11111")

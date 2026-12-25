@@ -8,25 +8,15 @@ const { EventEmitter } = require('events');
 const { SC2Client } = require('./sc2Client');
 const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile, applyObserverInterface } = require('./detector');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload } = require('./guestInputUnlock');
-const { DEFAULT_TURN_MS, startTurnInterval } = require('./turnInterval');
+const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
-const {
-  buildBroadcastTelemetry,
-  getPrimaryMonitorRect,
-  sendObserverWindowHotkey,
-  swapObserverWindows,
-  applyBorderlessPopupWindow,
-  minimizeWindow,
-} = require('./casterTelemetry');
 
 const LOOPS_PER_SEC = 22.4; // SC2 Faster speed
 const DEFAULT_GOTV_BUFFER_SECONDS = 35;
 const GOTV_BUFFER_OPTIONS = [20, 35, 50];
-const MIN_PRELOAD_THRESHOLD_MS = 15000;
-const SINGLE_SC2_MIN_NEW_RUNWAY_SEC = 25;
-const HOTKEY_MIN_STEPPED_LOOPS = 20;
-const TELEMETRY_POLL_INTERVAL_MS = 600; // ~1.67 Hz (1-2 Hz) ONLY when /caster-hud is connected
-const CAMERA_POLL_INTERVAL_MS = 280; // ~3.57 Hz (3-4 Hz) ONLY when another Spectator is following
+const FORCE_CLOSE_MS = 20000; // a second request within this time kills SC2
+const MIN_RELOAD_THRESHOLD_MS = 15000;
+const MIN_NEW_RUNWAY_SEC = 25;
 
 /**
  * Pure initial GOTV buffer gate:
@@ -54,33 +44,8 @@ function evaluateInitialGotvBuffer({
 }
 
 /**
- * Pure helper building SC2_x64.exe launch arguments for Observer instances.
- * Uses explicit physical monitor resolution (-width / -height / -windowwidth / -windowheight
- * with -displaymode 0) so SC2's DX11 backbuffer matches the exact monitor rect without cropping.
- */
-function buildObserverLaunchArgs({ wsPort, monitorRect = null, config = {}, wantBorderlessPopup = true } = {}) {
-  const width = wantBorderlessPopup && monitorRect?.width >= 320
-    ? monitorRect.width
-    : (config.windowWidth || 1280);
-  const height = wantBorderlessPopup && monitorRect?.height >= 240
-    ? monitorRect.height
-    : (config.windowHeight || 720);
-  return [
-    '-listen', '127.0.0.1',
-    '-port', String(wsPort),
-    '-displaymode', '0',
-    '-width', String(width),
-    '-height', String(height),
-    '-windowwidth', String(width),
-    '-windowheight', String(height),
-  ];
-}
-
-/**
- * Pure GOTV buffer policy deciding when to preload/reload a newer snapshot.
- * - Starts Standby preload when Active has < max(15s, 1.5 * lastCatchupMs) remaining.
- * - In single-SC2 fallback (!canDualBuffer), requires >= 25s of new runway before reloading
- *   so single-SC2 never falls into a 10-second reload loop (unless matchEnded or Jump Live).
+ * Decides when the replay fallback loads a newer snapshot: when less than max(15 s, 1.5 * last
+ * load time) is left to play and the new one adds at least 25 s, or at once for Sync Live.
  */
 function evaluateGotvBufferPolicy({
   currentLoop = 0,
@@ -91,63 +56,24 @@ function evaluateGotvBufferPolicy({
   lastCatchupMs = 0,
   pendingJumpLive = false,
   matchEnded = false,
-  canDualBuffer = true,
 } = {}) {
   const hasNewer = latestKnownSeq > loadedSeq;
   const remainingLoops = snapshotLoops > 0 ? Math.max(0, snapshotLoops - currentLoop) : 0;
   const remainingBufferMs = (remainingLoops / LOOPS_PER_SEC) * 1000;
-  const reloadThresholdMs = Math.max(MIN_PRELOAD_THRESHOLD_MS, Math.round(1.5 * Math.max(0, lastCatchupMs || 0)));
+  const reloadThresholdMs = Math.max(MIN_RELOAD_THRESHOLD_MS, Math.round(1.5 * Math.max(0, lastCatchupMs || 0)));
   const atSnapshotEnd = snapshotLoops > 0 && currentLoop >= snapshotLoops - 6;
-
-  // In single-SC2 fallback, ensure the newer snapshot adds >= 25s of new runway beyond currentLoop
-  const currentSec = currentLoop / LOOPS_PER_SEC;
-  const estimatedNewRunwaySec = typeof latestKnownDurationSec === 'number' && latestKnownDurationSec > 0
-    ? Math.max(0, latestKnownDurationSec - currentSec)
+  const newRunwaySec = typeof latestKnownDurationSec === 'number' && latestKnownDurationSec > 0
+    ? Math.max(0, latestKnownDurationSec - currentLoop / LOOPS_PER_SEC)
     : null;
-  const singleSc2HasEnoughRunway = Boolean(
-    canDualBuffer ||
-    matchEnded ||
-    pendingJumpLive ||
-    estimatedNewRunwaySec === null ||
-    estimatedNewRunwaySec >= SINGLE_SC2_MIN_NEW_RUNWAY_SEC
-  );
-
-  const shouldReloadOrPreload = Boolean(
-    pendingJumpLive ||
-    (hasNewer && singleSc2HasEnoughRunway && (atSnapshotEnd || remainingBufferMs < reloadThresholdMs))
-  );
+  const enoughRunway = Boolean(matchEnded || pendingJumpLive || newRunwaySec === null || newRunwaySec >= MIN_NEW_RUNWAY_SEC);
   return {
     hasNewer,
-    remainingLoops,
     remainingBufferMs,
     reloadThresholdMs,
     atSnapshotEnd,
-    estimatedNewRunwaySec,
-    singleSc2HasEnoughRunway,
-    shouldReloadOrPreload,
-    shouldWaitForUpdate: Boolean(atSnapshotEnd && (!hasNewer || !singleSc2HasEnoughRunway) && !matchEnded),
-  };
-}
-
-/**
- * Pure telemetry gating predicate:
- * - 1-2 Hz ObservationRaw ONLY when /caster-hud has an active client
- * - 3-4 Hz camera poll ONLY when another Spectator is actively following this Observer
- * - 0 Hz otherwise
- */
-function shouldPollObserverRaw({
-  casterHudActive = false,
-  cameraFollowersActive = false,
-  followPeerId = null,
-  lastTelemetryAt = 0,
-  lastCameraPollAt = 0,
-} = {}, nowMs = Date.now()) {
-  const needTelemetry = Boolean(casterHudActive) && (nowMs - lastTelemetryAt >= TELEMETRY_POLL_INTERVAL_MS);
-  const needCameraPoll = Boolean(cameraFollowersActive) && !followPeerId && (nowMs - lastCameraPollAt >= CAMERA_POLL_INTERVAL_MS);
-  return {
-    shouldPoll: needTelemetry || needCameraPoll,
-    needTelemetry,
-    needCameraPoll,
+    enoughRunway,
+    shouldReload: Boolean(pendingJumpLive || (hasNewer && enoughRunway && (atSnapshotEnd || remainingBufferMs < reloadThresholdMs))),
+    shouldWaitForUpdate: Boolean(atSnapshotEnd && (!hasNewer || !enoughRunway) && !matchEnded),
   };
 }
 
@@ -236,15 +162,12 @@ class SC2MatchRunner extends EventEmitter {
     this.config = config;
     this.proc = null;
     this.client = null;
-    this._standbyProc = null;
-    this._standbyClient = null;
     this.pollTimer = null;
     this.unlockRetryTimer = null;
     this.unlockWatchdog = null;
     this.observerTimer = null;
     this._savingSnapshot = false;
     this._observerState = null;
-    this._pidHotkeyState = new Map(); // pid -> { replayBarHidden: boolean, pure3dActive: boolean }
     this._activeExePath = null;
     this._activeBaseBuild = null;
     this._activeIsGuest = false;
@@ -254,12 +177,49 @@ class SC2MatchRunner extends EventEmitter {
     this._stopRequested = false;
     this._turnAbort = null; // AbortController of the running turn-interval helper
     this._turnResult = null; // its result promise
+    this.nativeObserver = false; // this SC2 observes natively: no API, one resident helper
+    this.observing = false; // ...and the match is running
+    this._askedToCloseAt = 0;
   }
 
   _resolveExePath() {
     return resolveSc2Version(this.sc2Root, this.config.sc2Version).exePath;
   }
 
+  _applyHotkeys() {
+    if (!this.config.hotkeyProfile) return;
+    try {
+      applyHotkeyProfile(this.config.hotkeyProfile, this.projectRoot);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _applyObserverInterface(name) {
+    try {
+      applyObserverInterface(name || '', this.projectRoot);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _launchArgs(wsPort) {
+    const displayMode = this.config.displayMode ?? 0;
+    return [
+      '-listen', '127.0.0.1',
+      '-port', String(wsPort),
+      '-displayMode', String(displayMode),
+      ...(displayMode === 0
+        ? ['-windowwidth', String(this.config.windowWidth || 1280), '-windowheight', String(this.config.windowHeight || 720)]
+        : []),
+    ];
+  }
+
+  /**
+   * @param {object} opts
+   * @param {{role:'host'|'guest'|'observer', portConfig:object}|null} [opts.native]  This SC2's
+   *   part in a match with a native Observer. Needs a peer on the same `turnMs`.
+   */
   async launchMatch({
     isHost,
     mapFullPath,
@@ -273,6 +233,7 @@ class SC2MatchRunner extends EventEmitter {
     autoSaveReplay = true,
     observerInterfaceName = '',
     turnMs = DEFAULT_TURN_MS,
+    native = null,
   }) {
     if (this.running) {
       throw new Error('A StarCraft II match is already running.');
@@ -285,36 +246,10 @@ class SC2MatchRunner extends EventEmitter {
     const wsPort = await findFreePort(5000 + Math.floor(Math.random() * 200));
     if (this._endedEmitted) throw new Error('Launch was cancelled');
 
-    // Apply selected SC2 hotkey profile before launching SC2_x64.exe
-    if (this.config.hotkeyProfile) {
-      try {
-        applyHotkeyProfile(this.config.hotkeyProfile, this.projectRoot);
-      } catch {
-        // non-fatal
-      }
-    }
-
-    // Apply Observer/Caster .SC2Interface mod ONLY for Observer/Caster/Referee launches
-    if (mySlot?.type === 'observer') {
-      try {
-        applyObserverInterface(observerInterfaceName || '', this.projectRoot);
-      } catch {
-        // non-fatal
-      }
-    }
-
-    const args = [
-      '-listen', '127.0.0.1',
-      '-port', String(wsPort),
-      '-displayMode', String(this.config.displayMode ?? 0),
-    ];
-
-    if ((this.config.displayMode ?? 0) === 0) {
-      args.push(
-        '-windowwidth', String(this.config.windowWidth || 1280),
-        '-windowheight', String(this.config.windowHeight || 720)
-      );
-    }
+    this.nativeObserver = native?.role === 'observer';
+    this._applyHotkeys();
+    if (this.nativeObserver) this._applyObserverInterface(observerInterfaceName);
+    const args = this._launchArgs(wsPort);
 
     this.emit('status', { phase: 'spawning', message: `Launching SC2_x64.exe (API port ${wsPort})...` });
 
@@ -329,7 +264,7 @@ class SC2MatchRunner extends EventEmitter {
       this._endedEmitted = true;
       this._cleanup(false);
       if (!alreadyEnded) {
-        this.emit('ended', { reason: 'process_exit', code, results: [] });
+        this.emit('ended', { reason: this.nativeObserver ? 'observer_closed' : 'process_exit', code, results: [] });
       }
     });
 
@@ -343,7 +278,7 @@ class SC2MatchRunner extends EventEmitter {
       // Ignore expected socket reset noise while SC2 is shutting down or already ended
       if (this._endedEmitted || !this.running || this.client?.closed) return;
       // Only surface if SC2 is not yet in-game (during gameplay, process exit handles cleanup)
-      if (!this.pollTimer) {
+      if (!this.pollTimer && !(this.nativeObserver && this.lastUnlockResult)) {
         this.emit('status', { phase: 'error', message: err?.message || 'SC2 WebSocket error' });
       }
     });
@@ -359,27 +294,21 @@ class SC2MatchRunner extends EventEmitter {
       message: `Connected to SC2 ${pingResp.ping?.gameVersion || ''} (Base ${baseBuild || '?'})`,
     });
 
-    if (turnMs !== DEFAULT_TURN_MS) await this._armTurnInterval(turnMs, baseBuild);
+    const watchesStart = native && native.role !== 'guest';
+    if (watchesStart || turnMs !== DEFAULT_TURN_MS) await this._armHelper(turnMs, baseBuild, native?.role);
 
-    const activeHumanSlots = slots.filter((s) => s.type === 'human' || s.type === 'observer');
-    const isMultiplayer = activeHumanSlots.length > 1;
+    const isMultiplayer = slots.filter((s) => s.type === 'human').length > 1;
 
     // Step 1: Host sends RequestCreateGame
     if (isHost) {
       const playerSetup = slots
-        .filter((s) => s.type === 'human' || s.type === 'ai' || s.type === 'observer')
+        .filter((s) => s.type === 'human' || s.type === 'ai') // never an observer: SC2 refuses it here
         .map((s) => {
           if (s.type === 'human') {
             return {
               type: PlayerType.Participant,
               race: mapRaceString(s.race),
               playerName: s.name || 'Player',
-            };
-          }
-          if (s.type === 'observer') {
-            return {
-              type: PlayerType.Observer,
-              playerName: s.name || 'Observer',
             };
           }
           return {
@@ -425,7 +354,7 @@ class SC2MatchRunner extends EventEmitter {
         throw new Error(`CreateGame error: ${createResp.errors.join('; ')}`);
       }
 
-      this.emit('created', { mapName });
+      if (native?.role !== 'host') this.emit('created', { mapName });
     }
 
     // Step 2: Everyone (Host + Clients) sends RequestJoinGame with matching PortConfig + hostIp
@@ -441,31 +370,26 @@ class SC2MatchRunner extends EventEmitter {
       // `score: true` satisfies InterfaceOptions with zero runtime cost (we only poll RequestPing).
       options: { raw: false, score: true },
       playerName: mySlot.name || this.config.playerName || 'Commander',
+      race: mapRaceString(mySlot.race), // an Observer joins like a player; its helper sets the role
     };
 
-    if (mySlot.type === 'observer') {
-      joinOpts.observedPlayerId = 0;
-    } else {
-      joinOpts.race = mapRaceString(mySlot.race);
-    }
-
-    if (isMultiplayer && portConfig) {
-      joinOpts.sharedPort = portConfig.sharedPort;
-      joinOpts.serverPorts = portConfig.serverPorts;
-      joinOpts.clientPorts = portConfig.clientPorts;
+    const ports = native?.portConfig || portConfig;
+    if (isMultiplayer && ports) {
+      joinOpts.sharedPort = ports.sharedPort;
+      joinOpts.serverPorts = ports.serverPorts;
+      joinOpts.clientPorts = ports.clientPorts;
       joinOpts.hostIp = hostIp;
     }
 
-    const joinResp = await this.client.joinGame(joinOpts);
-    if (joinResp.joinGame?.error) {
-      throw new Error(
-        `JoinGame failed: ${joinResp.joinGame.errorName} ${joinResp.joinGame.errorDetails || ''}`
-      );
+    const joined = this._join(joinOpts);
+    if (this.nativeObserver) return this._observeNatively(joined, mapName);
+    if (native?.role === 'host') {
+      // The lobby exists only once Host has joined, and nobody may join before it is held.
+      joined.catch(() => {});
+      await Promise.race([this._gateHeld, joined.then(() => this._gateHeld)]);
+      this.emit('created', { mapName });
     }
-    if (joinResp.errors?.length) {
-      throw new Error(`JoinGame error: ${joinResp.errors.join('; ')}`);
-    }
-
+    const joinResp = await joined;
     const myPlayerId = joinResp.joinGame?.playerId || 1;
     this._activeIsGuest = Boolean(!isHost && isMultiplayer);
 
@@ -506,21 +430,82 @@ class SC2MatchRunner extends EventEmitter {
     return { playerId: myPlayerId };
   }
 
+  async _join(joinOpts) {
+    const resp = await this.client.joinGame(joinOpts);
+    if (resp.joinGame?.error) {
+      throw new Error(`JoinGame failed: ${resp.joinGame.errorName} ${resp.joinGame.errorDetails || ''}`);
+    }
+    if (resp.errors?.length) throw new Error(`JoinGame error: ${resp.errors.join('; ')}`);
+    return resp;
+  }
+
   /**
-   * Starts the turn-interval helper and waits until it watches this SC2, so that no session can
-   * exist before CreateGame/JoinGame is sent. Emits one `turn_result`, as early as it is known.
+   * From the match start on, this SC2 answers no API request, so nothing may wait for one. Its
+   * helper stays until SC2 exits, and closing it means ending the process.
    */
-  async _armTurnInterval(turnMs, baseBuild) {
-    this.emit('status', { phase: 'connected', message: `Preparing ${turnMs} ms turns for this connection...` });
+  async _observeNatively(joined, mapName) {
+    joined.catch(() => {}); // the reply may never come
+    const ended = this._turnResult.then((res) => {
+      throw new Error(res.error || 'SC2 was closed before the match started');
+    });
+    ended.catch(() => {});
+    const sound = await Promise.race([this._attached, ended, joined.then(() => this._attached)]);
+    this.observing = true;
+    this.emit('status', {
+      phase: 'in_game',
+      message: `Observing ${mapName} live${sound ? '' : ' (no sound: SC2 refused that setting)'}`,
+    });
+    this._turnResult.then(async (res) => {
+      if (this._endedEmitted) return;
+      // The helper gave up, but SC2 may just be exiting; 'exit' then reports it as closed.
+      await new Promise((resolve) => { setTimeout(resolve, 1000); });
+      if (this._endedEmitted) return;
+      await this.abortLaunch();
+      const left = res.status === 'left'; // through SC2's own menu
+      this.emit('ended', { reason: left ? 'observer_closed' : 'observer_failed', error: left ? null : res.error, results: [] });
+    });
+    return { playerId: null };
+  }
+
+  /**
+   * Starts the helper for this SC2's role and waits until it watches the process, so that no
+   * session can exist before CreateGame/JoinGame is sent. Emits one `turn_result`, as early as it
+   * is known. Exactly one helper may touch an SC2 at a time.
+   * @param {'host'|'guest'|'observer'|undefined} role
+   */
+  async _armHelper(turnMs, baseBuild, role) {
+    this.emit('status', { phase: 'connected', message: role && role !== 'guest' ? 'Preparing the native observer...' : `Preparing ${turnMs} ms turns for this connection...` });
     this._turnAbort = new AbortController();
-    const { armed, result } = startTurnInterval({ pid: this.proc?.pid, baseBuild, turnMs, signal: this._turnAbort.signal });
+    let held;
+    let attached;
+    this._gateHeld = new Promise((resolve) => { held = resolve; });
+    this._attached = new Promise((resolve) => { attached = resolve; });
     let reported = false;
     const report = (res) => {
       if (reported) return;
       reported = true;
       this.emit('turn_result', { ...res, cancelled: Boolean(!res.ok && this._stopRequested) });
     };
-    this._turnResult = result.then((res) => { report(res); return res; });
+    const start = { host: startObserverGate, observer: startObserverAttach }[role] || startTurnInterval;
+    const { armed, result } = start({
+      pid: this.proc?.pid,
+      baseBuild,
+      turnMs,
+      signal: this._turnAbort.signal,
+      onEvent: (e) => {
+        if (e.event === 'held') held();
+        else if (e.event === 'turn') report({ ok: true, status: 'verified', turnMs, turnFixed: e.turnFixed, error: null });
+        else if (e.event === 'attached') attached(e.sound);
+        else if (e.event === 'unlock') {
+          this.lastUnlockResult = formatUnlockResultPayload(e);
+          this.emit('unlock_result', this.lastUnlockResult);
+        }
+      },
+    });
+    this._turnResult = result.then((res) => {
+      report(role === 'observer' ? { ...res, ok: false, error: res.error || 'SC2 was closed' } : res);
+      return res;
+    });
     this._failTurn = (error) => {
       report({ ok: false, status: 'failed', turnMs: null, error });
       return new Error(`Turn length was not applied: ${error}`);
@@ -545,6 +530,12 @@ class SC2MatchRunner extends EventEmitter {
   async reapplyGuestUnlock() {
     if (!this.running || this._endedEmitted || !this.proc?.pid) {
       throw new Error('No active SC2_x64.exe match process is running.');
+    }
+    if (this.nativeObserver) {
+      // The resident helper re-checks the unlock every 10 s by itself, and a second helper must not run.
+      if (!this.lastUnlockResult) throw new Error('The match has not started yet.');
+      this.emit('unlock_result', this.lastUnlockResult);
+      return this.lastUnlockResult;
     }
     await this._turnResult; // never overlap two helpers on one SC2
     const raw = await unlockGuestNativeInput({
@@ -585,10 +576,8 @@ class SC2MatchRunner extends EventEmitter {
   }
 
   /**
-   * Launches SC2_x64.exe as a GOTV-style Live Delayed Observer using RequestStartReplay
-   * (observedPlayerId = 0, full all-vision + synced .SC2Interface HUD, 100% SAC-safe).
-   * Automatically reloads newer mid-game replay snapshots in-place and fast-forwards to
-   * the observer's current game loop without restarting SC2_x64.exe.
+   * Fallback for spectators without a native view: one SC2 plays replay snapshots of the running
+   * match, some seconds behind, and loads a newer one when it runs out.
    */
   async launchLiveObserver({
     mapName,
@@ -598,12 +587,7 @@ class SC2MatchRunner extends EventEmitter {
     initialMatchEnded = false,
     fetchLatestReplay,
     initialSpeed = 1,
-    seamlessDualBuffer = true,
     bufferSeconds = DEFAULT_GOTV_BUFFER_SECONDS,
-    hideReplayControls = 'timeline', // 'timeline' (Ctrl+Shift+T) | 'full' (Ctrl+W) | 'none'
-    playerMeta = [],
-    casterHudActive = false,
-    cameraFollowersActive = false,
   }) {
     if (this.running) {
       throw new Error('A StarCraft II session is already running.');
@@ -619,31 +603,9 @@ class SC2MatchRunner extends EventEmitter {
     const supportDir = getSupport64Dir(this.sc2Root);
     const wsPort = await findFreePort(5000 + Math.floor(Math.random() * 200));
 
-    if (this.config.hotkeyProfile) {
-      try {
-        applyHotkeyProfile(this.config.hotkeyProfile, this.projectRoot);
-      } catch {
-        // non-fatal
-      }
-    }
-
-    try {
-      applyObserverInterface(observerInterfaceName || '', this.projectRoot);
-    } catch {
-      // non-fatal
-    }
-
-    // Always launch Observer SC2 in displayMode 0 (Windowed) with exact physical monitor resolution
-    // to prevent DX11 "Graphics device is not available" contention AND prevent viewport cropping;
-    // borderless full-monitor styling (WS_POPUP | WS_VISIBLE + rcMonitor) is applied once in_replay renders.
-    const wantBorderlessPopup = (this.config.displayMode ?? 2) !== 0;
-    const monitorRect = wantBorderlessPopup ? await getPrimaryMonitorRect().catch(() => null) : null;
-    const args = buildObserverLaunchArgs({
-      wsPort,
-      monitorRect,
-      config: this.config,
-      wantBorderlessPopup,
-    });
+    this._applyHotkeys();
+    this._applyObserverInterface(observerInterfaceName);
+    const args = this._launchArgs(wsPort);
 
     this.emit('status', { phase: 'spawning', message: `Launching SC2 Live Observer...` });
 
@@ -654,8 +616,6 @@ class SC2MatchRunner extends EventEmitter {
     });
 
     this.proc.on('exit', (code) => {
-      // Ignore exit if this proc was swapped out as standby
-      if (this.proc && this.proc.pid !== undefined && this.proc.exitCode === null) return;
       const alreadyEnded = this._endedEmitted;
       this._endedEmitted = true;
       this._cleanup(false);
@@ -704,30 +664,9 @@ class SC2MatchRunner extends EventEmitter {
       waitingForUpdate: false,
       pendingJumpLive: false,
       fetchLatestReplay,
-      seamlessDualBuffer: Boolean(seamlessDualBuffer),
-      standbyFailed: false,
-      wantBorderlessPopup,
-      monitorRect,
-      hideReplayControls: hideReplayControls || 'timeline',
-      desiredReplayBarHidden: hideReplayControls === 'timeline' || hideReplayControls === 'full',
-      desiredPure3dActive: hideReplayControls === 'full',
-      steppedLoopsSinceLoad: 0,
-      initialUiAppliedForPid: null,
-      playerMeta: Array.isArray(playerMeta) ? playerMeta : [],
-      casterHudActive: Boolean(casterHudActive),
-      cameraFollowersActive: Boolean(cameraFollowersActive),
-      lastCamera: null,
-      lastEmittedCamera: null,
-      followPeerId: null,
-      pendingFollowCamera: null,
-      lastAppliedFollowCamera: null,
-      standbyPreloading: false,
-      standbyReady: null, // { seq, snapshotLoops, handoffLoop, targetSwapLoop, catchupMs, matchEnded }
       lastTickNs: process.hrtime.bigint(),
       loopAccumulator: 0,
       lastEmitAt: 0,
-      lastTelemetryAt: 0,
-      lastCameraPollAt: 0,
     };
 
     // Start at 0:00 for initial buffered launches (>=35s replay gives full 35s+ runway);
@@ -746,127 +685,18 @@ class SC2MatchRunner extends EventEmitter {
       }
     } catch { /* non-fatal */ }
 
-    await this._loadObserverSnapshot(this.client, initialReplayData, initialSeq, initialTargetLoop, Boolean(initialMatchEnded), true);
-
-    // Fetch GameInfo player metadata if not provided by lobby
-    try {
-      const gi = await this.client.gameInfo();
-      if (gi.gameInfo?.playerInfo?.length) {
-        this._observerState.playerMeta = gi.gameInfo.playerInfo.map((p, i) => ({
-          ...p,
-          playerName: this._observerState.playerMeta[i]?.playerName || p.playerName || `Player ${p.playerId}`,
-        }));
-      }
-    } catch { /* non-fatal */ }
-
-    // Apply DPI-aware borderless window styling once Active is in_replay (hotkeys wait for first >=20 stepped loops!)
-    if (this.proc?.pid && wantBorderlessPopup) {
-      const activePid = this.proc.pid;
-      applyBorderlessPopupWindow(activePid)
-        .then((res) => {
-          console.log(`[GOTV Window] Active PID=${activePid} borderless ok=${res?.ok} matched=${res?.matched} monitor=${JSON.stringify(res?.monitorRect)} win=${JSON.stringify(res?.windowRect)}`);
-        })
-        .catch(() => {});
-    }
-
-    // Strictly serialize spawning: ONLY spawn Standby Instance B AFTER Active Instance A
-    // has passed RequestPing AND entered in_replay!
-    if (this._observerState.seamlessDualBuffer) {
-      this._spawnStandbyObserver(exePath, supportDir).catch(() => {
-        if (this._observerState) {
-          this._observerState.standbyFailed = true;
-          console.log('[GOTV Swap] swapSuccess=false fallbackReason=standby_spawn_failed');
-        }
-      });
-    }
+    await this._loadObserverSnapshot(this.client, initialReplayData, initialSeq, initialTargetLoop, Boolean(initialMatchEnded));
 
     this.emit('status', {
       phase: 'observing',
-      message: `Observing live on ${mapName} (${this._observerState.seamlessDualBuffer ? 'Seamless Dual-Buffer' : 'GOTV'} • ${safeBufferSec}s buffer • #${initialSeq})`,
+      message: `Observing live on ${mapName} (delayed replay, ${safeBufferSec} s buffer)`,
     });
     this._emitObserverProgress(true);
     this._startObserverLoop();
     return { mode: 'live_observer', seq: initialSeq };
   }
 
-  async _syncHotkeysForPid(pid, { retryIfUnfocused = true } = {}) {
-    const st = this._observerState;
-    if (!st || !pid) return;
-    let tracked = this._pidHotkeyState.get(pid);
-    if (!tracked) {
-      tracked = { replayBarHidden: false, pure3dActive: false };
-      this._pidHotkeyState.set(pid, tracked);
-    }
-    let needRetry = false;
-    if (tracked.replayBarHidden !== st.desiredReplayBarHidden) {
-      const res = await sendObserverWindowHotkey(pid, 'timeline').catch(() => ({ ok: false, focused: false }));
-      console.log(`[GOTV Hotkey] pid=${pid} mode=timeline desired=${st.desiredReplayBarHidden} focused=${Boolean(res?.focused)} ok=${Boolean(res?.ok)}`);
-      if (res?.ok) {
-        tracked.replayBarHidden = st.desiredReplayBarHidden;
-      } else {
-        needRetry = true;
-      }
-    }
-    if (tracked.pure3dActive !== st.desiredPure3dActive) {
-      const res = await sendObserverWindowHotkey(pid, 'full').catch(() => ({ ok: false, focused: false }));
-      console.log(`[GOTV Hotkey] pid=${pid} mode=full desired=${st.desiredPure3dActive} focused=${Boolean(res?.focused)} ok=${Boolean(res?.ok)}`);
-      if (res?.ok) {
-        tracked.pure3dActive = st.desiredPure3dActive;
-      } else {
-        needRetry = true;
-      }
-    }
-    if (needRetry && retryIfUnfocused) {
-      setTimeout(() => {
-        if (!this.running || this._endedEmitted || this.proc?.pid !== pid) return;
-        this._syncHotkeysForPid(pid, { retryIfUnfocused: false }).catch(() => {});
-      }, 1500);
-    }
-  }
-
-  async _spawnStandbyObserver(exePath, supportDir) {
-    if (!this.running || this._endedEmitted || this._standbyClient) return;
-    const wsPort = await findFreePort(5260 + Math.floor(Math.random() * 150));
-    const args = buildObserverLaunchArgs({
-      wsPort,
-      monitorRect: this._observerState?.monitorRect || null,
-      config: this.config,
-      wantBorderlessPopup: Boolean(this._observerState?.wantBorderlessPopup),
-    });
-    const proc = spawn(exePath, args, { cwd: supportDir, stdio: 'ignore', detached: false });
-    const client = new SC2Client(wsPort, '127.0.0.1');
-    try {
-      await client.connect(45000, 500);
-      await client.ping();
-      if (!this.running || this._endedEmitted) {
-        try { await client.quit(); } catch {}
-        client.close();
-        this._forceKillProc(proc);
-        return;
-      }
-      this._standbyProc = proc;
-      this._standbyClient = client;
-      if (proc.pid) {
-        if (this._observerState?.wantBorderlessPopup) {
-          await applyBorderlessPopupWindow(proc.pid).catch(() => {});
-        }
-        minimizeWindow(proc.pid).catch(() => {});
-      }
-      console.log(`[GOTV Standby] Standby SC2 ready (PID=${proc.pid}, port=${wsPort})`);
-      this._emitObserverProgress(true);
-    } catch (err) {
-      client.close();
-      this._forceKillProc(proc);
-      if (this._observerState) {
-        // Fall back cleanly to single-SC2 mode while still obeying the >=25s new runway rule
-        this._observerState.standbyFailed = true;
-        console.log(`[GOTV Swap] swapSuccess=false fallbackReason=standby_spawn_failed err=${err?.message || 'unknown'}`);
-        this._emitObserverProgress(true);
-      }
-    }
-  }
-
-  async _loadObserverSnapshot(targetClient, replayData, seq, targetLoop = 0, matchEnded = false, isActive = true) {
+  async _loadObserverSnapshot(targetClient, replayData, seq, targetLoop = 0, matchEnded = false) {
     const st = this._observerState;
     if (!st || !targetClient || targetClient.closed) return { totalLoops: 0, reachedLoop: 0, catchupMs: 0 };
 
@@ -911,133 +741,13 @@ class SC2MatchRunner extends EventEmitter {
     const catchupMs = Date.now() - t0;
     st.lastCatchupMs = catchupMs;
 
-    if (isActive) {
-      st.loadedSeq = seq;
-      st.snapshotLoops = totalLoops;
-      st.matchEnded = st.matchEnded || Boolean(matchEnded);
-      st.currentLoop = reachedLoop;
-      st.lastTickNs = process.hrtime.bigint();
-      st.loopAccumulator = 0;
-    }
-    return { totalLoops, reachedLoop, catchupMs };
-  }
-
-  async _preloadStandbySnapshot() {
-    const st = this._observerState;
-    if (!st || !this._standbyClient || this._standbyClient.closed || st.standbyPreloading) return;
-    if (typeof st.fetchLatestReplay !== 'function') return;
-    st.standbyPreloading = true;
-    try {
-      const latest = await st.fetchLatestReplay();
-      if (!latest?.data?.length || latest.seq <= st.loadedSeq) return;
-      // Estimate catch-up lead loops so Standby lands ahead of Active for zero-latency handoff BEFORE Active hits EOF
-      const leadSec = Math.max(4, Math.min(12, Math.ceil(((st.lastCatchupMs || 2500) * 1.4) / 1000)));
-      const swapLeadLoops = Math.round(leadSec * LOOPS_PER_SEC * Math.max(1, st.speed || 1));
-      const targetSwapLoop = Math.max(st.currentLoop + swapLeadLoops, 20);
-      const { totalLoops, reachedLoop, catchupMs } = await this._loadObserverSnapshot(
-        this._standbyClient,
-        latest.data,
-        latest.seq,
-        targetSwapLoop,
-        Boolean(latest.matchEnded),
-        false
-      );
-      if (this.running && !this._endedEmitted) {
-        st.standbyReady = {
-          seq: latest.seq,
-          snapshotLoops: totalLoops,
-          handoffLoop: reachedLoop,
-          targetSwapLoop,
-          catchupMs,
-          matchEnded: Boolean(latest.matchEnded),
-        };
-        console.log(
-          `[GOTV Preload] Standby ready seq=#${latest.seq} activeLoop=${st.currentLoop} targetSwapLoop=${targetSwapLoop} reachedLoop=${reachedLoop} snapshotMaxLoop=${totalLoops} standbyCatchupMs=${catchupMs}`
-        );
-      }
-    } catch (err) {
-      st.standbyReady = null;
-      console.log(
-        `[GOTV Swap] activeLoop=${st.currentLoop} snapshotMaxLoop=${st.snapshotLoops} standbyCatchupMs=0 swapSuccess=false fallbackReason=standby_preload_error:${err?.message || 'unknown'}`
-      );
-    } finally {
-      st.standbyPreloading = false;
-    }
-  }
-
-  async _executeStandbySwap() {
-    const st = this._observerState;
-    if (!st || !st.standbyReady || !this._standbyClient || !this._standbyProc) return false;
-    const ready = st.standbyReady;
-    st.standbyReady = null;
-    const activeLoopBeforeSwap = st.currentLoop;
-
-    // Fetch Active's latest camera once if we haven't been polling raw observations (0 Hz mode)
-    let cam = st.lastCamera;
-    if (!cam && this.client && !this.client.closed) {
-      try {
-        const obs = await this.client.observation({});
-        if (obs.observation?.rawData?.camera) {
-          cam = obs.observation.rawData.camera;
-          st.lastCamera = cam;
-        }
-      } catch { /* non-fatal */ }
-    }
-    if (cam && typeof cam.x === 'number' && typeof cam.y === 'number') {
-      try {
-        await this._standbyClient.obsAction([{ cameraMove: { x: cam.x, y: cam.y } }]);
-      } catch { /* non-fatal */ }
-    }
-
-    // Swap OS windows seamlessly (same exact DPI-aware physical monitor rect, zero loading screen!)
-    const oldProc = this.proc;
-    const oldClient = this.client;
-    const newProc = this._standbyProc;
-    const newClient = this._standbyClient;
-
-    await swapObserverWindows(oldProc?.pid, newProc?.pid);
-    if (newProc?.pid) {
-      this._syncHotkeysForPid(newProc.pid).catch(() => {});
-    }
-
-    this.proc = newProc;
-    this.client = newClient;
-    this._standbyProc = oldProc;
-    this._standbyClient = oldClient;
-
-    st.loadedSeq = ready.seq;
-    st.snapshotLoops = ready.snapshotLoops;
-    st.currentLoop = ready.handoffLoop;
-    st.matchEnded = st.matchEnded || ready.matchEnded;
-    st.waitingForUpdate = false;
-    st.steppedLoopsSinceLoad = 0;
+    st.loadedSeq = seq;
+    st.snapshotLoops = totalLoops;
+    st.matchEnded = st.matchEnded || Boolean(matchEnded);
+    st.currentLoop = reachedLoop;
     st.lastTickNs = process.hrtime.bigint();
     st.loopAccumulator = 0;
-    console.log(
-      `[GOTV Swap] activeLoop=${activeLoopBeforeSwap} -> handoffLoop=${ready.handoffLoop} snapshotMaxLoop=${ready.snapshotLoops} standbyCatchupMs=${ready.catchupMs || 0} swapSuccess=true fallbackReason=none`
-    );
-    this._emitObserverProgress(true);
-    return true;
-  }
-
-  setReplayControlsMode(mode = 'timeline') {
-    const st = this._observerState;
-    if (!st) return;
-    if (mode === 'timeline') {
-      st.desiredReplayBarHidden = !st.desiredReplayBarHidden;
-      st.hideReplayControls = st.desiredPure3dActive ? 'full' : (st.desiredReplayBarHidden ? 'timeline' : 'none');
-    } else if (mode === 'full') {
-      st.desiredPure3dActive = !st.desiredPure3dActive;
-      st.hideReplayControls = st.desiredPure3dActive ? 'full' : (st.desiredReplayBarHidden ? 'timeline' : 'none');
-    } else {
-      st.desiredReplayBarHidden = false;
-      st.desiredPure3dActive = false;
-      st.hideReplayControls = 'none';
-    }
-    if (this.proc?.pid) {
-      this._syncHotkeysForPid(this.proc.pid).catch(() => {});
-    }
-    this._emitObserverProgress(true);
+    return { totalLoops, reachedLoop, catchupMs };
   }
 
   setBufferSeconds(seconds) {
@@ -1048,35 +758,6 @@ class SC2MatchRunner extends EventEmitter {
       st.bufferSeconds = val;
       this._emitObserverProgress(true);
     }
-  }
-
-  setCasterHudActive(active) {
-    const st = this._observerState;
-    if (!st) return;
-    st.casterHudActive = Boolean(active);
-  }
-
-  setCameraFollowersActive(active) {
-    const st = this._observerState;
-    if (!st) return;
-    st.cameraFollowersActive = Boolean(active);
-  }
-
-  setFollowCameraTarget(peerId) {
-    const st = this._observerState;
-    if (!st) return;
-    st.followPeerId = peerId || null;
-    st.pendingFollowCamera = null;
-    st.lastAppliedFollowCamera = null;
-    this._emitObserverProgress(true);
-  }
-
-  applyFollowedCamera({ x, y }) {
-    const st = this._observerState;
-    if (!st || !st.followPeerId) return;
-    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    st.pendingFollowCamera = { x, y };
-    st.lastCamera = { x, y };
   }
 
   notifyLiveReplayAvailable({ seq, matchEnded, durationSec } = {}) {
@@ -1131,11 +812,6 @@ class SC2MatchRunner extends EventEmitter {
       reloading: st.reloading,
       waitingForUpdate: st.waitingForUpdate,
       matchEnded: st.matchEnded,
-      seamlessDualBuffer: Boolean(st.seamlessDualBuffer && this._standbyClient && !st.standbyFailed),
-      hideReplayControls: st.hideReplayControls,
-      replayBarHidden: st.desiredReplayBarHidden,
-      pure3dActive: st.desiredPure3dActive,
-      followPeerId: st.followPeerId || null,
     });
   }
 
@@ -1147,7 +823,6 @@ class SC2MatchRunner extends EventEmitter {
       }
 
       try {
-        const canDualBuffer = Boolean(st.seamlessDualBuffer && this._standbyClient && !st.standbyFailed);
         const policy = evaluateGotvBufferPolicy({
           currentLoop: st.currentLoop,
           snapshotLoops: st.snapshotLoops,
@@ -1157,26 +832,10 @@ class SC2MatchRunner extends EventEmitter {
           lastCatchupMs: st.lastCatchupMs,
           pendingJumpLive: st.pendingJumpLive,
           matchEnded: st.matchEnded,
-          canDualBuffer,
         });
 
-        // Dual-buffer preload when remaining buffered loops drop below max(15s, 1.5*lastCatchupMs)
-        if (canDualBuffer && policy.shouldReloadOrPreload && policy.hasNewer && !st.standbyPreloading && !st.standbyReady && !st.pendingJumpLive) {
-          this._preloadStandbySnapshot().catch(() => {});
-        }
-
-        // Seamless instant swap BEFORE Active reaches EOF (handoffLoop reached OR <=2s safety margin before EOF)
-        const nearEofSafetyMargin = st.snapshotLoops > 0 && policy.remainingBufferMs <= 2000;
-        if (st.standbyReady && (st.currentLoop >= st.standbyReady.handoffLoop || nearEofSafetyMargin || policy.atSnapshotEnd) && !st.pendingJumpLive) {
-          await this._executeStandbySwap();
-        } else if (
-          (st.pendingJumpLive || (!canDualBuffer && policy.shouldReloadOrPreload) || (policy.atSnapshotEnd && policy.hasNewer && policy.singleSc2HasEnoughRunway && !st.standbyPreloading)) &&
-          typeof st.fetchLatestReplay === 'function'
-        ) {
+        if (policy.shouldReload && typeof st.fetchLatestReplay === 'function') {
           const jumpingLive = st.pendingJumpLive;
-          const fallbackReason = jumpingLive
-            ? 'manual_sync_live'
-            : (!canDualBuffer ? (st.standbyFailed ? 'standby_spawn_failed' : 'single_sc2_mode') : 'standby_not_ready_at_eof');
           st.pendingJumpLive = false;
           st.reloading = true;
           st.waitingForUpdate = false;
@@ -1196,23 +855,7 @@ class SC2MatchRunner extends EventEmitter {
                   targetLoop = st.currentLoop;
                 }
               }
-              const activeLoopBefore = st.currentLoop;
-              const { totalLoops, catchupMs } = await this._loadObserverSnapshot(
-                this.client,
-                latest.data,
-                latest.seq || st.loadedSeq + 1,
-                targetLoop,
-                Boolean(latest.matchEnded),
-                true
-              );
-              st.steppedLoopsSinceLoad = 0;
-              console.log(
-                `[GOTV Swap] activeLoop=${activeLoopBefore} snapshotMaxLoop=${totalLoops} standbyCatchupMs=${catchupMs} swapSuccess=false fallbackReason=${fallbackReason}`
-              );
-              // Per-PID hotkey tracking ensures same-PID reloads never invert UI state!
-              if (this.proc?.pid) {
-                this._syncHotkeysForPid(this.proc.pid).catch(() => {});
-              }
+              await this._loadObserverSnapshot(this.client, latest.data, latest.seq || st.loadedSeq + 1, targetLoop, Boolean(latest.matchEnded));
             }
           } finally {
             st.reloading = false;
@@ -1247,74 +890,10 @@ class SC2MatchRunner extends EventEmitter {
                 st.snapshotLoops = Math.max(st.snapshotLoops, st.currentLoop, 1);
                 st.loopAccumulator = 0;
               } else {
-                const prevLoop = st.currentLoop;
                 st.currentLoop = typeof simLoop === 'number' && simLoop > st.currentLoop ? simLoop : st.currentLoop + toStep;
-                st.steppedLoopsSinceLoad += Math.max(0, st.currentLoop - prevLoop);
                 st.loopAccumulator -= toStep;
-
-                // Apply initial replay-bar hotkey AFTER in_replay has rendered its first ~20 stepped loops
-                // (never while still on the loading screen!)
-                if (this.proc?.pid && st.initialUiAppliedForPid !== this.proc.pid && st.steppedLoopsSinceLoad >= HOTKEY_MIN_STEPPED_LOOPS) {
-                  const activePid = this.proc.pid;
-                  st.initialUiAppliedForPid = activePid;
-                  this._syncHotkeysForPid(activePid).catch(() => {});
-                }
               }
             }
-          }
-
-          // Apply followed Observer's camera smoothly if Caster is locked to an Observer
-          if (st.followPeerId && st.pendingFollowCamera) {
-            const target = st.pendingFollowCamera;
-            st.pendingFollowCamera = null;
-            const prev = st.lastAppliedFollowCamera;
-            const moved = !prev || Math.hypot(target.x - prev.x, target.y - prev.y) >= 0.25;
-            if (moved) {
-              st.lastAppliedFollowCamera = target;
-              try {
-                await this.client.obsAction([{ cameraMove: { x: target.x, y: target.y } }]);
-              } catch { /* non-fatal */ }
-            }
-          }
-
-          // Strictly gated ObservationRaw polling (0 Hz by default!):
-          // - 1-2 Hz ONLY when /caster-hud has an active client
-          // - 3-4 Hz ONLY when another Spectator is actively following this Observer
-          // Never overlaps RequestStep because this loop awaits sequentially.
-          const now = Date.now();
-          const poll = shouldPollObserverRaw(st, now);
-          if (poll.shouldPoll) {
-            if (poll.needCameraPoll) st.lastCameraPollAt = now;
-            if (poll.needTelemetry) st.lastTelemetryAt = now;
-            try {
-              const obs = await this.client.observation({});
-              if (obs.observation?.rawData) {
-                const cam = obs.observation.rawData.camera;
-                if (cam && typeof cam.x === 'number' && typeof cam.y === 'number') {
-                  st.lastCamera = cam;
-                  if (poll.needCameraPoll && !st.followPeerId) {
-                    const prevCam = st.lastEmittedCamera;
-                    if (!prevCam || Math.hypot(cam.x - prevCam.x, cam.y - prevCam.y) >= 0.25) {
-                      st.lastEmittedCamera = { x: cam.x, y: cam.y };
-                      this.emit('observer_camera', {
-                        x: cam.x,
-                        y: cam.y,
-                        gameLoop: obs.observation.gameLoop || st.currentLoop,
-                      });
-                    }
-                  }
-                }
-                if (poll.needTelemetry) {
-                  const telem = buildBroadcastTelemetry({
-                    gameLoop: obs.observation.gameLoop || st.currentLoop,
-                    mapName: st.mapName,
-                    playerMeta: st.playerMeta,
-                    rawData: obs.observation.rawData,
-                  });
-                  this.emit('observer_telemetry', telem);
-                }
-              }
-            } catch { /* non-fatal */ }
           }
 
           this._emitObserverProgress();
@@ -1451,7 +1030,20 @@ class SC2MatchRunner extends EventEmitter {
     this._cleanup(true);
   }
 
+  /**
+   * Asks a native Observer's SC2 to close, as Alt+F4 does; the user confirms it in SC2. It then
+   * leaves the match properly. If it is killed instead, both players freeze for 15 s.
+   * @returns {boolean} false: not observing, or the user already asked and wants to force it
+   */
+  askToClose() {
+    if (!this.observing || !this.proc?.pid || Date.now() - this._askedToCloseAt < FORCE_CLOSE_MS) return false;
+    this._askedToCloseAt = Date.now();
+    execFile('taskkill', ['/PID', String(this.proc.pid)], { windowsHide: true, timeout: 5000 }, () => {}); // no /F
+    return true;
+  }
+
   async stop() {
+    if (this.nativeObserver) return this.abortLaunch(); // it would not answer leaveGame or quit
     this._stopRequested = true;
     this._endedEmitted = true;
     if (this.client && !this.client.closed) {
@@ -1468,6 +1060,7 @@ class SC2MatchRunner extends EventEmitter {
     }
     await this._waitForExitOrKill(500);
     this._cleanup(true);
+    return undefined;
   }
 
   _cleanup(killProc = false) {
@@ -1488,7 +1081,6 @@ class SC2MatchRunner extends EventEmitter {
       this.observerTimer = null;
     }
     this._observerState = null;
-    this._pidHotkeyState.clear();
     this._savingSnapshot = false;
     this._activeIsGuest = false;
     if (this.pollTimer) {
@@ -1498,14 +1090,6 @@ class SC2MatchRunner extends EventEmitter {
     if (this.client) {
       this.client.close();
       this.client = null;
-    }
-    if (this._standbyClient) {
-      this._standbyClient.close();
-      this._standbyClient = null;
-    }
-    if (this._standbyProc) {
-      this._forceKillProc(this._standbyProc);
-      this._standbyProc = null;
     }
     this.proc = null;
     this.running = false;
@@ -1518,15 +1102,8 @@ module.exports = {
   LOOPS_PER_SEC,
   DEFAULT_GOTV_BUFFER_SECONDS,
   GOTV_BUFFER_OPTIONS,
-  MIN_PRELOAD_THRESHOLD_MS,
-  SINGLE_SC2_MIN_NEW_RUNWAY_SEC,
-  HOTKEY_MIN_STEPPED_LOOPS,
-  TELEMETRY_POLL_INTERVAL_MS,
-  CAMERA_POLL_INTERVAL_MS,
   evaluateInitialGotvBuffer,
-  buildObserverLaunchArgs,
   evaluateGotvBufferPolicy,
-  shouldPollObserverRaw,
   buildPortConfig,
   findFreePort,
   mapRaceString,

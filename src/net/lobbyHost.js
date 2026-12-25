@@ -9,9 +9,21 @@ const { RelayLobbyHost, uploadMapToRelay } = require('./relayLobby');
 const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
-const { DEFAULT_TURN_MS, TURN_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator } = require('../sc2/turnInterval');
+const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay } = require('./nativeMesh');
+const {
+  DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator,
+} = require('../sc2/turnInterval');
 
 const MAX_SPECTATORS = 6;
+const NO_DELAY = { medianMs: 0, p90Ms: 0 };
+// SC2 starts its own ~15 s countdown for a vanished Observer only once the connection is closed
+// (measured). So closing late makes the players' freeze longer, and closing early turns a short
+// network gap into a full one.
+const EDGE_SILENCE_MS = 5000;
+
+function isSamePc(ws) {
+  return ws.remoteAddress === '127.0.0.1' || ws.remoteAddress === '::1';
+}
 const SPECTATOR_ROLES = new Set(['observer', 'caster', 'referee']);
 
 function normalizeHelperState(helperStatus, legacyBlocked) {
@@ -118,6 +130,8 @@ class LobbyHost extends EventEmitter {
     this._relayLiveReplayUrlCache = new Map(); // seq -> url
     this.turn = null; // TurnCoordinator of the current launch
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
+    this.native = null; // the native Observer of the current launch, see _prepareNativeObserver()
+    this._nativeFallbackReason = null; // same, for a launch with a native Observer
   }
 
   setPassword(rawPassword) {
@@ -371,7 +385,7 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling });
+          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
@@ -407,10 +421,9 @@ class LobbyHost extends EventEmitter {
           sacState: specSacState,
           helperSigned: Boolean(msg.guestHelperStatus?.signature?.signed),
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
-          followingPeerId: null,
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling });
+        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._broadcastState();
@@ -422,6 +435,17 @@ class LobbyHost extends EventEmitter {
 
       if (typeof msg.type === 'string' && msg.type.startsWith('turn_')) {
         if (this.turn?.peerId === peerId) this.turn.handlePeer(msg);
+        else if (this.turn?.observerId === peerId) this.turn.handlePeer(msg, 'observer');
+        return;
+      }
+
+      if (msg.type === 'mesh_signal') {
+        this._routeMeshSignal(peerId, msg);
+        return;
+      }
+
+      if (msg.type === 'native_left') {
+        this._handleNativeLeft(peerId, msg);
         return;
       }
 
@@ -476,10 +500,6 @@ class LobbyHost extends EventEmitter {
           ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
         };
         this._broadcastState();
-      } else if (msg.type === 'observer_follow' && found.kind === 'spectator') {
-        const targetId = typeof msg.targetPeerId === 'string' && msg.targetPeerId.trim() ? msg.targetPeerId.trim() : null;
-        found.entry.followingPeerId = targetId && targetId !== peerId ? targetId : null;
-        this._broadcastState();
       } else if (msg.type === 'unlock_status') {
         const nextState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
         const nextSac = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
@@ -522,51 +542,13 @@ class LobbyHost extends EventEmitter {
         this._handleLiveReplayRelayRequest(ws).catch(() => {
           ws.send({ type: 'live_replay_relay_url', error: 'Failed to upload live replay snapshot to relay' });
         });
-      } else if (
-        msg.type === 'observer_camera' &&
-        found.kind === 'spectator' &&
-        typeof msg.x === 'number' &&
-        typeof msg.y === 'number' &&
-        Number.isFinite(msg.x) &&
-        Number.isFinite(msg.y)
-      ) {
-        // Relay Observer camera coordinates ONLY to other Spectators (zero traffic to P1/P2!)
-        const camMsg = {
-          type: 'observer_camera',
-          fromPeerId: peerId,
-          fromName: found.entry.name,
-          x: msg.x,
-          y: msg.y,
-          gameLoop: typeof msg.gameLoop === 'number' ? msg.gameLoop : 0,
-        };
-        for (const spec of this.spectators) {
-          if (spec.peerId === peerId) continue;
-          const sp = this.peers.get(spec.peerId);
-          if (sp?.ws) {
-            try { sp.ws.send(camMsg); } catch { /* ignore */ }
-          }
-        }
       } else if (msg.type === 'assign_role' && this._isAdmin(peerId)) {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {
         this.status = 'in_game';
         this._matchStartedAt = Date.now();
         this._broadcastState();
-        for (const spec of this.spectators) {
-          const sp = this.peers.get(spec.peerId);
-          if (sp?.ws) {
-            try {
-              sp.ws.send({
-                type: 'observer_match_started',
-                map: this.map ? { name: this.map.name, fileName: this.map.fileName, sha256: this.map.sha256, size: this.map.size } : null,
-                observerInterface: this.observerInterface ? { name: this.observerInterface.name, fileName: this.observerInterface.fileName, sha256: this.observerInterface.sha256, size: this.observerInterface.size } : null,
-                hostIp: this.hostIp,
-                lobbyPort: this.port,
-                matchStartedAt: this._matchStartedAt,
-              });
-            } catch { /* ignore */ }
-          }
-        }
+        this._signalSpectators();
         this.emit('sc2_host_created', { peerId, name: peer.name });
       } else if (msg.type === 'chat' && typeof msg.text === 'string' && msg.text.trim()) {
         this.addChat(found.entry.name, msg.text.trim().slice(0, 300));
@@ -585,7 +567,8 @@ class LobbyHost extends EventEmitter {
         this.tunnels.delete(peerId);
       }
 
-      if (this.turn?.peerId === peerId) this.turn.abort(`${peer.name} disconnected during launch`);
+      if ([this.turn?.peerId, this.turn?.observerId].includes(peerId)) this.turn.abort(`${peer.name} disconnected during launch`);
+      if (this.native?.peerId === peerId) this.dropNativeObserver(`${peer.name} disconnected`);
 
       const slot = this.slots.find((s) => s.peerId === peerId);
       if (slot) {
@@ -607,9 +590,6 @@ class LobbyHost extends EventEmitter {
       const specIdx = this.spectators.findIndex((s) => s.peerId === peerId);
       if (specIdx !== -1) {
         const removed = this.spectators.splice(specIdx, 1)[0];
-        for (const sp of this.spectators) {
-          if (sp.followingPeerId === peerId) sp.followingPeerId = null;
-        }
         this._addSystemChat(`${removed.name} (${removed.role}) left the lobby.`);
         this._broadcastState();
       }
@@ -930,7 +910,6 @@ class LobbyHost extends EventEmitter {
         s.helperSigned = false;
         s.guestUnlockBlocked = false;
         s.lastUnlockResult = null;
-        spec.followingPeerId = null;
         this.spectators.push(spec);
         this._resetAllHumanReady();
       }
@@ -1185,7 +1164,7 @@ class LobbyHost extends EventEmitter {
       matchEnded: Boolean(matchEnded),
       durationSec: computedDurationSec,
     };
-    for (const spec of this.spectators) {
+    for (const spec of this.replayViewers()) {
       const peer = this.peers.get(spec.peerId);
       if (peer?.ws) {
         try { peer.ws.send(notifyMsg); } catch { /* ignore */ }
@@ -1232,42 +1211,102 @@ class LobbyHost extends EventEmitter {
     this.addChat('SYSTEM', text, true);
   }
 
-  /** Decides whether this launch can use a scaled turn length at all. */
-  _createTurnCoordinator(humanSlots, remotePlayers) {
-    const launchId = crypto.randomBytes(6).toString('hex');
-    const [peerId, peer] = remotePlayers[0] || [];
-    const samePc = ['127.0.0.1', '::1'].includes(peer?.ws.remoteAddress);
-    if (humanSlots.length !== 2 || !peer || samePc) return new TurnCoordinator({ launchId });
+  /**
+   * The spectator who can watch this match natively, and why the others cannot. One is the limit:
+   * a second port set would collide with the tunnels' UDP ports.
+   * @returns {{ candidate: object|null, reasons: Map<string, string> }}  reasons by peerId
+   */
+  _pickNativeObserver() {
+    const reasons = new Map();
+    const humans = this.slots.filter((s) => s.type === 'human' && s.peerId);
+    const player = humans.find((s) => s.peerId !== 'host');
+    const playerPeer = this.peers.get(player?.peerId);
+    const matchHost = this._findPeerEntry(this.computeSc2MatchHost().sc2MatchHostPeerId)?.entry;
+    let blocker = null;
+    if (humans.length !== 2 || !humans.some((s) => s.peerId === 'host') || !playerPeer) {
+      blocker = 'needs a match between the lobby host and one other player';
+    } else if (this._nativeFallbackReason) {
+      blocker = `an earlier launch in this lobby failed (${this._nativeFallbackReason})`;
+    } else if (playerPeer.nativeObserver !== NATIVE_OBSERVER_PROTOCOL) {
+      blocker = `${player.name} uses an older app version`;
+    } else if (matchHost?.helperState !== 'ok') {
+      blocker = `the memory helper is not available on ${matchHost?.name}'s PC`;
+    }
 
+    let candidate = null;
+    for (const spec of this.spectators) {
+      const peer = this.peers.get(spec.peerId);
+      let reason = blocker;
+      if (!reason && !peer) reason = 'the lobby host cannot observe their own lobby';
+      else if (!reason && peer.nativeObserver !== NATIVE_OBSERVER_PROTOCOL) reason = 'older app version';
+      else if (!reason && spec.helperState !== 'ok') reason = 'the memory helper is not available on their PC';
+      else if (!reason && isSamePc(peer.ws) !== isSamePc(playerPeer.ws)) reason = 'one PC runs two of the three games';
+      else if (!reason && candidate) reason = 'only one native observer per match';
+      if (reason) reasons.set(spec.peerId, reason);
+      else candidate = { spec, peer, samePc: isSamePc(peer.ws) };
+    }
+    return { candidate, reasons };
+  }
+
+  _setView(spec, mode, reason = null) {
+    spec.view = { mode, reason }; // native | checking | replay | closed
+  }
+
+  /** Spectators for whom replay snapshots must be captured and sent. */
+  replayViewers() {
+    return this.spectators.filter((s) => !s.isHost && !['native', 'checking', 'closed'].includes(s.view?.mode));
+  }
+
+  _createTurnCoordinator(humanSlots, remotePlayers, { launchId, native, swapSc2Host }) {
+    const [peerId, peer] = remotePlayers[0] || [];
+    if (humanSlots.length !== 2 || !peer) return new TurnCoordinator({ launchId });
+
+    const samePc = isSamePc(peer.ws);
     const noHelper = humanSlots.find((s) => s.helperState !== 'ok');
     let reason = null;
-    if (this._turnFallbackReason) reason = `an earlier launch in this lobby failed (${this._turnFallbackReason})`;
+    if (samePc) reason = null; // never needed
+    else if (this._turnFallbackReason) reason = `an earlier launch in this lobby failed (${this._turnFallbackReason})`;
     else if (peer.turnScaling !== TURN_PROTOCOL) reason = `${peer.name} uses an older app version`;
     else if (noHelper) reason = `the memory helper is not available on ${noHelper.name}'s PC`;
     return new TurnCoordinator({
       launchId,
       peerId,
       reason,
-      negotiable: !reason,
+      negotiable: !samePc && !reason,
+      observerId: native?.peerId || null,
+      gateSide: swapSc2Host ? 'peer' : 'host',
       send: (m) => peer.ws.send(m),
+      sendObserver: (m) => native.peer.ws.send(m),
       onChange: () => this._broadcastState(),
-      onAbort: ({ reason: why, fallback }) => {
-        if (fallback) this._turnFallbackReason = why;
+      onAbort: ({ reason: why, fallback, observer }) => {
+        if (fallback && observer) this._nativeFallbackReason = why;
+        else if (fallback) this._turnFallbackReason = why;
         this.emit('turn_abort', { reason: why });
       },
     });
   }
 
   /**
-   * Call after prepareLaunch() and before either SC2 starts. Sets launchPayload.turnMs.
-   * Rejects if the launch was cancelled meanwhile.
+   * Call after prepareLaunch() and before any SC2 starts. Sets launchPayload.turnMs, and
+   * launchPayload.native if a native Observer was admitted. Rejects if the launch was
+   * cancelled meanwhile.
    */
   async negotiateTurnInterval(launchPayload, { localCheck }) {
-    const turn = this.turn;
+    const { turn, native } = this;
+    const measure = async (peerId) => {
+      if (isSamePc(this.peers.get(peerId).ws)) return NO_DELAY;
+      return summarizeRtt((await this.tunnels.get(peerId)?.measureRtt()) || []);
+    };
     launchPayload.turnMs = await turn.negotiate({
-      measureLocal: async () => summarizeRtt((await this.tunnels.get(turn.peerId)?.measureRtt()) || []),
+      measureLocal: () => measure(turn.peerId),
+      measureObserver: async () => {
+        await native.relayReady;
+        return measure(turn.observerId);
+      },
       localCheck,
     });
+    if (native) this._settleNativeObserver(launchPayload);
+
     const rtt = turn.rttMs === null ? 'RTT unknown' : `RTT ${turn.rttMs} ms`;
     if (isScaledTurn(turn.turnMs)) {
       this._addSystemChat(`Turn length ${turn.turnMs} ms agreed (${rtt}).${turn.warning ? ` ${turn.warning}.` : ''}`);
@@ -1277,6 +1316,159 @@ class LobbyHost extends EventEmitter {
     return launchPayload.turnMs;
   }
 
+  // --- Native Observer: a third SC2 in the match (see src/net/nativeMesh.js) ---
+
+  /** Opens this PC's side of the Observer's connections and describes the other two sides. */
+  _prepareNativeObserver({ spec, peer, samePc }, { launchId, portConfig, swapSc2Host, playerPeerId, wanUdpBase }) {
+    const myRole = swapSc2Host ? 'guest' : 'host';
+    const playerRole = swapSc2Host ? 'host' : 'guest';
+    const sets = meshPortSets(portConfig);
+    const native = {
+      launchId, peerId: spec.peerId, name: spec.name, peer, playerPeerId, samePc, myRole, relay: null, relayReady: null, announcer: null,
+    };
+    let config = (role) => portConfigFor(portConfig, role);
+    if (samePc) {
+      native.relay = new LocalMeshRelay(portConfig);
+      native.relayReady = native.relay.start();
+      native.relayReady.catch(() => {});
+      config = (role) => native.relay.portConfigFor(role);
+    } else {
+      const tunnel = new SC2Tunnel({
+        role: 'host',
+        ports: edgePorts(sets, myRole, 'observer'),
+        wanUdpPort: wanUdpBase + 1,
+        relayMode: true, // SC2 traffic goes over direct UDP only; without it there is no native view
+        lanCandidates: true,
+        silenceMs: EDGE_SILENCE_MS,
+        onSilent: () => this._endNativeObserver(`Lost the connection to ${spec.name}`, { failed: true }),
+        sendControl: (m) => peer.ws.send(m),
+        onStats: ({ pingMs }) => this._updatePing(spec, pingMs),
+        onRemoteUdp: () => native.announcer?.answered(),
+      });
+      if (myRole === 'host') native.announcer = new LobbyAnnouncer((msg) => tunnel.sendLocalUdp(msg));
+      this.tunnels.set(spec.peerId, tunnel);
+      tunnel.start().catch(() => {});
+    }
+    native.portConfig = config(myRole);
+    const edge = { wanUdpPort: wanUdpBase + 2, silenceMs: EDGE_SILENCE_MS };
+    native.forPlayer = {
+      role: playerRole,
+      portConfig: config(playerRole),
+      mesh: samePc ? null : { ...edge, role: 'host', ports: edgePorts(sets, playerRole, 'observer') },
+    };
+    native.forObserver = {
+      role: 'observer',
+      portConfig: config('observer'),
+      silenceMs: EDGE_SILENCE_MS,
+      ports: edgePorts(sets, 'observer', myRole),
+      mesh: samePc ? null : { ...edge, role: 'guest', ports: edgePorts(sets, 'observer', playerRole) },
+    };
+    return native;
+  }
+
+  _settleNativeObserver(launchPayload) {
+    const { turn, native } = this;
+    const spec = this.spectators.find((s) => s.peerId === native.peerId);
+    if (turn.observer) {
+      launchPayload.native = { role: native.myRole, portConfig: native.portConfig };
+      if (spec) this._setView(spec, 'native');
+      this._addSystemChat(`${native.name} will observe natively: live, with sound and full frame rate.`);
+    } else {
+      this._closeNativeEdges();
+      this.native = null;
+      if (spec) this._setView(spec, 'replay', turn.observerReason);
+      this._announceReplayViewers();
+    }
+    this._broadcastState();
+  }
+
+  _announceReplayViewers() {
+    for (const spec of this.replayViewers()) {
+      this._addSystemChat(`${spec.name} will watch the delayed replay: ${spec.view?.reason || 'native observing is not available'}.`);
+    }
+  }
+
+  /** The two peers have no direct channel yet, so the lobby host passes on their addresses. */
+  _routeMeshSignal(fromPeerId, { launchId, m }) {
+    const { native } = this;
+    if (!native || native.launchId !== launchId || !['tunnel_stun', 'tunnel_candidates'].includes(m?.type)) return;
+    const pair = [native.playerPeerId, native.peerId];
+    if (!pair.includes(fromPeerId)) return;
+    const target = this.peers.get(pair.find((id) => id !== fromPeerId));
+    target?.ws.send({ type: 'mesh_signal', launchId, from: fromPeerId, m });
+  }
+
+  /** From the Observer (SC2 closed or failed) or the other player (their edge went silent). */
+  _handleNativeLeft(fromPeerId, { launchId, failed, reason }) {
+    const { native } = this;
+    if (!native || native.launchId !== launchId || ![native.peerId, native.playerPeerId].includes(fromPeerId)) return;
+    this._endNativeObserver(String(reason || `${native.name} stopped observing`).slice(0, 200), { failed: Boolean(failed) });
+  }
+
+  _endNativeObserver(reason, { failed }) {
+    // Before every PC has confirmed the start, the match cannot go on without the Observer.
+    if (this.turn && !this.turn.done) this.turn.abort(reason, { fallback: failed });
+    else this.dropNativeObserver(reason, { replay: failed });
+  }
+
+  /** The match goes on without the Observer: both players close their connections to them. */
+  dropNativeObserver(reason, { replay = false } = {}) {
+    const { native } = this;
+    if (!native) return;
+    this._closeNativeEdges({ keepRelay: true });
+    this.native = null;
+    this._idleRelay = native.relay; // the players still use it
+    for (const id of [native.playerPeerId, native.peerId]) {
+      try { this.peers.get(id)?.ws.send({ type: 'native_stop', launchId: native.launchId, reason }); } catch { /* gone */ }
+    }
+    const spec = this.spectators.find((s) => s.peerId === native.peerId);
+    if (spec) {
+      this._setView(spec, replay ? 'replay' : 'closed', reason);
+      if (replay && this.status === 'in_game') this._sendReplayStart(spec);
+    }
+    if (this.status === 'in_game') this._addSystemChat(`Native observing ended: ${reason}.`);
+    this._broadcastState();
+  }
+
+  _closeNativeEdges({ keepRelay = false } = {}) {
+    const { native } = this;
+    if (!native) return;
+    native.announcer?.stop();
+    if (!keepRelay) native.relay?.stop();
+    const tunnel = this.tunnels.get(native.peerId);
+    if (tunnel) {
+      try { tunnel.stop(); } catch { /* ignore */ }
+      this.tunnels.delete(native.peerId);
+    }
+  }
+
+  _sendReplayStart(spec) {
+    try {
+      this.peers.get(spec.peerId)?.ws.send({
+        type: 'observer_match_started',
+        map: this.map ? { name: this.map.name, fileName: this.map.fileName, sha256: this.map.sha256, size: this.map.size } : null,
+        observerInterface: this.observerInterface ? { name: this.observerInterface.name, fileName: this.observerInterface.fileName, sha256: this.observerInterface.sha256, size: this.observerInterface.size } : null,
+        hostIp: this.hostIp,
+        lobbyPort: this.port,
+        matchStartedAt: this._matchStartedAt,
+      });
+    } catch { /* ignore */ }
+  }
+
+  /** The game exists: the native Observer joins it now, the others wait for the replay. */
+  _signalSpectators() {
+    for (const spec of this.replayViewers()) this._sendReplayStart(spec);
+    if (this.native) {
+      this.native.peer.ws.send({ ...this.native.launchMsg, type: 'launch_join', turnMs: this.turn.turnMs });
+    }
+  }
+
+  _updatePing(entry, pingMs) {
+    if (typeof pingMs !== 'number' || (entry.pingMs !== null && Math.abs(entry.pingMs - pingMs) < 2)) return;
+    entry.pingMs = pingMs;
+    this._broadcastState();
+  }
+
   prepareLaunch() {
     const readiness = this.getLaunchReadiness();
     if (!readiness.canLaunch) {
@@ -1284,9 +1476,9 @@ class LobbyHost extends EventEmitter {
     }
     const humanPlayerSlots = this.slots.filter((s) => s.type === 'human');
 
-    // Verified live on Base98745: SC2_x64.exe s2clientprotocol hard-caps multiplayer at 2 live agents
-    // ("Only 1v1 is supported when using multiple agents"). Spectators (Casters/Observers/Referees)
-    // remain connected in the lobby for live ping telemetry, role admin, and chat without breaking SC2 launch.
+    // SC2's API caps CreateGame at 2 agents ("Only 1v1 is supported when using multiple agents").
+    // So the game is always created for the two players; a native Observer takes one of the
+    // lobby's own observer slots (src/sc2/helper/observer_attach.py), the others get replays.
     const basePort = this.baseGamePort || 5677;
     const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
 
@@ -1295,9 +1487,6 @@ class LobbyHost extends EventEmitter {
     this._liveReplaySeq = 0;
     this._relayLiveReplayUrlCache.clear();
     this._addSystemChat(`Launching match on ${this.map.name}...`);
-    if (this.spectators.length > 0) {
-      this._addSystemChat(`GOTV Live Observer Stream enabled for ${this.spectators.length} spectator(s) (~10–15s delay, SAC-safe, zero impact on P1 ↔ P2 lockstep).`);
-    }
     this._broadcastState();
 
     // Only remote Human Player peers get SC2 PortSet tunnels & launch signals
@@ -1305,7 +1494,7 @@ class LobbyHost extends EventEmitter {
     const guestPlayerPeers = Array.from(this.peers.entries()).filter(([peerId]) => playerPeerIds.has(peerId));
 
     this.turn?.cancel('A new launch started');
-    this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers);
+    this.stopTunnels();
 
     // Decoupled SC2 Match-Host assignment (respects SAC blocks AND Player 1 slot placement)
     this._logPlayerHelperStates('prepareLaunch');
@@ -1333,10 +1522,20 @@ class LobbyHost extends EventEmitter {
     );
     const sc2HostSlot = this.slots.find((s) => s.peerId === assignment.sc2MatchHostPeerId);
 
+    const launchId = crypto.randomBytes(6).toString('hex');
+    const wanUdpBase = basePort + 8; // 5685: the players' tunnel, then the Observer's two
+    const { candidate, reasons } = this._pickNativeObserver();
+    for (const spec of this.spectators) this._setView(spec, spec === candidate?.spec ? 'checking' : 'replay', reasons.get(spec.peerId));
+    this.native = candidate && this._prepareNativeObserver(candidate, {
+      launchId, portConfig, swapSc2Host, wanUdpBase, playerPeerId: guestPlayerPeers[0][0],
+    });
+    if (!candidate) this._announceReplayViewers();
+    this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, native: this.native, swapSc2Host });
+
     const launchPayload = {
       type: 'launch_prepare',
-      launchId: this.turn.launchId,
-      negotiateTurn: this.turn.negotiable, // the peer must wait for turn_commit
+      launchId,
+      negotiateTurn: this.turn.active, // the peer must wait for turn_commit
       turnMs: DEFAULT_TURN_MS,
       hostIp: this.hostIp,
       lobbyPort: this.port,
@@ -1373,15 +1572,13 @@ class LobbyHost extends EventEmitter {
     }
 
     // Start host-side localhost SC2 tunnels for active remote player peers
-    this.stopTunnels();
-    const wanUdpBase = (this.baseGamePort || 5677) + 8; // 5685+idx
     guestPlayerPeers.forEach(([peerId, peer], idx) => {
-      const isSamePc = peer.ws.remoteAddress === '127.0.0.1' || peer.ws.remoteAddress === '::1';
+      const samePc = isSamePc(peer.ws);
       const isRelay = Boolean(peer.ws.isRelay);
       const wanUdpPort = wanUdpBase + idx;
       const peerSc2Role = peerId === assignment.sc2MatchHostPeerId ? 'host' : 'guest';
       const lobbyHostSc2Role = peerSc2Role === 'host' ? 'guest' : 'host';
-      if (!isSamePc) {
+      if (!samePc) {
         let announcedDirect = false;
         const tunnel = new SC2Tunnel({
           role: 'host',
@@ -1392,18 +1589,14 @@ class LobbyHost extends EventEmitter {
           relayMode: isRelay,
           sendControl: (m) => peer.ws.send(m),
           sendBinary: isRelay ? null : (buf) => peer.ws.send(buf),
+          onLocalUdp: (msg) => this.native?.announcer?.handle(msg),
           onStats: (stats) => {
             if (stats.mode === 'direct_udp_fec' && !announcedDirect) {
               announcedDirect = true;
               this._addSystemChat(`Direct UDP + Packet-Loss Recovery active with ${peer.name}!`);
             }
-            if (typeof stats.pingMs === 'number') {
-              const found = this._findPeerEntry(peerId);
-              if (found && (found.entry.pingMs === null || Math.abs(found.entry.pingMs - stats.pingMs) >= 2)) {
-                found.entry.pingMs = stats.pingMs;
-                this._broadcastState();
-              }
-            }
+            const found = this._findPeerEntry(peerId);
+            if (found) this._updatePing(found.entry, stats.pingMs);
             this.emit('tunnel_stats', { peerId, peerName: peer.name, ...stats });
           },
         });
@@ -1415,10 +1608,25 @@ class LobbyHost extends EventEmitter {
         sc2Role: peerSc2Role,
         clientIndex: idx,
         wanUdpPort,
-        useTunnel: !isSamePc,
+        useTunnel: !samePc,
         relayMode: isRelay,
+        ...(this.native ? { native: this.native.forPlayer } : {}),
       });
     });
+
+    if (this.native) {
+      this.native.launchMsg = {
+        ...launchPayload,
+        sc2Role: 'observer',
+        swapSc2Host: false,
+        clientIndex: 0,
+        wanUdpPort: wanUdpBase + 1,
+        useTunnel: !this.native.samePc,
+        relayMode: true,
+        native: this.native.forObserver,
+      };
+      this.native.peer.ws.send(this.native.launchMsg);
+    }
 
     return launchPayload;
   }
@@ -1433,7 +1641,7 @@ class LobbyHost extends EventEmitter {
     const guestPlayerPeers = Array.from(this.peers.entries()).filter(([peerId]) => playerPeerIds.has(peerId));
     const wanUdpBase = (this.baseGamePort || 5677) + 8;
     guestPlayerPeers.forEach(([, peer], idx) => {
-      const isSamePc = peer.ws.remoteAddress === '127.0.0.1' || peer.ws.remoteAddress === '::1';
+      const samePc = isSamePc(peer.ws);
       const isRelay = Boolean(peer.ws.isRelay);
       peer.ws.send({
         type: 'launch_join',
@@ -1447,27 +1655,12 @@ class LobbyHost extends EventEmitter {
         realtime: launchPayload.realtime,
         clientIndex: idx,
         wanUdpPort: wanUdpBase + idx,
-        useTunnel: !isSamePc,
+        useTunnel: !samePc,
         relayMode: isRelay,
       });
     });
 
-    // Notify connected Spectators (Casters/Observers/Referees) that GOTV Live Stream is starting
-    for (const spec of this.spectators) {
-      const peer = this.peers.get(spec.peerId);
-      if (peer?.ws) {
-        try {
-          peer.ws.send({
-            type: 'observer_match_started',
-            map: launchPayload.map,
-            observerInterface: launchPayload.observerInterface,
-            hostIp: launchPayload.hostIp,
-            lobbyPort: this.port,
-            matchStartedAt: this._matchStartedAt,
-          });
-        } catch { /* ignore */ }
-      }
-    }
+    this._signalSpectators();
   }
 
   stopTunnels() {
@@ -1475,18 +1668,24 @@ class LobbyHost extends EventEmitter {
       try { tunnel.stop(); } catch { /* ignore */ }
     }
     this.tunnels.clear();
+    this.native?.announcer?.stop();
+    this.native?.relay?.stop();
+    this._idleRelay?.stop();
+    this._idleRelay = null;
   }
 
   resetToWaiting(reason) {
     this.turn?.cancel(reason || 'Launch stopped');
     if (this.turn?.phase !== 'aborted') this.turn = null; // keep showing why a launch was aborted
+    this.status = 'waiting';
+    this.dropNativeObserver(reason || 'Match ended');
+    for (const spec of this.spectators) spec.view = null;
     this.stopTunnels();
     if (!this.liveReplay?.matchEnded) {
       this.liveReplay = null;
       this._liveReplaySeq = 0;
       this._relayLiveReplayUrlCache.clear();
     }
-    this.status = 'waiting';
     for (const s of this.slots) {
       s.lastUnlockResult = null;
     }
@@ -1553,7 +1752,7 @@ class LobbyHost extends EventEmitter {
           }
         : null,
       slots: this.slots,
-      spectators: this.spectators,
+      spectators: this._spectatorsWithView(),
       launchReadiness: this.getLaunchReadiness(),
       liveObserver: this.liveReplay
         ? {
@@ -1578,6 +1777,15 @@ class LobbyHost extends EventEmitter {
           },
       chat: this.chat,
     };
+  }
+
+  /** Before a launch, shows which view each spectator would get. */
+  _spectatorsWithView() {
+    if (this.status !== 'waiting' || !this.spectators.length) return this.spectators;
+    const { reasons } = this._pickNativeObserver();
+    return this.spectators.map((s) => ({
+      ...s, view: { mode: reasons.has(s.peerId) ? 'replay' : 'native', reason: reasons.get(s.peerId) || null },
+    }));
   }
 
   _broadcastState() {

@@ -26,6 +26,8 @@ COMMANDS = {
     "probe": "probe",
     "guest-unlock": "guest_unlock",
     "turn-interval": "turn_interval",
+    "observer-gate": "observer_gate",
+    "observer-attach": "observer_attach",
 }
 
 

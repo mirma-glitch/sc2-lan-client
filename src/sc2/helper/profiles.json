@@ -13,6 +13,16 @@
     "rvaNetGame": "0x05686370",
     "offTurnMs": "0x12608",
     "offTurnFixed": "0x136B0",
-    "defaultTurnMs": 62
+    "defaultTurnMs": 62,
+    "rvaLobbyCreated": "0x04056055",
+    "rvaStartLatch": "0x04056056",
+    "rvaReadyList": "0x04056060",
+    "rvaLobbyState": "0x05690118",
+    "rvaApiState": "0x04055FCC",
+    "rvaListenValue": "0x03A07B80",
+    "rvaGameStateRender": "0x043C5661",
+    "offLocalPeer": "0x9980",
+    "offPeerState": "0x10",
+    "offPeerObserve": "0x194"
   }
 }

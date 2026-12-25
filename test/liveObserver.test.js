@@ -14,62 +14,10 @@ const {
   decodeResponse,
 } = require('../src/proto/sc2proto');
 const { LobbyHost } = require('../src/net/lobbyHost');
-const { buildBroadcastTelemetry, computeBorderlessRect } = require('../src/sc2/casterTelemetry');
 const {
   evaluateInitialGotvBuffer,
-  buildObserverLaunchArgs,
   evaluateGotvBufferPolicy,
-  shouldPollObserverRaw,
 } = require('../src/sc2/launcher');
-
-test('sc2proto encodes ActionObserverCameraMove (field 21) and buildBroadcastTelemetry summarizes P1/P2', () => {
-  const buf = encodeRequest({ obsAction: { actions: [{ cameraMove: { x: 64.5, y: 42.25 } }] } }, 77);
-  const outer = parseFields(buf);
-  assert.equal(outer.find((f) => f.fieldNumber === 97)?.value, 77);
-  const actField = outer.find((f) => f.fieldNumber === 21);
-  assert.ok(actField, 'Expected Request field 21 (obs_action)');
-  const actions = parseFields(actField.value);
-  const obsAct = parseFields(actions.find((f) => f.fieldNumber === 1).value);
-  const camMove = parseFields(obsAct.find((f) => f.fieldNumber === 2).value);
-  const pt = parseFields(camMove.find((f) => f.fieldNumber === 1).value);
-  assert.equal(pt.find((f) => f.fieldNumber === 1).value.readFloatLE(0), 64.5);
-  assert.equal(pt.find((f) => f.fieldNumber === 2).value.readFloatLE(0), 42.25);
-
-  const telem = buildBroadcastTelemetry({
-    gameLoop: 2240,
-    mapName: 'Acropolis LE',
-    playerMeta: [
-      { playerId: 1, playerName: 'Maru', raceActual: 'Terran' },
-      { playerId: 2, playerName: 'Serral', raceActual: 'Zerg' },
-    ],
-    rawData: {
-      camera: { x: 50, y: 60 },
-      units: [
-        { owner: 1, unitType: 45, buildProgress: 1, orders: [] }, // SCV
-        { owner: 1, unitType: 45, buildProgress: 1, orders: [] }, // SCV
-        { owner: 1, unitType: 18, buildProgress: 1, orders: [] }, // CC
-        { owner: 1, unitType: 48, buildProgress: 1, orders: [] }, // Marine
-        { owner: 1, unitType: 21, buildProgress: 0.5, orders: [] }, // Barracks building
-        { owner: 2, unitType: 104, buildProgress: 1, orders: [] }, // Drone
-        { owner: 2, unitType: 86, buildProgress: 1, orders: [] }, // Hatchery
-        { owner: 2, unitType: 110, buildProgress: 1, orders: [] }, // Roach (2 supply)
-      ],
-    },
-  });
-
-  assert.equal(telem.timeStr, '01:40');
-  assert.equal(telem.players[0].name, 'Maru');
-  assert.equal(telem.players[0].workers, 2);
-  assert.equal(telem.players[0].bases, 1);
-  assert.equal(telem.players[0].armySupply, 1);
-  assert.equal(telem.players[0].production.length, 1);
-  assert.equal(telem.players[0].production[0].name, 'Barracks');
-  assert.equal(telem.players[0].production[0].progress, 50);
-
-  assert.equal(telem.players[1].name, 'Serral');
-  assert.equal(telem.players[1].workers, 1);
-  assert.equal(telem.players[1].armySupply, 2);
-});
 
 function connectWs(port) {
   return new Promise((resolve, reject) => {
@@ -247,24 +195,6 @@ test('LobbyHost GOTV Live Observer: publishes snapshots, serves /live-replay, an
     assert.equal(snap2Resp.headers.get('x-match-ended'), '1');
     assert.equal(await snap2Resp.text(), 'SNAPSHOT_V2_FINAL');
 
-    // Follow-Observer camera relay: second spectator receives Observer's camera, P2 does NOT
-    const wsObs2 = await connectWs(port);
-    try {
-      const obs2WelcomeP = waitForMsg(wsObs2, (m) => m.type === 'welcome');
-      wsObs2.send(JSON.stringify({ type: 'hello', name: 'Caster2', preferRole: 'caster', hasMap: true }));
-      await obs2WelcomeP;
-
-      const camP = waitForMsg(wsObs2, (m) => m.type === 'observer_camera');
-      wsObs.send(JSON.stringify({ type: 'observer_camera', x: 88.5, y: 42.25, gameLoop: 300 }));
-      const camMsg = await camP;
-      assert.equal(camMsg.fromName, 'Caster1');
-      assert.equal(camMsg.x, 88.5);
-      assert.equal(camMsg.y, 42.25);
-      assert.equal(p2Msgs.some((m) => m.type === 'observer_camera'), false);
-    } finally {
-      try { wsObs2.close(); } catch {}
-    }
-
     // Late SAC unlock_status update from Guest must update slot.guestUnlockBlocked for Auto-Swap
     wsP2.send(JSON.stringify({ type: 'unlock_status', guestUnlockBlocked: true }));
     await new Promise((r) => setTimeout(r, 60));
@@ -321,9 +251,9 @@ test('GOTV initial buffer hold: does NOT launch on 6s snapshot, waits for initia
   assert.equal(evaluateInitialGotvBuffer({ durationSec: 6, initialBufferSec: 35, matchEnded: true }).readyToLaunch, true);
 });
 
-test('GOTV buffer policy uses max(15s, 1.5*catchup) preload threshold and >=25s runway for single-SC2 fallback', () => {
+test('GOTV buffer policy uses max(15s, 1.5*catchup) reload threshold and >=25s of new runway', () => {
   // Active is at loop 1300 (~58s), snapshot has 2000 loops (~89s) -> ~31.25s remaining buffer!
-  // New snapshot #9 arrives -> must NOT trigger reload or preload while remainingBufferMs >= max(15s, 1.5 * lastCatchupMs).
+  // New snapshot #9 arrives -> must NOT reload while remainingBufferMs >= max(15s, 1.5 * lastCatchupMs).
   const pPlenty = evaluateGotvBufferPolicy({
     currentLoop: 1300,
     snapshotLoops: 2000,
@@ -331,14 +261,13 @@ test('GOTV buffer policy uses max(15s, 1.5*catchup) preload threshold and >=25s 
     latestKnownSeq: 9,
     lastCatchupMs: 1500,
     pendingJumpLive: false,
-    canDualBuffer: true,
   });
   assert.equal(pPlenty.hasNewer, true);
   assert.equal(pPlenty.reloadThresholdMs, 15000);
   assert.ok(pPlenty.remainingBufferMs > 30000);
-  assert.equal(pPlenty.shouldReloadOrPreload, false);
+  assert.equal(pPlenty.shouldReload, false);
 
-  // Buffer drops to ~13s remaining (291 loops) with newer snapshot -> MUST trigger Standby preload (< 15s)
+  // Buffer drops to ~13s remaining (291 loops) with newer snapshot -> MUST reload (< 15s)
   const pLow = evaluateGotvBufferPolicy({
     currentLoop: 1709,
     snapshotLoops: 2000,
@@ -346,9 +275,8 @@ test('GOTV buffer policy uses max(15s, 1.5*catchup) preload threshold and >=25s 
     latestKnownSeq: 9,
     lastCatchupMs: 1500,
     pendingJumpLive: false,
-    canDualBuffer: true,
   });
-  assert.equal(pLow.shouldReloadOrPreload, true);
+  assert.equal(pLow.shouldReload, true);
 
   // Adaptive threshold: slow catchup (12s) -> threshold becomes 18s (1.5 * 12000)
   const pSlowCatchup = evaluateGotvBufferPolicy({
@@ -358,37 +286,34 @@ test('GOTV buffer policy uses max(15s, 1.5*catchup) preload threshold and >=25s 
     latestKnownSeq: 9,
     lastCatchupMs: 12000,
     pendingJumpLive: false,
-    canDualBuffer: true,
   });
   assert.equal(pSlowCatchup.reloadThresholdMs, 18000);
-  assert.equal(pSlowCatchup.shouldReloadOrPreload, true);
+  assert.equal(pSlowCatchup.shouldReload, true);
 
-  // Single-SC2 fallback: MUST wait for >= 25s of new runway rather than reloading every 10s!
-  const pSingleTooShort = evaluateGotvBufferPolicy({
+  // MUST wait for >= 25s of new runway rather than reloading every 10s!
+  const pTooShort = evaluateGotvBufferPolicy({
     currentLoop: 784, // 35s
     snapshotLoops: 790, // near EOF
     loadedSeq: 4,
     latestKnownSeq: 5,
     latestKnownDurationSec: 45, // only 10s of new runway (< 25s)
     lastCatchupMs: 1000,
-    canDualBuffer: false,
   });
-  assert.equal(pSingleTooShort.singleSc2HasEnoughRunway, false);
-  assert.equal(pSingleTooShort.shouldReloadOrPreload, false);
-  assert.equal(pSingleTooShort.shouldWaitForUpdate, true);
+  assert.equal(pTooShort.enoughRunway, false);
+  assert.equal(pTooShort.shouldReload, false);
+  assert.equal(pTooShort.shouldWaitForUpdate, true);
 
-  // Single-SC2 fallback once snapshot has >= 25s of new runway (35s -> 65s = 30s runway) -> reloads cleanly
-  const pSingleReady = evaluateGotvBufferPolicy({
+  // Once the snapshot has >= 25s of new runway (35s -> 65s = 30s runway) -> reloads cleanly
+  const pReady = evaluateGotvBufferPolicy({
     currentLoop: 784, // 35s
     snapshotLoops: 790,
     loadedSeq: 4,
     latestKnownSeq: 7,
     latestKnownDurationSec: 65, // 30s of new runway (>= 25s)
     lastCatchupMs: 1000,
-    canDualBuffer: false,
   });
-  assert.equal(pSingleReady.singleSc2HasEnoughRunway, true);
-  assert.equal(pSingleReady.shouldReloadOrPreload, true);
+  assert.equal(pReady.enoughRunway, true);
+  assert.equal(pReady.shouldReload, true);
 
   // Manual Sync Live always triggers reload immediately
   const pSync = evaluateGotvBufferPolicy({
@@ -398,90 +323,6 @@ test('GOTV buffer policy uses max(15s, 1.5*catchup) preload threshold and >=25s 
     latestKnownSeq: 8,
     lastCatchupMs: 1000,
     pendingJumpLive: true,
-    canDualBuffer: false,
   });
-  assert.equal(pSync.shouldReloadOrPreload, true);
-});
-
-test('DPI borderless rect calculation and Observer launch args match physical monitor resolution', () => {
-  // Primary 1440p monitor (e.g. at 125% DPI scaling, physical rcMonitor is 2560x1440)
-  const rect1440 = computeBorderlessRect({ left: 0, top: 0, right: 2560, bottom: 1440 });
-  assert.deepEqual(rect1440, { left: 0, top: 0, width: 2560, height: 1440 });
-
-  // Secondary monitor positioned to the left of primary (negative X origin)
-  const rectLeft = computeBorderlessRect({ Left: -1920, Top: 0, Right: 0, Bottom: 1080 });
-  assert.deepEqual(rectLeft, { left: -1920, top: 0, width: 1920, height: 1080 });
-
-  // Borderless observer launch args pass explicit -displaymode 0 -width W -height H -windowwidth W -windowheight H
-  const args = buildObserverLaunchArgs({
-    wsPort: 5055,
-    monitorRect: rect1440,
-    config: { windowWidth: 1280, windowHeight: 720 },
-    wantBorderlessPopup: true,
-  });
-  assert.deepEqual(args, [
-    '-listen', '127.0.0.1',
-    '-port', '5055',
-    '-displaymode', '0',
-    '-width', '2560',
-    '-height', '1440',
-    '-windowwidth', '2560',
-    '-windowheight', '1440',
-  ]);
-
-  // Windowed observer mode falls back to configured windowWidth/windowHeight
-  const winArgs = buildObserverLaunchArgs({
-    wsPort: 5056,
-    monitorRect: rect1440,
-    config: { windowWidth: 1600, windowHeight: 900 },
-    wantBorderlessPopup: false,
-  });
-  assert.equal(winArgs[winArgs.indexOf('-width') + 1], '1600');
-  assert.equal(winArgs[winArgs.indexOf('-height') + 1], '900');
-});
-
-test('Observer raw telemetry polling is strictly 0 Hz when no /caster-hud or camera follower is active', () => {
-  const now = 10000;
-  // Normal playback: neither HUD nor follower active -> 0 Hz (shouldPoll === false)
-  const idle = shouldPollObserverRaw({
-    casterHudActive: false,
-    cameraFollowersActive: false,
-    followPeerId: null,
-    lastTelemetryAt: 0,
-    lastCameraPollAt: 0,
-  }, now);
-  assert.equal(idle.shouldPoll, false);
-  assert.equal(idle.needTelemetry, false);
-  assert.equal(idle.needCameraPoll, false);
-
-  // /caster-hud connected -> polls at 1-2 Hz (every 600ms)
-  const hudReady = shouldPollObserverRaw({
-    casterHudActive: true,
-    cameraFollowersActive: false,
-    lastTelemetryAt: now - 600,
-    lastCameraPollAt: 0,
-  }, now);
-  assert.equal(hudReady.shouldPoll, true);
-  assert.equal(hudReady.needTelemetry, true);
-  assert.equal(hudReady.needCameraPoll, false);
-
-  const hudThrottled = shouldPollObserverRaw({
-    casterHudActive: true,
-    cameraFollowersActive: false,
-    lastTelemetryAt: now - 300,
-    lastCameraPollAt: 0,
-  }, now);
-  assert.equal(hudThrottled.shouldPoll, false);
-
-  // Another spectator following -> polls camera at 3-4 Hz (every 280ms)
-  const camReady = shouldPollObserverRaw({
-    casterHudActive: false,
-    cameraFollowersActive: true,
-    followPeerId: null,
-    lastTelemetryAt: 0,
-    lastCameraPollAt: now - 280,
-  }, now);
-  assert.equal(camReady.shouldPoll, true);
-  assert.equal(camReady.needCameraPoll, true);
-  assert.equal(camReady.needTelemetry, false);
+  assert.equal(pSync.shouldReload, true);
 });

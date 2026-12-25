@@ -162,13 +162,6 @@ function fieldString(fieldNumber, str) {
   return fieldBytes(fieldNumber, Buffer.from(String(str), 'utf8'));
 }
 
-function fieldFloat(fieldNumber, value) {
-  if (value === undefined || value === null) return Buffer.alloc(0);
-  const b = Buffer.alloc(4);
-  b.writeFloatLE(Number(value), 0);
-  return Buffer.concat([encodeTag(fieldNumber, 5), b]);
-}
-
 function fieldMessage(fieldNumber, encodedBuf) {
   if (encodedBuf === undefined || encodedBuf === null) return Buffer.alloc(0);
   return fieldBytes(fieldNumber, encodedBuf);
@@ -349,27 +342,6 @@ function encodeRequestReplayInfo({ replayPath, replayData, downloadData } = {}) 
   return Buffer.concat(parts);
 }
 
-function encodeObserverAction({ cameraMove } = {}) {
-  const parts = [];
-  if (cameraMove && typeof cameraMove.x === 'number' && typeof cameraMove.y === 'number') {
-    const pt2d = Buffer.concat([fieldFloat(1, cameraMove.x), fieldFloat(2, cameraMove.y)]);
-    const cmParts = [fieldMessage(1, pt2d)];
-    if (typeof cameraMove.distance === 'number') {
-      cmParts.push(fieldFloat(2, cameraMove.distance));
-    }
-    parts.push(fieldMessage(2, Buffer.concat(cmParts)));
-  }
-  return Buffer.concat(parts);
-}
-
-function encodeRequestObserverAction({ actions = [] } = {}) {
-  const parts = [];
-  for (const act of actions) {
-    parts.push(fieldMessage(1, encodeObserverAction(act)));
-  }
-  return Buffer.concat(parts);
-}
-
 function encodeRequest(payload, id) {
   const parts = [];
   if (payload.createGame) {
@@ -399,8 +371,6 @@ function encodeRequest(payload, id) {
     parts.push(fieldMessage(16, encodeRequestReplayInfo(payload.replayInfo)));
   } else if (payload.ping) {
     parts.push(fieldMessage(19, Buffer.alloc(0)));
-  } else if (payload.obsAction) {
-    parts.push(fieldMessage(21, encodeRequestObserverAction(payload.obsAction)));
   }
   if (id !== undefined && id !== null) {
     parts.push(fieldVarint(97, id));
@@ -635,9 +605,6 @@ function decodeResponse(buf) {
       case 19:
         out.ping = decodeResponsePing(f.value);
         break;
-      case 21:
-        out.obsAction = {};
-        break;
       case 97:
         out.id = f.value;
         break;
@@ -677,5 +644,4 @@ module.exports = {
   encodeRequestStartReplay,
   encodeRequestStep,
   encodeRequestReplayInfo,
-  encodeRequestObserverAction,
 };

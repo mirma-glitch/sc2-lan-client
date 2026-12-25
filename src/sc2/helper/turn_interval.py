@@ -10,7 +10,7 @@ import struct
 import time
 
 import sc2mem
-from sc2mem import EXIT_INVARIANT, HelperError
+from sc2mem import EXIT_INVARIANT, HelperError, unpack_u32
 
 ALLOWED_TURN_MS = (100, 150)
 POLL_SECONDS = 0.005
@@ -22,19 +22,15 @@ def expected_turn_fixed(turn_ms):
     return (turn_ms + 1) * 4096 // 1000
 
 
-def _u32(raw):
-    return struct.unpack("<I", raw)[0]
-
-
 def read_state(sc2, profile):
     """(address of the turn length or None, its value or None, derived constant or 0)"""
-    derived = _u32(sc2.read_rva(profile["rvaNetGame"] + profile["offTurnFixed"], 4))
+    derived = unpack_u32(sc2.read_rva(profile["rvaNetGame"] + profile["offTurnFixed"], 4))
     session, = struct.unpack("<Q", sc2.read_rva(profile["rvaNetSession"], 8))
     if not session:
         return None, None, derived
     address = session + profile["offTurnMs"]
     try:
-        return address, _u32(sc2.read(address, 4)), derived
+        return address, unpack_u32(sc2.read(address, 4)), derived
     except HelperError:  # session is being created or destroyed
         return address, None, derived
 
@@ -59,49 +55,68 @@ def _write_once(sc2, profile, turn_ms):
             return False
         old, new = struct.pack("<I", default), struct.pack("<I", turn_ms)
         sc2.write_all([(address, new, old)])
-        readback = _u32(sc2.read(address, 4))
+        readback = unpack_u32(sc2.read(address, 4))
         if readback != turn_ms:
             sc2.write_all([(address, old, old)])
             _refuse("readback_mismatch", "Turn length reads %d after writing %d" % (readback, turn_ms))
     return True
 
 
+class TurnStep:
+    """The write and its check, one poll at a time, so that a command which already watches this
+    SC2 can include it. With SC2's default turn length nothing is written, only verified."""
+
+    def __init__(self, sc2, profile, turn_ms, emit):
+        self._sc2, self._profile, self.turn_ms, self._emit = sc2, profile, turn_ms, emit
+        self._written = turn_ms == profile["defaultTurnMs"]
+        self.bytes_written = 0
+        self._seen = "unknown"
+        self.turn_fixed = None  # set once the match uses the wanted value
+        _check_window(read_state(sc2, profile)[2], self._seen)
+
+    def tick(self):
+        """True once the engine has adopted the turn length. Raises on any doubt."""
+        if self.turn_fixed is not None:
+            return True
+        _, current, derived = read_state(self._sc2, self._profile)
+        if not self._written:
+            self._seen = current if current is not None else self._seen
+            _check_window(derived, self._seen)
+            if current == self._profile["defaultTurnMs"] and _write_once(self._sc2, self._profile, self.turn_ms):
+                self._written, self.bytes_written = True, 4
+                self._emit("written", turnMs=self.turn_ms)
+            return False
+        if not derived:
+            return False
+        expected = expected_turn_fixed(self.turn_ms)
+        if derived != expected or current != self.turn_ms:
+            _refuse("verify_failed", "Match uses turn length %s / %d, expected %d / %d"
+                    % (current, derived, self.turn_ms, expected), turnFixed=derived)
+        self.turn_fixed = derived
+        return True
+
+
 def apply(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep):
     start = clock()
-
-    def tick():
+    step = TurnStep(sc2, profile, turn_ms, emit)
+    emit("armed", pid=sc2.pid)
+    while not step.tick():  # SC2 keeps running here; it is suspended only for the one write
         if clock() - start > TIMEOUT_SECONDS:
             _refuse("timeout", "The match did not start within %d s" % TIMEOUT_SECONDS)
         sleep(POLL_SECONDS)
-
-    _check_window(read_state(sc2, profile)[2], "unknown")
-    emit("armed", pid=sc2.pid)
-    seen = None
-    while True:  # SC2 keeps running here; it is suspended only for the one write
-        _, current, derived = read_state(sc2, profile)
-        seen = current if current is not None else seen
-        _check_window(derived, seen)
-        if current == profile["defaultTurnMs"] and _write_once(sc2, profile, turn_ms):
-            break
-        tick()
-    emit("written", turnMs=turn_ms, elapsedMs=round((clock() - start) * 1000))
-
-    while True:
-        _, current, derived = read_state(sc2, profile)
-        if derived:
-            break
-        tick()
-    expected = expected_turn_fixed(turn_ms)
-    if derived != expected or current != turn_ms:
-        _refuse("verify_failed", "Match uses turn length %s / %d, expected %d / %d"
-                % (current, derived, turn_ms, expected), turnFixed=derived)
-    return {"status": "verified", "pid": sc2.pid, "turnMs": turn_ms, "turnFixed": derived, "bytesWritten": 4}
+    return {"status": "verified", "pid": sc2.pid, "turnMs": turn_ms, "turnFixed": step.turn_fixed,
+            "bytesWritten": step.bytes_written}
 
 
 def inspect(sc2, profile):
     _, current, derived = read_state(sc2, profile)
     return {"status": "inspected", "dryRun": True, "pid": sc2.pid,
             "turnMs": current, "turnFixed": derived, "bytesWritten": 0}
+
+
+def add_turn_argument(parser):
+    """For commands that include TurnStep: they also accept the default, which is only verified."""
+    parser.add_argument("--turn-ms", type=int, choices=(62, *ALLOWED_TURN_MS), required=True)
 
 
 def add_arguments(parser):
