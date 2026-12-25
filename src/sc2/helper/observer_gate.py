@@ -4,7 +4,7 @@ The engine starts a lobby as soon as exactly two members are ready, and it count
 1. Hold: set the start latch once the lobby exists and before anyone else joins.
 2. Wait until both players and the Observer are ready, with the roles they should have.
 3. With SC2 suspended: take the Observer out of the ready count and release the latch.
-Data only (.data and heap), 3 bytes, plus the turn length (see turn_interval.py).
+Data only (.data and heap), 3 bytes, plus the turn length and pacing (see turn_interval.py).
 
 Events: `armed` (send CreateGame and JoinGame), `held` (the others may join now), `released`.
 """
@@ -12,7 +12,7 @@ import time
 
 import sc2mem
 from sc2mem import EXIT_INVARIANT, HelperError
-from turn_interval import TurnStep, add_turn_argument
+from turn_interval import TurnStep, add_turn_argument, smooth_pacing
 
 MAX_SLOTS = 16
 SLOT_TABLE, SLOT_STRIDE, SLOT_OBSERVE = 0x10, 0x988, 0x10  # from rvaLobbyState
@@ -112,7 +112,8 @@ def gate(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep):
     while not (sc2.u32(profile["rvaLobbyState"]) != 0 and turn.tick()):
         wait(START_SECONDS, released, "The match did not start")
     return {"status": "started", "pid": sc2.pid, "observerSlot": slot, "turnMs": turn_ms,
-            "turnFixed": turn.turn_fixed, "bytesWritten": 3 + turn.bytes_written}
+            "turnFixed": turn.turn_fixed, "bytesWritten": 3 + turn.bytes_written,
+            **smooth_pacing(sc2, profile, turn_ms)}
 
 
 def add_arguments(parser):

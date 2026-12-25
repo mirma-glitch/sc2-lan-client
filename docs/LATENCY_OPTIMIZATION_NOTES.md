@@ -7,9 +7,9 @@ What limits speed and responsiveness at high ping, what is built, and which idea
 ## 1. How SC2 behaves in LAN mode
 
 - Each player sends one turn frame per turn over TCP (`basePort`). A turn is 62 ms, about 16 per second.
-- SC2 keeps about 2 turns of lead. **If 2 turns do not cover the RTT, the whole game slows down** instead of only adding input delay: about 0.47x speed at 250 ms RTT.
+- A player sends turn n+1 when it takes turn n, so a turn must outlast the one-way delay. **If 2 turns do not cover the RTT, the whole game slows down** instead of only adding input delay: about 0.47x speed at 250 ms RTT.
 - Both players get the same delay, whoever hosts.
-- **No dynamic turn buffer was found for LAN.** The turn length is a constant in the LAN setup code. The adaptive buffer names in the binary belong to Battle.net code or have no reference in the network code. `ClientTurnBuffer` in `Variables.txt` only changes the local catch-up threshold and does not fix the slowdown.
+- **No dynamic turn buffer was found for LAN.** The turn length is a constant in the LAN setup code. The adaptive buffer names in the binary belong to Battle.net code or have no reference in the network code. `ClientTurnBuffer` only changes the local catch-up: it does not fix the slowdown, but it [evens out motion at 150 ms](#even-motion-at-150-ms-built).
 
 ## 2. Turn length scaled to RTT (built)
 
@@ -37,21 +37,39 @@ Code: `src/sc2/turnInterval.js`, `src/sc2/helper/turn_interval.py`.
 | 150 ms turns, 250 ms RTT, 20 s | 1.01x | Through the app |
 | 100 ms turns, 130 and 165 ms RTT, 20 s | 1.01x | Through the app; one run forced to 100 ms at 165 |
 | 150 ms turns, 250 ms RTT +/-25 ms, 2% loss, 3 min | 0.989x | Harness, about 500 commands, none lost, no desync seen |
-| Same, plus `0x05686024 = 4096` | 0.958x | Smoother, see below |
+| Same, plus `0x05686024 = 4096` | 0.958x | Not used; 1024 is, see below |
 
 The PR 2 app runs probably bypassed the delayed path for TCP. The later 150 ms runs with an Observer (about 260 ms ping) did go through it and held 1.01x. The 100 ms tier was not repeated that way.
 
-### Known trade-off: choppy motion at 150 ms
-At 250 ms RTT with 150 ms turns, speed was right but motion looked noticeably choppy (hands-on, 2026-12-25). The cause is not confirmed. Two candidates: jitter from the one-PC test setup, and the missing smoothing write.
+### Even motion at 150 ms (built)
+At 150 ms turns the motion used to rush and then freeze within every turn. At 250 ms RTT it stood still 12% of the time, at any FPS. Neither the test setup nor the tunnel caused it.
 
-| 3-minute test at 250 ms RTT | Without smoothing (shipped) | `0x05686024 = 4096` |
-|---|---|---|
-| Speed | 0.989x | 0.958x |
-| Input delay, p50 / p90 | 240 / 304 ms | 288 / 352 ms |
-| Time between game steps, p10 / p50 / p90 (ideal 45 ms) | 23 / 45 / 77 ms | 44 / 46 / 47 ms |
-| Gaps over 70 ms | 13.7% | 1.1% |
+**Cause: SC2's own catch-up.** At 150 ms each turn brings 3.4 game loops. SC2 plays a fresh turn too fast (steps of about 19, 31, then 44 ms), runs out of loops, and may only take the next turn 150 ms after the last. The wait before each loop is
 
-Smoothing was left out by user decision. A comparison on two real PCs is on the [roadmap](ROADMAP.md).
+`44.4 ms / max(1, budget + buffered turns - 1 - loops per turn x [0x05686024] / 4096)`
+
+**Fix:** `smooth_pacing` in `turn_interval.py` writes `0x05686024 = 1024` (`ClientTurnBuffer`, default 0; 4096 = one turn) once the turn length is verified.
+- **150 ms only.** 62 and 100 ms turns are even without it, and the pacing model predicts a slower game at 100 ms from 512 up.
+- **Local and optional.** It changes only when this SC2 plays its loops, not what they contain, so nothing is agreed with the other PC. If the value is not 0 or the write fails, the app logs a warning and the match goes on without it.
+- **Players only.** An Observer's SC2 does not get it (not tested there).
+
+**Why not 4096:** from about 1700 up the catch-up is off. SC2 rounds each frame's time down, so its clock runs slow (0.977x at 214 FPS), and only the catch-up hides that. 1024 keeps enough of it.
+
+| 250 ms RTT, 150 ms turns; one PC, three runs per row | Speed | Loop step p50 / p95 / p99 / max, ms | Steps >70 ms | Frozen | Input delay p50 / p90, ms |
+|---|---|---|---|---|---|
+| Before (0) | 1.010x | 44 / 79 / 81 / 94 | 14.4% | 12.0% | 196 / 279 |
+| **1024 (built)** | **1.009x** | **45 / 49 / 52 / 75** | **0%** | **0.5%** | 239 / 337 |
+| 1366 | 0.989x | 46 / 48 / 50 / 60 | 0% | 0.1% | 246 / 336 |
+| 4096 | 0.980x | 46 / 49 / 50 / 64 | 0% | 0.1% | 245 / 338 |
+| For comparison: 62 ms turns, no delay | 1.018x | 45 / 48 / 50 / 59 | 0% | 0% | 121 / 182 |
+| For comparison: 100 ms turns, 164 ms RTT, 0 (two runs) | 1.000x | 46 / 48 / 50 / 57 | 0% | 0% | 195 / 265 |
+
+- **Cost:** about +15 ms median input delay against all runs with 0 (95% interval -3 to +49 ms); 4096 costs about +41 ms.
+- **With +/-12.5 ms jitter each way:** 1.009x, 0.1% of steps over 70 ms.
+- **No desync:** Host and Guest state hashes were equal in 411 of 411 turns with 1024 on both PCs.
+- **Only one player has it** (older app or failed write): equal in 171 of 171 turns (one run, 26 s, new helper against the previous one). Both ran at 1.010x. The player without it had the old choppy motion (14.5% of steps over 70 ms), the other none.
+- **Not saved by SC2:** after a clean quit with 1024 set, SC2 had rewritten `Variables.txt` without it, so later matches start from 0.
+- **Not tested:** two real PCs, packet loss, other frame rates, long matches, and a native Observer in the match.
 
 ### Engine details
 - `0x12608 = 1000 / session[+0xB0]`; `+0xB0` = 16 turns/s, set as a constant in the LAN config builder at `0x0157F160`.

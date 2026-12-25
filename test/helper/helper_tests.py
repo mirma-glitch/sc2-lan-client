@@ -104,6 +104,7 @@ SESSION = 0x20000000
 SESSION_PTR = BASE + PROFILE["rvaNetSession"]
 TURN = SESSION + PROFILE["offTurnMs"]
 DERIVED = BASE + PROFILE["rvaNetGame"] + PROFILE["offTurnFixed"]
+BUFFER = BASE + PROFILE["rvaClientTurnBuffer"]
 
 
 class FakeTurnApi(FakeApi):
@@ -111,7 +112,7 @@ class FakeTurnApi(FakeApi):
 
     def __init__(self, image, session_at=3, init_at=8, turn=62, race=None, bad_readback=False, derived=None, **kw):
         super().__init__(image, **kw)
-        self.mem = {SESSION_PTR: bytes(8), DERIVED: bytes(4)}
+        self.mem = {SESSION_PTR: bytes(8), DERIVED: bytes(4), BUFFER: bytes(4)}
         self.session_at, self.init_at, self.turn = session_at, init_at, turn
         self.race, self.bad_readback, self.derived = race, bad_readback, derived
         self.ticks, self.writes = 0, []
@@ -350,16 +351,65 @@ class HelperTest(unittest.TestCase):
         self.assertFalse(api.frozen, "SC2 must be running again")
         self.assertEqual(api.calls[-1], "close")
 
-    def test_turn_interval_writes_once_and_suspends_once(self):
+    def test_turn_interval_writes_once_and_suspends_per_write(self):
         for turn_ms, derived in ((100, 413), (150, 618)):
             api = FakeTurnApi(self.image)
             res, events = self.turn(api, turn_ms)
             self.assertEqual((res["status"], res["turnMs"], res["turnFixed"]), ("verified", turn_ms, derived))
             self.assertEqual(events, ["armed", "written"])
-            self.assertEqual(api.writes, [(TURN, turn_ms)])
-            self.assertEqual((api.calls.count("suspend"), api.calls.count("resume")), (1, 1))
+            self.assertEqual(api.writes, [(TURN, turn_ms), *([(BUFFER, 1024)] if turn_ms == 150 else [])])
+            self.assertEqual(res.get("smoothing"), {"ok": True, "value": 1024} if turn_ms == 150 else None)
+            self.assertEqual((api.calls.count("suspend"), api.calls.count("resume")), (len(api.writes),) * 2)
             self.assertGreaterEqual(api.calls[:api.calls.index("suspend")].count("sleep"), 3, "polls run unsuspended")
         self.assertEqual(turn_interval.expected_turn_fixed(62), 258)
+
+    def test_smoothing_failure_never_fails_the_match(self):
+        def smoothing(api, writes, helper_profile=None):
+            self.profile, saved = helper_profile or self.profile, self.profile
+            try:
+                res, _ = self.turn(api)
+            finally:
+                self.profile = saved
+            self.assertEqual((res["status"], res["turnFixed"]), ("verified", 618))
+            self.assertEqual([w for w in api.writes if w[0] == BUFFER], writes)
+            self.assertFalse(api.frozen)
+            return res["smoothing"]
+
+        class Api(FakeTurnApi):
+            """The first write to ClientTurnBuffer fails, or does not stay."""
+            broken = None
+
+            def write(self, handle, address, data):
+                if address == BUFFER and self.broken:
+                    broken, self.broken = self.broken, None
+                    if broken == "error":
+                        raise HelperError(sc2mem.EXIT_WIN32, "WriteProcessMemory failed")
+                    super().write(handle, address, data)
+                    self.mem[address] = u32(99)
+                    return
+                super().write(handle, address, data)
+
+        api = Api(self.image)
+        api.broken = "error"
+        self.assertRegex(smoothing(api, [(BUFFER, 0)])["error"], "WriteProcessMemory")
+        api = Api(self.image)
+        api.broken = "readback"
+        self.assertRegex(smoothing(api, [(BUFFER, 1024), (BUFFER, 0)])["error"], "reads 99")
+        api = Api(self.image)
+        api.mem[BUFFER] = u32(2048)  # not SC2's default: leave it alone
+        self.assertRegex(smoothing(api, [])["error"], "2048")
+        api = Api(self.image)
+        api.mem[BUFFER] = u32(1024)
+        self.assertTrue(smoothing(api, [])["ok"])
+        other_build = {k: v for k, v in self.profile.items() if k != "rvaClientTurnBuffer"}
+        self.assertRegex(smoothing(Api(self.image), [], other_build)["error"], "No ClientTurnBuffer")
+
+    def test_smoothing_is_for_150_ms_only(self):
+        for turn_ms, writes in ((62, []), (100, []), (150, [(BUFFER, 1024)])):
+            api = TimedApi(self.image, {})
+            with sc2mem.open_sc2(42, self.profile, writable=True, api=api) as sc2:
+                res = turn_interval.smooth_pacing(sc2, self.profile, turn_ms)
+            self.assertEqual((api.writes, "smoothing" in res), (writes, bool(writes)))
 
     def test_turn_interval_never_writes_outside_the_window(self):
         self.assert_turn_refused("window_missed", FakeTurnApi(self.image, race=True))
@@ -396,7 +446,8 @@ class HelperTest(unittest.TestCase):
             res = self.gate(api, turn_ms)
             self.assertEqual((res["status"], res["observerSlot"], res["turnMs"], res["turnFixed"]), ("started", 2, turn_ms, fixed))
             self.assertEqual([n for n in api.names() if n != "written"], ["armed", "held", "released"])
-            self.assertEqual([w for w in api.writes if w[0] != TURN], [(LATCH, 1), (READY_LIST + 5, 0), (LATCH, 0)])
+            self.assertEqual([w for w in api.writes if w[0] == BUFFER], [(BUFFER, 1024)] if turn_ms == 150 else [])
+            self.assertEqual([w for w in api.writes if w[0] not in (TURN, BUFFER)], [(LATCH, 1), (READY_LIST + 5, 0), (LATCH, 0)])
             self.assertEqual([w for w in api.writes if w[0] == TURN], [] if turn_ms == 62 else [(TURN, turn_ms)])
             self.assertEqual(api.released_ready, 2, "the engine must see exactly two ready members")
             held, released = (next(e["tick"] for e in api.events if e["event"] == n) for n in ("held", "released"))
@@ -426,6 +477,7 @@ class HelperTest(unittest.TestCase):
             api = ObserverApi(self.image)
             self.assertEqual(self.observe(api, turn_ms)["status"], "exited")
             self.assertEqual([n for n in api.names() if n != "written"], ["armed", "role", "turn", "attached", "unlock"])
+            self.assertNotIn(BUFFER, [a for a, _ in api.writes], "pacing is for the players only")
             order = [w for w in api.writes if w[0] in (ROLE, STATE, LISTEN, TURN)]
             self.assertEqual(order, [(ROLE, 1), *([(TURN, 150)] if turn_ms == 150 else []), (STATE, 3), (LISTEN, 0)])
             unlock = api.events[-1]

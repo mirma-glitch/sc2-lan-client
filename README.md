@@ -9,7 +9,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 - **1v1 over LAN or internet.** The app bridges the two SC2s through its own tunnel, with STUN and UDP hole punching, forward error correction and reliable TCP-over-UDP.
 - **Lobbies without port forwarding.** If a direct connection to the host fails, the lobby itself runs over a relay (a Cloudflare Worker, or `ntfy.sh` if no relay URL is set). See [What the relay does](#what-the-relay-does).
 - **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
-- **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay, and motion can look choppy at 150 ms.
+- **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay.
 - **Native live Observer.** One spectator per match can watch live in their own SC2, with sound, full frame rate and the native observer panels. Other spectators get a delayed replay in a single SC2 window.
 - **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, automatic map sync, chat, Ready gating, match history and saved replays.
 - **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.

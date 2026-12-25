@@ -13,6 +13,7 @@
     "rvaNetGame": "0x05686370",
     "offTurnMs": "0x12608",
     "offTurnFixed": "0x136B0",
+    "rvaClientTurnBuffer": "0x05686024",
     "defaultTurnMs": 62,
     "rvaLobbyCreated": "0x04056055",
     "rvaStartLatch": "0x04056056",

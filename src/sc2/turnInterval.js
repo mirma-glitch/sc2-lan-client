@@ -117,7 +117,11 @@ function startWatchingHelper({
       turnMs: ok ? turnMs : null,
       turnFixed: res.turnFixed ?? null,
       error: ok ? null : (res.error || 'The helper did not confirm what it did'),
+      ...(res.smoothing ? { smoothing: res.smoothing } : {}), // 150 ms turns only; optional
     };
+    if (ok && res.smoothing && !res.smoothing.ok) {
+      console.warn(`[SC2 LAN Client] Motion smoothing for ${turnMs} ms turns was not applied; the match continues: ${res.smoothing.error}`);
+    }
     appendUnlockLog({
       ts, command, pid, baseBuild, args, events,
       exitCode: res.exitCode ?? (ok ? 0 : 1), parsedJson: out, stderr: res.stderr || '', elapsedMs: res.elapsedMs ?? null,

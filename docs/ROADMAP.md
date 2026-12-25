@@ -11,7 +11,7 @@ Everything since turn scaling was tested on one PC only.
 - Also cover packet loss and a relay lobby whose hole punch fails.
 
 ### 2. Turn pacing at 150 ms
-Compare motion on two real PCs with and without the smoothing write (`0x05686024 = 4096`). On one PC it evened out motion but cost about 3% speed and 45 ms of input delay ([data](LATENCY_OPTIMIZATION_NOTES.md#known-trade-off-choppy-motion-at-150-ms)). Then decide: off, on, or a setting.
+The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: check motion, speed and input delay by hand on two real PCs at 170-275 ms RTT. SC2 does not save the value when it closes (checked).
 
 ### 3. PR 4 R&D: wire-side virtual observer
 **Goal:** observers who cannot slow the players down, and more than one of them.

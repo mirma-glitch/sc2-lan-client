@@ -60,6 +60,21 @@ test('startTurnInterval reports armed, the result, and never rejects', async () 
   assert.equal(await run(() => new Promise(() => {}), { armTimeoutMs: 20 }).armed, false);
 });
 
+test('failed smoothing at 150 ms is a warning, not a failed launch', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const run = (turnMs, smoothing) => startTurnInterval({
+    pid: 1, baseBuild: 98745, turnMs, logPath: null, ensureRuntime: async () => ({ pythonExe: 'py' }),
+    runHelper: async () => ({ ok: true, status: 'verified', turnMs, turnFixed: 1, ...(smoothing ? { smoothing } : {}) }),
+  }).result;
+  assert.equal((await run(100)).ok, true);
+  assert.equal((await run(150, { ok: true, value: 1024 })).ok, true);
+  assert.equal(warn.mock.callCount(), 0);
+  const res = await run(150, { ok: false, error: 'WriteProcessMemory failed' });
+  assert.deepEqual([res.ok, res.turnMs, res.error, res.smoothing.ok], [true, 150, null, false]);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /match continues: WriteProcessMemory failed/);
+});
+
 /** A coordinator plus everything it sent and every abort. */
 function coordinator(extra = {}) {
   const sent = [];

@@ -108,8 +108,8 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 | Subcommand | Writes | SC2 suspended for the write? |
 |---|---|---|
 | `guest-unlock` | Up to 16 bytes, `.data`; rolled back if it fails partway | Yes |
-| `turn-interval` | 4 bytes, heap, once before match init | Yes |
-| `observer-gate` | 3 bytes, `.data` and heap | Yes |
+| `turn-interval` | 4 bytes, heap, once before match init; at 150 ms turns also 4 bytes, `.data`, once after it ([pacing](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)) | Yes |
+| `observer-gate` | 3 bytes, `.data` and heap, plus the `turn-interval` writes | Yes |
 | `observer-attach` | Role, API state, `-listen` value (or a render flag), then the Guest unlock | Unlock and turn length only: suspending could miss the role window of a few ms |
 
 `observer-attach` stays resident and repeats its view and input writes if the engine undoes them. The other subcommands exit when done.

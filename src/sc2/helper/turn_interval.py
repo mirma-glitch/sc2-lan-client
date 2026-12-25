@@ -4,6 +4,9 @@ Waits for the network session, then writes 4 bytes of heap data while the engine
 yet derived its own turn constant from it. Both players must use the same value, so any
 doubt means no write and an error result: the caller then stops the match on both PCs.
 
+At 150 ms turns it then also evens out the motion (smooth_pacing). That is local to this SC2 and
+optional: if it fails, the match goes on without it.
+
 Events: `armed` (all guards passed, safe to send CreateGame/JoinGame), then `written`.
 """
 import struct
@@ -13,6 +16,9 @@ import sc2mem
 from sc2mem import EXIT_INVARIANT, HelperError, unpack_u32
 
 ALLOWED_TURN_MS = (100, 150)
+# ClientTurnBuffer per turn length (4096 = one turn). 62 and 100 ms are even without it, and it would
+# cost speed there. See docs/LATENCY_OPTIMIZATION_NOTES.md.
+TURN_BUFFER = {150: 1024}
 POLL_SECONDS = 0.005
 TIMEOUT_SECONDS = 180  # covers the other player still starting SC2
 
@@ -96,6 +102,34 @@ class TurnStep:
         return True
 
 
+def smooth_pacing(sc2, profile, turn_ms):
+    """Player's SC2 only, once the turn length is verified: softens SC2's catch-up, which makes
+    motion rush and freeze within each 150 ms turn. One 4-byte .data write. A failure is reported,
+    never raised. Returns the result fields; none at other turn lengths."""
+    wanted = TURN_BUFFER.get(turn_ms)
+    if wanted is None:
+        return {}
+    try:
+        if "rvaClientTurnBuffer" not in profile:
+            raise HelperError(EXIT_INVARIANT, "No ClientTurnBuffer address for this SC2 build")
+        address = sc2.module_base + profile["rvaClientTurnBuffer"]
+        old, new = struct.pack("<I", 0), struct.pack("<I", wanted)
+        with sc2.suspended():
+            current = sc2.read(address, 4)
+            if current not in (old, new):
+                raise HelperError(EXIT_INVARIANT, "ClientTurnBuffer is %d, not 0" % unpack_u32(current))
+            if current == old:
+                sc2.write_all([(address, new, old)])
+            readback = sc2.read(address, 4)
+            if readback != new:
+                sc2.write_all([(address, old, old)])
+                raise HelperError(EXIT_INVARIANT, "ClientTurnBuffer reads %d after writing %d"
+                                  % (unpack_u32(readback), wanted))
+    except HelperError as err:
+        return {"smoothing": {"ok": False, "error": str(err)}}
+    return {"smoothing": {"ok": True, "value": wanted}}
+
+
 def apply(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep):
     start = clock()
     step = TurnStep(sc2, profile, turn_ms, emit)
@@ -105,7 +139,7 @@ def apply(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep):
             _refuse("timeout", "The match did not start within %d s" % TIMEOUT_SECONDS)
         sleep(POLL_SECONDS)
     return {"status": "verified", "pid": sc2.pid, "turnMs": turn_ms, "turnFixed": step.turn_fixed,
-            "bytesWritten": step.bytes_written}
+            "bytesWritten": step.bytes_written, **smooth_pacing(sc2, profile, turn_ms)}
 
 
 def inspect(sc2, profile):
