@@ -26,6 +26,7 @@ const {
   browseForFolder,
   listMaps,
   listMapFiles,
+  pickDefaultMap,
   findFileByHash,
   getLocalNetworkInterfaces,
   detectPublicIp,
@@ -262,6 +263,7 @@ class LocalAppDaemon {
         preferredVersion: preferredVersion?.name || '',
         versions,
         maps,
+        defaultMap: pickDefaultMap(maps)?.relativePath || '',
         interfaces,
         mapsDir: path.join(PROJECT_ROOT, 'maps'),
         interfacesDir,
@@ -751,7 +753,7 @@ class LocalAppDaemon {
       throw new Error('StarCraft II installation not found. Set your SC2 folder in Settings.');
     }
     const maps = listMaps(sc2Root, PROJECT_ROOT);
-    const chosenMap = maps.find((m) => m.relativePath === mapRelativePath) || maps[0] || null;
+    const chosenMap = maps.find((m) => m.relativePath === mapRelativePath) || pickDefaultMap(maps);
     const obsMods = listObserverInterfaces(PROJECT_ROOT);
     const chosenMod = observerInterfaceName
       ? obsMods.find((m) => m.name.toLowerCase() === String(observerInterfaceName).toLowerCase()) || null

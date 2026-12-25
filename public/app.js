@@ -537,9 +537,8 @@ function renderHostForm() {
     select.innerHTML = maps
       .map((m) => `<option value="${escapeHtml(m.relativePath)}">${escapeHtml(m.name)} (${escapeHtml(m.folder)} • ${formatBytes(m.size)})</option>`)
       .join('');
-    if (prev && maps.some((m) => m.relativePath === prev)) {
-      select.value = prev;
-    }
+    const keep = prev && maps.some((m) => m.relativePath === prev);
+    select.value = keep ? prev : state.env.defaultMap || maps[0].relativePath;
     hint.textContent = `${maps.length} map(s) detected. Guests without the map will auto-download it over LAN.`;
   }
 

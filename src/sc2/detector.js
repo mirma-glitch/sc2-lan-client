@@ -411,6 +411,14 @@ function listMapFiles(sc2Root, projectRoot) {
   return results;
 }
 
+/** The map that ships in the app's maps/ folder. */
+const DEFAULT_MAP_FILE = 'At Eternitys Edge LE.SC2Map';
+
+/** The map to start with: the bundled one, else the first in the list, else null. */
+function pickDefaultMap(maps) {
+  return maps.find((m) => m.fileName.toLowerCase() === DEFAULT_MAP_FILE.toLowerCase()) || maps[0] || null;
+}
+
 /** The maps to choose from: one per file name. */
 function listMaps(sc2Root, projectRoot) {
   return uniqueByFileName(listMapFiles(sc2Root, projectRoot)).sort((a, b) => a.name.localeCompare(b.name));
@@ -798,6 +806,7 @@ module.exports = {
   getSupport64Dir,
   listMaps,
   listMapFiles,
+  pickDefaultMap,
   hashFileSha256,
   findFileByHash,
   getLocalNetworkInterfaces,

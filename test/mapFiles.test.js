@@ -10,7 +10,7 @@ const detector = require('../src/sc2/detector');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { LocalAppDaemon } = require('../src/server');
 
-const { hashFileSha256, findFileByHash, listMaps, listMapFiles, listObserverInterfaceFiles } = detector;
+const { hashFileSha256, findFileByHash, listMaps, listMapFiles, pickDefaultMap, listObserverInterfaceFiles } = detector;
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-files-'));
@@ -84,6 +84,24 @@ test('hashes are cached by path, size and time', (t) => {
   fs.writeFileSync(file, 'longer');
   fs.utimesSync(file, new Date(1_700_000_005_000), new Date(1_700_000_005_000));
   assert.notEqual(hashFileSha256(file), second, 'same time, other size');
+});
+
+test('the bundled map is the default, also next to maps that sort before it', (t) => {
+  const repo = path.join(__dirname, '..');
+  const bundled = pickDefaultMap(listMaps(null, repo));
+  assert.equal(bundled.relativePath, 'At Eternitys Edge LE.SC2Map');
+  // Everyone in a Global lobby needs the same bytes.
+  assert.equal(hashFileSha256(bundled.fullPath), 'd340aff4e6cefd97');
+
+  const project = tempDir(t);
+  const sc2 = tempDir(t);
+  assert.equal(pickDefaultMap(listMaps(sc2, project)), null);
+  write(path.join(sc2, 'Maps', 'AcropolisLE.SC2Map'), 'own');
+  assert.equal(pickDefaultMap(listMaps(sc2, project)).fileName, 'AcropolisLE.SC2Map', 'without it, the first one');
+  const copy = write(path.join(project, 'maps', bundled.fileName), 'bundled');
+  write(path.join(sc2, 'Maps', 'Ladder', bundled.fileName), 'same name');
+  assert.equal(listMaps(sc2, project).length, 2);
+  assert.equal(pickDefaultMap(listMaps(sc2, project)).fullPath, copy);
 });
 
 test('a file is found by content among all copies, also behind one with the same name', (t) => {

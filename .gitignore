@@ -10,9 +10,12 @@ data/browser-profile*/
 replays/*.SC2Replay
 
 # Large Blizzard map files & release archives
-maps/
+maps/*
 *.SC2Map
 *.zip
+# ...except the bundled default map and its credits
+!maps/README.md
+!maps/At Eternitys Edge LE.SC2Map
 
 # OS & editor files
 .DS_Store

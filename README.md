@@ -84,12 +84,14 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 
 ## Quick start
 
-> **Maps are not included.** A fresh download has no `.SC2Map` files, so the Host's map list stays empty until you add some. See [Adding maps](#adding-maps). In a LAN lobby only the Host needs the map; in a Global lobby everyone does.
+> **One map is included:** **At Eternity's Edge LE**, created by **depressed1**, is the default starter map, so you can host a match right away. This project is not affiliated with or endorsed by the map's creator or Blizzard ([credits](maps/README.md)).
+>
+> **Want other maps?** See [Adding maps](#adding-maps). In a LAN lobby only the Host needs the map; in a Global lobby everyone does.
 
 1. **Requirements**
    - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and live view work only on build `Base98745` (`5.0.17.98745`).
    - **Node.js 22 or later** (`node -v`).
-   - At least one `.SC2Map` file for the **Host**. In a **Global** lobby, the Guest and the spectators need the same file ([Adding maps](#adding-maps)).
+   - A map: the included one works as is. To play another, the **Host** needs its `.SC2Map` file. In a **Global** lobby, the Guest and the spectators need the same file ([Adding maps](#adding-maps)).
 2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it and leaves your lobby (a lobby you host closes for everyone). Reloading the page (F5) does not. If you close the window during a match, the server keeps running until the match is over, then leaves the lobby and stops; start the `.bat` again before that to get the window back.
    - The window is Edge (or Chrome) with its own profile in `data/browser-profile/`, separate from your normal browser. In a normal browser tab only **Quit App** stops the server.
    - The server log is `data/server.log`; the previous run's is `data/server.prev.log`.
