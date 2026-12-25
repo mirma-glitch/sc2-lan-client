@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phase 0 done, nothing built in `src/`.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0 and 1 done: the codec `src/net/sc2Wire.js` exists, nothing uses it yet.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -226,7 +226,7 @@ Order: VO `00` -> Host `01` -> VO `07` -> Host `09`, then `0b` turns. The VO con
 | 5 bytes after the name | | | `00` + 4 unknown bytes; any earlier capture's value works |
 | Role | 9 bytes after the name's end (8th byte from the frame's end) | 8 | `04` = observer, `00` = player |
 
-**Lobby `09`.** Store the bytes and pass them to viewers **unchanged**. **Find its end by scanning**, not by the formula or by the TCP chunk: one optional byte was missing in 14 of 36 lobby frames with two or three members, and once a turn frame arrived in the same chunk. From byte 60 on, take the first place where a plain `0b` header follows: opcode `0b`, relayed flag 0, the 12 zero bits, and Host's sender ID. This sized every `09` in the probes. If none is found within 2 s, refuse the VO for this launch.
+**Lobby `09`.** Store the bytes and pass them to viewers **unchanged**. **Find its end by scanning**, not by the formula or by the TCP chunk: one optional byte was missing in 14 of 36 lobby frames with two or three members, and once a turn frame arrived in the same chunk. From byte 60 on, take the first place where a plain `0b` header follows: opcode `0b`, relayed flag 0, the 12 zero bits, and Host's sender ID. This sized every `09` in the probes. (`sc2Wire.js` also stops at the same sender's `02`-`06`, `0a`, `0e` or `12`, so that a keepalive is not glued on; same result on every capture.) If none is found within 2 s, refuse the VO for this launch.
 
 **Roster entry.** Host announces a new member inside a `0b` frame with the roster flag set (call its turn `J`). The whole frame is 71 + name bytes [captured for 4 and 6 letters]:
 
@@ -334,7 +334,7 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 
 **Verdict: go for Phases 1-3 and for Phase 3B.** Left open: how `LeadObs` leaves at the match end (3.8), real PCs and real latency, two viewers at once, matches over a minute, payloads between 74 and 1096 bytes, and the last-turn mismatch in section 4.
 
-### Phase 1: codec and fixtures
+### Phase 1: codec and fixtures: DONE (2026-12-25)
 - New `src/net/sc2Wire.js`: section 3.1, plus builders for `00`, `07`, `12`, acknowledgements and load frames, the camera event codec (3.7), a stream splitter that scans for the end of `09` and `0a`, and the roster rewrite. Pure functions.
 - New `test/fixtures/wire/`: short frame sets cut from the captures (test names and loopback addresses only). `probes/` is git-ignored, so copy what is needed.
 - New `test/sc2Wire.test.js`: every fixture parses and rebuilds byte for byte; random chunk splits; wrap at 16384 and 65536; every name length from 1 to 32, above all 7, 8 and 9; `09` with and without the optional byte and with a turn glued on; `12` with all four fields; unknown opcode refused. Add it to the list in `package.json`.

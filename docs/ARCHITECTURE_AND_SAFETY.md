@@ -31,6 +31,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
 | [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Ports for the three-way mesh with a native Observer; copies the SC2 host's lobby announcement to it |
+| [src/net/sc2Wire.js](../src/net/sc2Wire.js) | Codec for SC2's own LAN frames, for the planned Virtual Observer; not used at runtime yet |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
 | [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native and replay observing, saves replays |
