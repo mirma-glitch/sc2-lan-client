@@ -16,9 +16,12 @@ The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data
 ### 3. PR 4: clean-up
 The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
 - **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
-- **Phase 4:** built. Left: deploy the Worker with the account-wide limits for TURN credentials.
+- **Phase 4:** built. The account-wide limits for TURN credentials (200 a day, 10 an hour per public IP, two members on different IPs) are live on `sc2-lan-relay` (`9b8971f`, Worker version `bcdc9a96-0e99-4ded-abdd-aa342c0fc86c`).
 
 ## Later
+
+### Hide host IPs in the public lobby list (option, after Phase 5)
+The public `/api/lobbies` list shows each host's public IP to anyone. Option: leave it out of the list and reveal it only inside the room, once a player joins.
 
 ### Referee tools and disconnect recovery
 - Bo1 / Bo3 / Bo5 / Bo7 series score, map changes between games, and replays grouped by series.

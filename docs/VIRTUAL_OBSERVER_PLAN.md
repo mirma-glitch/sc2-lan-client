@@ -502,7 +502,7 @@ Added by user request: **TURN credentials**, used by Phase 4f.
 - Off when `TURN_DISABLED` is `true`, or when `TURN_KEY_ID` or `TURN_KEY_API_TOKEN` is missing. Credentials already given out stay valid for up to an hour.
 - Limits: 2 requests per peer ID in 10 minutes, 10 per room in an hour; failed API calls count. The host counts as a peer. A host must be connected.
 - Hibernation clears a Durable Object's memory after seconds of idling, so the counters are also kept in the WebSocket attachments (no rows).
-- **Limits for the whole account (built 2026-12-25, not deployed; the live Worker does not have them yet):** 200 mints a day from 00:00 UTC and 10 an hour per public IP, counted in `LobbyDirectoryDO`. A room must also have two members connected from different IPs. An IPv6 /64 counts as one IP. If the directory does not answer, the request is refused. They cap credentials, not traffic; `TURN_DISABLED` is the kill switch.
+- **Limits for the whole account (live since 2026-12-25: `9b8971f`, Worker version `bcdc9a96-0e99-4ded-abdd-aa342c0fc86c`):** 200 mints a day from 00:00 UTC and 10 an hour per public IP, counted in `LobbyDirectoryDO`. A room must also have two members connected from different IPs. An IPv6 /64 counts as one IP. If the directory does not answer, the request is refused. They cap credentials, not traffic; `TURN_DISABLED` is the kill switch.
 
 **4f. Better direct connections, TURN as last resort, debug bundle**
 
