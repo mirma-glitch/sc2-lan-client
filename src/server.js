@@ -15,6 +15,7 @@ const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
+const { getProfile, importBattleNetSettings } = require('./sc2/settingsProfile');
 const { ConfigStore } = require('./store/config');
 const { buildDebugBundle } = require('./debugBundle');
 const { AppWindow, profileDirFor } = require('./appWindow');
@@ -33,7 +34,6 @@ const {
   listReplays,
   getHotkeysDir,
   listHotkeys,
-  applyHotkeyProfile,
   detectSC2DocsDir,
   getInterfacesDir,
   listObserverInterfaces,
@@ -248,7 +248,7 @@ class LocalAppDaemon {
     const interfaces = getLocalNetworkInterfaces();
     const replays = listReplays(PROJECT_ROOT);
     const hotkeysDir = getHotkeysDir(PROJECT_ROOT);
-    const hotkeys = listHotkeys(PROJECT_ROOT);
+    const hotkeys = listHotkeys(PROJECT_ROOT, getProfile(PROJECT_ROOT)?.docsDir);
     const interfacesDir = getInterfacesDir(PROJECT_ROOT);
     const observerInterfaces = listObserverInterfaces(PROJECT_ROOT, sc2Root);
     const history = this.configStore.getHistory();
@@ -497,13 +497,6 @@ class LocalAppDaemon {
         if (patch.relayUrl !== undefined) {
           this.globalRelay.setRelayUrl(updated.relayUrl);
         }
-        if (patch.hotkeyProfile) {
-          try {
-            applyHotkeyProfile(patch.hotkeyProfile, PROJECT_ROOT);
-          } catch {
-            // ignore
-          }
-        }
         this._broadcastUi(this._getFullSnapshot());
         return this._sendJson(res, 200, { ok: true, config: updated });
       }
@@ -569,7 +562,25 @@ class LocalAppDaemon {
 
       if (req.method === 'POST' && pathname === '/api/hotkeys/refresh') {
         this._broadcastUi(this._getFullSnapshot());
-        return this._sendJson(res, 200, { ok: true, hotkeys: listHotkeys(PROJECT_ROOT) });
+        return this._sendJson(res, 200, { ok: true, hotkeys: listHotkeys(PROJECT_ROOT, getProfile(PROJECT_ROOT)?.docsDir) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sc2-settings/import') {
+        if (!isLocalUiRequest(req)) return this._sendJson(res, 403, { error: 'Only the app on this PC can do this.' });
+        // SC2 writes its settings when it closes, which would undo the import.
+        if (this._playingHere()) return this._sendJson(res, 409, { error: 'Close StarCraft II first, then import again.' });
+        let result;
+        try {
+          result = importBattleNetSettings(PROJECT_ROOT);
+        } catch (err) {
+          return this._sendJson(res, 500, { error: `Could not copy the settings: ${err.message}` });
+        }
+        if (result.status === 'not_found') return this._sendJson(res, 404, { error: 'No Battle.net StarCraft II settings found on this PC.' });
+        if (result.status === 'unavailable') {
+          return this._sendJson(res, 409, { error: 'Your Documents folder was moved, so LAN games already use the normal StarCraft II settings folder.' });
+        }
+        this._broadcastUi(this._getFullSnapshot());
+        return this._sendJson(res, 200, { ok: true, hotkeys: result.hotkeys });
       }
 
       if (req.method === 'POST' && pathname === '/api/lobbies/refresh') {

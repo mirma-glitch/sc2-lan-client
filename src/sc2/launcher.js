@@ -7,6 +7,7 @@ const { spawn, execFile } = require('child_process');
 const { EventEmitter } = require('events');
 const { SC2Client } = require('./sc2Client');
 const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile, applyObserverInterface } = require('./detector');
+const { prepareProfile } = require('./settingsProfile');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, describeUnlockFailure } = require('./guestInputUnlock');
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
@@ -113,6 +114,22 @@ class SC2MatchRunner extends EventEmitter {
     this.nativeObserver = false; // this SC2 observes natively: no API, one resident helper
     this.observing = false; // ...and the match is running
     this._askedToCloseAt = 0;
+    this._gameDocsDir = null; // SC2's settings folder, if the app has its own
+  }
+
+  /** @returns {object} the environment for SC2: with its own settings folder where possible */
+  _prepareSettings(profile = prepareProfile(this.projectRoot)) {
+    this._gameDocsDir = profile.docsDir;
+    if (profile.status !== 'kept') {
+      const detail = {
+        imported: 'Copied your Battle.net StarCraft II settings for LAN games.',
+        not_found: 'No Battle.net StarCraft II settings found; SC2 starts with its defaults.',
+        unavailable: 'SC2 uses its normal settings folder: this PC does not allow a separate one.',
+        failed: 'Could not copy your Battle.net StarCraft II settings. Try the import in Settings.',
+      }[profile.status];
+      this.emit('status', { phase: 'preparing', message: profile.error ? `${detail} (${profile.error})` : detail });
+    }
+    return profile.home ? { ...process.env, USERPROFILE: profile.home } : process.env;
   }
 
   _resolveExePath() {
@@ -122,7 +139,7 @@ class SC2MatchRunner extends EventEmitter {
   _applyHotkeys() {
     if (!this.config.hotkeyProfile) return;
     try {
-      applyHotkeyProfile(this.config.hotkeyProfile, this.projectRoot);
+      applyHotkeyProfile(this.config.hotkeyProfile, this.projectRoot, this._gameDocsDir);
     } catch {
       // non-fatal
     }
@@ -130,7 +147,7 @@ class SC2MatchRunner extends EventEmitter {
 
   _applyObserverInterface(name, sourcePath) {
     try {
-      applyObserverInterface(name || '', this.projectRoot, sourcePath);
+      applyObserverInterface(name || '', this.projectRoot, sourcePath, this._gameDocsDir);
     } catch {
       // non-fatal
     }
@@ -181,6 +198,7 @@ class SC2MatchRunner extends EventEmitter {
     if (this._endedEmitted) throw new Error('Launch was cancelled');
 
     this.nativeObserver = native?.role === 'observer';
+    const env = this._prepareSettings();
     this._applyHotkeys();
     if (this.nativeObserver) this._applyObserverInterface(observerInterfaceName, observerInterfacePath);
     const args = this._launchArgs(wsPort);
@@ -189,6 +207,7 @@ class SC2MatchRunner extends EventEmitter {
 
     this.proc = spawn(exePath, args, {
       cwd: supportDir,
+      env,
       stdio: 'ignore',
       detached: false,
     });

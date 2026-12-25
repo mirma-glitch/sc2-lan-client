@@ -960,7 +960,7 @@ function renderReplaysAndHistory() {
 
 function buildHotkeyOptionsHtml() {
   const list = state.env?.hotkeys || [];
-  return '<option value="">Hotkeys: SC2 Default</option>' +
+  return '<option value="">Hotkeys: As set in SC2</option>' +
     list
       .map((h) => `<option value="${escapeHtml(h.name)}">${escapeHtml(h.name)} [${escapeHtml(h.source)}]</option>`)
       .join('');
@@ -1329,10 +1329,20 @@ document.getElementById('btn-refresh-hotkeys').addEventListener('click', async (
   }
 });
 
+document.getElementById('btn-import-sc2-settings').addEventListener('click', async () => {
+  if (!window.confirm('Replace the StarCraft II settings used in LAN games with your current Battle.net ones? Hotkey files with the same name are replaced too. Your Battle.net settings do not change.')) return;
+  try {
+    const res = await api('/api/sc2-settings/import', {});
+    toast(`Battle.net settings imported (${res.hotkeys} hotkey profile(s))`);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
 document.getElementById('room-hotkey-select').addEventListener('change', async (e) => {
   try {
     await api('/api/config', { hotkeyProfile: e.target.value });
-    toast(e.target.value ? `Hotkey profile set to ${e.target.value}` : 'Using SC2 default hotkeys');
+    toast(e.target.value ? `Hotkey profile set to ${e.target.value}` : 'Using the hotkeys set in SC2');
   } catch (err) {
     toast(err.message, 'error');
   }

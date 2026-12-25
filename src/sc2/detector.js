@@ -577,7 +577,8 @@ function getHotkeysDir(projectRoot) {
   return dir;
 }
 
-function listHotkeys(projectRoot) {
+/** `gameDocsDir`: the StarCraft II folder of the app's own SC2 profile, if it has one. */
+function listHotkeys(projectRoot, gameDocsDir = null) {
   const results = [];
   const seen = new Set();
 
@@ -600,9 +601,9 @@ function listHotkeys(projectRoot) {
     }
   }
 
-  // 2. Existing profiles in Documents\StarCraft II
-  const docsDir = detectSC2DocsDir();
-  if (docsDir) {
+  // 2. The app's own SC2 profile (edited inside its SC2), then Documents\StarCraft II
+  for (const docsDir of [gameDocsDir, detectSC2DocsDir()].filter(Boolean)) {
+    const source = docsDir === gameDocsDir ? 'SC2 LAN' : 'SC2 Docs';
     const scanDirs = [path.join(docsDir, 'Hotkeys')];
     const accountsDir = path.join(docsDir, 'Accounts');
     if (fs.existsSync(accountsDir)) {
@@ -624,7 +625,7 @@ function listHotkeys(projectRoot) {
           const key = profileName.toLowerCase();
           if (!seen.has(key)) {
             seen.add(key);
-            results.push({ name: profileName, fileName: name, fullPath, source: 'SC2 Docs' });
+            results.push({ name: profileName, fileName: name, fullPath, source });
           }
         }
       } catch {
@@ -637,19 +638,19 @@ function listHotkeys(projectRoot) {
   return results;
 }
 
-function applyHotkeyProfile(profileName, projectRoot) {
+function applyHotkeyProfile(profileName, projectRoot, gameDocsDir = null) {
   if (!profileName) return false;
-  const profiles = listHotkeys(projectRoot);
+  const profiles = listHotkeys(projectRoot, gameDocsDir);
   const chosen = profiles.find((p) => p.name.toLowerCase() === profileName.toLowerCase());
   if (!chosen || !fs.existsSync(chosen.fullPath)) return false;
 
-  const docsDir = detectSC2DocsDir();
+  const docsDir = gameDocsDir || detectSC2DocsDir();
   if (!docsDir) return false;
 
   const fileContent = fs.readFileSync(chosen.fullPath);
   const targetFileName = `${chosen.name}.SC2Hotkeys`;
 
-  // Sync the .SC2Hotkeys file into Documents\StarCraft II\Hotkeys and all Accounts\*\Hotkeys
+  // Sync the .SC2Hotkeys file into <StarCraft II>\Hotkeys and all Accounts\*\Hotkeys
   const targetDirs = [path.join(docsDir, 'Hotkeys')];
   const accountsDir = path.join(docsDir, 'Accounts');
   if (fs.existsSync(accountsDir)) {
@@ -669,6 +670,8 @@ function applyHotkeyProfile(profileName, projectRoot) {
     try {
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       const dest = path.join(dir, targetFileName);
+      // Hotkeys that the player changed later, inside the app's SC2, stay.
+      if (gameDocsDir && fs.existsSync(dest) && fs.statSync(dest).mtimeMs >= fs.statSync(chosen.fullPath).mtimeMs) continue;
       if (path.resolve(dest).toLowerCase() !== path.resolve(chosen.fullPath).toLowerCase()) {
         fs.writeFileSync(dest, fileContent);
       }
@@ -683,8 +686,8 @@ function applyHotkeyProfile(profileName, projectRoot) {
   if (fs.existsSync(varsPath)) {
     varsText = fs.readFileSync(varsPath, 'utf8');
   }
-  if (/^hotkeyprofile=.*$/m.test(varsText)) {
-    varsText = varsText.replace(/^hotkeyprofile=.*$/m, `hotkeyprofile=${chosen.name}`);
+  if (/^hotkeyprofile=.*$/mi.test(varsText)) {
+    varsText = varsText.replace(/^hotkeyprofile=.*$/mi, `hotkeyprofile=${chosen.name}`);
   } else {
     varsText = varsText.trimEnd() + `\r\nhotkeyprofile=${chosen.name}\r\n`;
   }
@@ -747,13 +750,13 @@ function listObserverInterfaces(projectRoot, sc2Root) {
 }
 
 /**
- * Applies an Observer/Caster .SC2Interface mod to Documents\StarCraft II\Interfaces\
+ * Applies an Observer/Caster .SC2Interface mod to Interfaces\ in `gameDocsDir` (default: Documents\StarCraft II)
  * and sets observerinterface=<Name> in Variables.txt.
  * Should ONLY be called for Observer/Caster/Referee launches (never Player 1/2).
  * `sourcePath`: the exact file to use, because other local files can have the same name.
  */
-function applyObserverInterface(interfaceName, projectRoot, sourcePath = '') {
-  const docsDir = detectSC2DocsDir();
+function applyObserverInterface(interfaceName, projectRoot, sourcePath = '', gameDocsDir = null) {
+  const docsDir = gameDocsDir || detectSC2DocsDir();
   if (!docsDir) return false;
 
   const targetName = sourcePath

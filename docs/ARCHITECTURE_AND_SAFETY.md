@@ -49,6 +49,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/sc2/helperRunner.js](../src/sc2/helperRunner.js) | Runs one helper subcommand: JSON lines, timeout, abort |
 | [src/sc2/helper/](../src/sc2/helper/main.py) | Python `ctypes` helper; `profiles.json` holds the SHA-256 and all addresses |
 | [src/sc2/detector.js](../src/sc2/detector.js) | Finds SC2, maps, hotkeys, observer interfaces and network adapters |
+| [src/sc2/settingsProfile.js](../src/sc2/settingsProfile.js) | The app's own SC2 settings folder; copies the Battle.net settings into it |
 | [src/sc2/sc2Client.js](../src/sc2/sc2Client.js), [src/proto/sc2proto.js](../src/proto/sc2proto.js) | API WebSocket client and protobuf codec |
 | [src/store/config.js](../src/store/config.js) | Settings, history, default relay URL |
 | [cloudflare-relay/src/index.js](../cloudflare-relay/src/index.js) | Relay Worker with Durable Objects; deployed separately |
@@ -77,6 +78,16 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
 
 If either PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on both. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
+
+### SC2 settings
+
+SC2 finds its settings in `<Documents>\StarCraft II`, and Windows stores `<Documents>` as `%USERPROFILE%\Documents`. The launcher gives SC2 its own `USERPROFILE`, `data/sc2-profile`, so LAN games and Battle.net keep separate settings. SC2's own screenshots, autosaved replays and logs of LAN games go there too.
+
+- **First launch** (no `Variables.txt` there yet): graphics from the root `Variables.txt`, then sound, gameplay and the hotkey profile from the account whose settings changed last, merged into one file, because SC2 without a login reads only that one. All `.SC2Hotkeys` files are copied. The account's e-mail address (`LastAccountName`) is left out.
+- **Later launches** keep everything. **Settings > Re-import from Battle.net** (`POST /api/sc2-settings/import`) replaces it, but not while SC2 runs, because SC2 writes its settings on exit.
+- The app's own choices still apply at every launch: display mode and window size (command line), hotkey profile and observer mod (`Variables.txt`). A hotkey file edited inside SC2 is replaced only by a newer one from `hotkeys/`.
+- Battle.net's settings are only read. Nothing here can stop a launch.
+- If Documents has a fixed path instead, SC2 uses the normal folder and nothing is imported.
 
 ### Maps and observer mods
 

@@ -5,6 +5,9 @@ data/guest-unlock.log
 data/server.log
 data/server.prev.log
 
+# The app's own SC2 settings, copied from Battle.net
+data/sc2-profile/
+
 # Profile of the app's own browser window (one per port)
 data/browser-profile*/
 replays/*.SC2Replay
