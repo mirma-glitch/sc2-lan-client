@@ -132,7 +132,94 @@ test('closing the app window while idle quits the server', async (t) => {
   assert.ok(log.indexOf('discovery.stop') < log.indexOf('exit 0'));
 });
 
-test('closing the app window keeps the server during a lobby or match, or when the window is back', async (t) => {
+test('closing the app window in a waiting lobby unlists or leaves it and quits the server', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const host = await startDaemon(t);
+  host.daemon.role = 'host';
+  host.daemon.lobbyHost = { id: 'L1', lanOnly: false, status: 'waiting', close: () => host.log.push('lobby.close') };
+  await host.daemon._onAppWindowClosed(1);
+  assert.equal(await host.exited, 0);
+  for (const entry of ['lobby.close', 'directory.unlisted L1', 'globalRelay.unlisted L1']) {
+    assert.ok(host.log.includes(entry) && host.log.indexOf(entry) < host.log.indexOf('exit 0'), entry);
+  }
+
+  // A spectator who is not watching has no match on this PC, whatever the lobby's status.
+  const guest = await startDaemon(t);
+  const closedWith = [];
+  Object.assign(guest.daemon, {
+    role: 'guest', guestLobbyState: { status: 'in_game', slots: [] }, guestWs: { isRelay: true, close: (...args) => closedWith.push(args) },
+  });
+  await guest.daemon._onAppWindowClosed(1);
+  assert.equal(await guest.exited, 0);
+  assert.deepEqual(closedWith, [[]], 'closed once, as a deliberate leave');
+});
+
+test('closing the app window during a launch or match: the server quits only once it is over', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { daemon, log, exited } = await startDaemon(t);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+  daemon.role = 'host';
+  daemon.lobbyHost = { id: 'L1', lanOnly: true, status: 'launching', close: () => log.push('lobby.close') };
+  daemon._onAppWindowClosed(1, 5);
+  await settle();
+  daemon.matchRunner = { running: true, stop: async () => log.push('sc2.stop') };
+  daemon.lobbyHost.status = 'in_game';
+  await settle();
+  assert.equal(daemon._shutdownPromise, null);
+  assert.deepEqual(log, []);
+  daemon.matchRunner = null;
+  daemon.lobbyHost.status = 'waiting';
+  assert.equal(await exited, 0);
+  assert.ok(log.includes('lobby.close') && !log.includes('sc2.stop'));
+});
+
+test('closing the app window during a match and opening it again keeps the server and the lobby', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { daemon, log } = await startDaemon(t);
+  Object.assign(daemon, { role: 'guest', guestLobbyState: { status: 'in_game', slots: [] }, _guestTurn: { launchId: 1 } });
+  const watching = daemon._onAppWindowClosed(1, 5);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  daemon.appWindow.open = true;
+  await watching;
+  daemon.guestLobbyState.status = 'waiting';
+  assert.equal(daemon._shutdownPromise, null);
+  assert.equal(daemon.role, 'guest');
+  assert.deepEqual(log, []);
+});
+
+test('window closed: a page that reloads keeps the server; the wait starts when the last one is gone', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { daemon, exited } = await startDaemon(t);
+  daemon.uiWs.attach(daemon.httpServer, '/ws');
+  const { port } = daemon.httpServer.address();
+  const clients = async (n) => { while (daemon.uiWs.clients.size !== n) await new Promise((resolve) => setTimeout(resolve, 2)); };
+  const open = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await clients(1);
+    return ws;
+  };
+  const graceMs = 400;
+  daemon.role = 'guest';
+  daemon.guestLobbyState = { status: 'waiting', slots: [] };
+  let page = await open();
+  daemon._onAppWindowClosed(graceMs, 10);
+  await new Promise((resolve) => setTimeout(resolve, graceMs + 100));
+  assert.equal(daemon._shutdownPromise, null, 'a page is open');
+  page.close(); // F5
+  await clients(0);
+  page = await open();
+  await new Promise((resolve) => setTimeout(resolve, graceMs + 100));
+  assert.equal(daemon._shutdownPromise, null, 'it came back');
+  assert.equal(daemon.role, 'guest');
+  page.close();
+  await clients(0);
+  const goneAt = performance.now();
+  assert.equal(await exited, 0);
+  assert.ok(performance.now() - goneAt >= graceMs - 50);
+  assert.equal(daemon.role, null);
+});
+
+test('closing the app window keeps the server when the window is back', async (t) => {
   const { daemon, log } = await startDaemon(t);
   const stays = async (why) => {
     await daemon._onAppWindowClosed(1);
@@ -140,11 +227,6 @@ test('closing the app window keeps the server during a lobby or match, or when t
     assert.equal(log.some((l) => l.startsWith('exit')), false, why);
   };
   daemon.role = 'guest';
-  await stays('lobby');
-  daemon.role = null;
-  daemon.matchRunner = {};
-  await stays('match');
-  daemon.matchRunner = null;
   daemon.appWindow.open = true;
   await stays('the launcher announced a new window');
   daemon.appWindow.open = false;

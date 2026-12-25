@@ -53,8 +53,9 @@ const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const UI_PORT = parseInt(process.env.SC2LAN_PORT || '7777', 10);
 
 const RUNNER_STOP_LIMIT_MS = 6000; // on quitting: then SC2 is ended by force
-const WINDOW_CLOSED_GRACE_MS = 1500; // the launcher may be opening the next window already
-const NETWORK_CLEANUP_LIMIT_MS = 4000;
+const UI_GONE_GRACE_MS = 2500; // a reload (F5) reconnects sooner; the launcher may be opening the next window
+const UI_GONE_POLL_MS = 250;
+const NETWORK_CLEANUP_LIMIT_MS = 1500; // closing the app must not wait for a slow relay or router
 const GOODBYE_MS = 250; // lets 'lobby_closed' and the UDP goodbye leave this PC before the process ends
 
 const MIME = {
@@ -1323,9 +1324,12 @@ class LocalAppDaemon {
     return destPath;
   }
 
-  /** Leaves at once. The returned promise never rejects; it settles when lists and router are cleaned up too. */
-  /** `keepWatching`: the lobby is gone, but a live view here still plays what it has received. */
-  _leaveLobby({ keepWatching = false } = {}) {
+  /**
+   * Leaves at once. The returned promise never rejects; it settles when lists and router are cleaned up too.
+   * `keepWatching`: the lobby is gone, but a live view here still plays what it has received.
+   * `dropped`: a relayed host sees a lost connection, not a guest who left.
+   */
+  _leaveLobby({ keepWatching = false, dropped = false } = {}) {
     const cleanup = [];
     if (keepWatching) this.liveViewer.disconnected();
     else this.liveViewer.close();
@@ -1341,7 +1345,7 @@ class LocalAppDaemon {
     }
     if (this.role === 'host' && this.lobbyHost) {
       cleanup.push(...this._stopAdvertisingLobby(this.lobbyHost));
-      this.lobbyHost.close();
+      cleanup.push(this.lobbyHost.close());
       this.lobbyHost = null;
     }
     if (this.upnpState) {
@@ -1354,7 +1358,9 @@ class LocalAppDaemon {
     this.portMapper = null;
     this._setConnectionPath(null);
     if (this.guestWs) {
-      try { this.guestWs.close(); } catch { /* ignore */ }
+      try {
+        cleanup.push(dropped && this.guestWs.isRelay ? this.guestWs.close(false) : this.guestWs.close());
+      } catch { /* ignore */ }
       this.guestWs = null;
     }
     this.role = null;
@@ -1946,14 +1952,7 @@ class LocalAppDaemon {
         this.matchRunner = null;
         if (this.liveViewer.active) this.liveViewer.leave();
       }
-      const inLobby = Boolean(this.role);
-      const left = this._leaveLobby();
-      if (inLobby) {
-        await Promise.all([
-          settleWithin(left, NETWORK_CLEANUP_LIMIT_MS),
-          new Promise((resolve) => setTimeout(resolve, GOODBYE_MS)),
-        ]);
-      }
+      await this._leaveLobbyForExit();
     } catch (err) {
       console.error('[SC2 LAN Client] Shutdown cleanup failed:', err); // the app must still quit
     }
@@ -1961,17 +1960,63 @@ class LocalAppDaemon {
     await this.appWindow.close();
   }
 
-  /** The user closed the app window. When idle the server goes too; a lobby or match keeps it alive. */
-  async _onAppWindowClosed(graceMs = WINDOW_CLOSED_GRACE_MS) {
-    const active = () => Boolean(this.role || this.matchRunner);
-    await new Promise((resolve) => setTimeout(resolve, graceMs));
-    if (this._shutdownPromise || this.appWindow.open) return;
-    if (active()) {
-      console.log('[SC2 LAN Client] App window closed during a lobby or match: the server keeps running.');
-      return;
+  /** Leaves or closes the lobby, and gives the goodbye and the unlisting a short time to go out. */
+  async _leaveLobbyForExit() {
+    const inLobby = Boolean(this.role);
+    const left = this._leaveLobby();
+    if (!inLobby) return;
+    await Promise.all([
+      settleWithin(left, NETWORK_CLEANUP_LIMIT_MS),
+      new Promise((resolve) => setTimeout(resolve, GOODBYE_MS)),
+    ]);
+  }
+
+  /**
+   * Ctrl+C, SIGTERM, or the console window was closed; Windows then ends the process after a few
+   * seconds, so this does not wait for the app window. While SC2 runs here the process ends at once,
+   * and a relayed host sees a lost connection, as after a crash: nobody chose to leave the lobby.
+   */
+  exitOnSignal(signal) {
+    if (this._shutdownPromise) return this._shutdownPromise; // Quit App, or a second Ctrl+C
+    console.log(`[SC2 LAN Client] ${signal}: shutting down...`);
+    const dropped = this._playingHere();
+    this._shutdownPromise = (async () => {
+      try {
+        if (!dropped) await this._leaveLobbyForExit();
+        this._broadcastUi({ type: 'server_stopped' });
+        this.stop({ dropped });
+      } catch (err) {
+        console.error('[SC2 LAN Client] Shutdown cleanup failed:', err); // the app must still quit
+      }
+      this._exitProcess(0);
+    })();
+    return this._shutdownPromise;
+  }
+
+  /** SC2 runs on this PC, or is about to: this PC is taking part in a launch. */
+  _inMatchHere() {
+    if (this._playingHere()) return true;
+    if (this.role === 'host') return matchRunning(this.lobbyHost);
+    return Boolean(this._guestTurn) && matchRunning(this.guestLobbyState);
+  }
+
+  /**
+   * The user closed the app window: leaves the lobby and stops the server, once no match runs here and
+   * no page has been connected for `graceMs`. So a page that reloads, or the UI in another tab, keeps it.
+   */
+  async _onAppWindowClosed(graceMs = UI_GONE_GRACE_MS, pollMs = Math.min(graceMs, UI_GONE_POLL_MS)) {
+    if (this._inMatchHere()) console.log('[SC2 LAN Client] App window closed during a match: the server runs until it is over.');
+    const mayStop = () => !this.uiWs.clients.size && !this._inMatchHere();
+    let uiSeenAt = performance.now();
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      if (this._shutdownPromise || this.appWindow.open) return; // the launcher opened the next window
+      if (this.uiWs.clients.size) uiSeenAt = performance.now();
+      if (!mayStop() || performance.now() - uiSeenAt < graceMs) continue;
+      if (await this.appWindow.refresh() || this._shutdownPromise) return;
+      if (mayStop()) break; // the search for the window takes a moment
     }
-    if (await this.appWindow.refresh() || active() || this._shutdownPromise) return;
-    console.log('[SC2 LAN Client] App window closed while idle.');
+    console.log('[SC2 LAN Client] App window closed and no match running.');
     await this.shutdown();
     this.stop();
     this._exitProcess(0);
@@ -1993,8 +2038,8 @@ class LocalAppDaemon {
     if (res.destroyed) exit(); // the app window has closed already
   }
 
-  stop() {
-    this._leaveLobby();
+  stop({ dropped = false } = {}) {
+    this._leaveLobby({ dropped });
     this.discovery.stop();
     this.directory.stop();
     this.globalRelay.stop();
@@ -2015,10 +2060,10 @@ if (require.main === module) {
     process.exit(1);
   });
 
-  process.on('SIGINT', () => {
-    daemon.stop();
-    process.exit(0);
-  });
+  // SIGHUP: Windows closes the console window. SIGBREAK: Ctrl+Break.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
+    process.on(signal, () => daemon.exitOnSignal(signal));
+  }
 }
 
 module.exports = { LocalAppDaemon, isLocalUiRequest };

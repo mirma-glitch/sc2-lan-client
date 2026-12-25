@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const { LocalAppDaemon } = require('../src/server');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { GlobalRelay } = require('../src/net/globalRelay');
+const { RelayLobbyClient } = require('../src/net/relayLobby');
 
 // Nothing here reaches the network: a fake Worker answers every WebSocket and HTTP request, and the
 // tunnels never open a socket. Only the lobby host's own port is real.
@@ -425,6 +426,88 @@ test('leaving on purpose takes effect at once, also during a match', async (t) =
   await pass(t, 200);
   assert.equal(cara.role, null);
   assert.ok(cara.ui.some((m) => m.type === 'toast' && /Host closed the lobby/.test(m.message)));
+});
+
+/** As when Windows or the user stops the app's process. Fails unless it exits within `ms`. */
+async function signal(t, app, name, ms) {
+  let exits = 0;
+  app._exitProcess = () => { exits += 1; };
+  app.exitOnSignal(name);
+  app.exitOnSignal(name); // an impatient second Ctrl+C
+  await pass(t, ms);
+  assert.equal(exits, 1);
+}
+const goodbyes = (worker) => worker.messages.filter((m) => m.type === 'bye');
+
+test('signal without a match: a guest leaves with left: true, also after an earlier match', async (t) => {
+  const s = await setup(t);
+  const { worker, bob, cara, lobby } = s;
+  const { clientId } = cara.guestWs;
+  await signal(t, cara, 'SIGTERM', 300);
+  assert.deepEqual(goodbyes(worker), [{ from: clientId, to: 'host', type: 'bye', left: true }]);
+  assert.equal(lobby.spectators.some((p) => p.name === 'Cara'), false);
+
+  await launch(t, s);
+  await finish(t, s);
+  const { guestPeerId } = bob;
+  await signal(t, bob, 'SIGINT', 300);
+  assert.equal(goodbyes(worker).at(-1).left, true);
+  assert.equal(lobby.peers.has(guestPeerId), false, 'not kept for 60 s as a lost connection');
+});
+
+test('signal without a match: a hosted lobby is taken off the lists and closed for its guests', async (t) => {
+  const { worker, alice, bob, lobby } = await setup(t);
+  assert.ok(worker.listed.has(lobby.id));
+  await signal(t, alice, 'SIGHUP', 300);
+  assert.equal(worker.listed.has(lobby.id), false);
+  assert.ok(worker.requests.includes(`POST ${DIRECTORY}/api/lobbies/remove`));
+  assert.equal(bob.role, null);
+  assert.ok(bob.ui.some((m) => m.type === 'toast' && /Host closed the lobby/.test(m.message)));
+});
+
+test('signal without a match: a relay that does not answer cannot hold up the exit', async (t) => {
+  const { alice } = await setup(t);
+  t.mock.method(globalThis, 'fetch', () => new Promise(() => {}));
+  await signal(t, alice, 'SIGINT', 2000);
+});
+
+test('signal during a match: no left: true; the host keeps the guest as after a lost connection', async (t) => {
+  const s = await setup(t);
+  const { worker, bob, cara, lobby } = s;
+  await launch(t, s);
+  const { guestPeerId } = bob;
+  const viewer = cara.guestPeerId;
+  cara.liveViewer.session = { id: 1, feed: { stop() {} }, runner: { abortLaunch: async () => {} } }; // Cara's SC2 is watching
+  await signal(t, bob, 'SIGINT', 200);
+  await signal(t, cara, 'SIGTERM', 200);
+  assert.deepEqual(goodbyes(worker), []);
+  assert.equal(lobby.status, 'in_game');
+  for (const id of [guestPeerId, viewer]) assert.equal(lobby.peers.get(id).ws.dropped, true);
+  assert.equal(lobby._findPeerEntry(guestPeerId).entry.name, 'Bob');
+});
+
+test('signal on the lobby host during a match: exits at once, and no left: true', async (t) => {
+  const s = await setup(t);
+  const { worker, alice, lobby } = s;
+  await launch(t, s);
+  await signal(t, alice, 'SIGHUP', 100);
+  assert.deepEqual(goodbyes(worker).filter((m) => m.from === 'host'), []); // the guests' own goodbyes are real
+  assert.equal(worker.listed.has(lobby.id), false, 'off the list since the launch');
+});
+
+test('ntfy.sh fallback: leaving waits until the goodbye is delivered', async () => {
+  const sent = [];
+  let deliver;
+  const client = new RelayLobbyClient('L1', {
+    wsFactory: () => ({ readyState: 1, addEventListener() {}, close() {} }),
+    fetchImpl: (url, { body }) => { sent.push(JSON.parse(body)); return new Promise((resolve) => { deliver = () => resolve({ ok: true }); }); },
+  });
+  let done = false;
+  const closing = client.close().then(() => { done = true; });
+  await new Promise(setImmediate);
+  assert.deepEqual([sent.length, sent[0].left, done], [1, true, false]);
+  deliver();
+  await closing;
 });
 
 test('before the first launch a dropped guest still leaves at once', async (t) => {

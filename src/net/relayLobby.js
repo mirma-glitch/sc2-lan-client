@@ -145,9 +145,9 @@ class RelayPeerSocket extends EventEmitter {
   _flush() {
     clearTimeout(this._flushTimer);
     this._flushTimer = null;
-    if (this.closed || this.dropped || !this._outQueue.length) return;
+    if (this.closed || this.dropped || !this._outQueue.length) return undefined;
     const batch = this._outQueue.splice(0, this._outQueue.length);
-    this.relayHost._sendToClient(this.clientId, batch);
+    return this.relayHost._sendToClient(this.clientId, batch);
   }
 
   _drop() {
@@ -330,13 +330,14 @@ class RelayLobbyHost extends EventEmitter {
     ws.addEventListener('error', () => {});
   }
 
+  /** @returns {Promise|undefined} ntfy.sh only: settles once the message is delivered */
   _sendEnvelope(envelope) {
-    if (this.stopped) return;
+    if (this.stopped) return undefined;
     if (this.isCloudflare) {
       if (this.ws && this.ws.readyState === 1) {
         try {
           this.ws.send(JSON.stringify(envelope));
-          return;
+          return undefined;
         } catch {
           // queue below
         }
@@ -344,13 +345,13 @@ class RelayLobbyHost extends EventEmitter {
       if (this._pendingSends.length < 100) {
         this._pendingSends.push(envelope);
       }
-      return;
+      return undefined;
     }
-    publishRoomMessage(this.topic, envelope, this._fetch);
+    return publishRoomMessage(this.topic, envelope, this._fetch);
   }
 
   _sendToClient(clientId, batch) {
-    this._sendEnvelope({
+    return this._sendEnvelope({
       from: 'host',
       to: clientId,
       batch,
@@ -375,8 +376,9 @@ class RelayLobbyHost extends EventEmitter {
     }
   }
 
+  /** @returns {Promise} settles once the last messages are delivered, as far as this side can tell */
   close() {
-    for (const peer of this.peers.values()) peer._flush(); // 'lobby_closed' is still waiting there
+    const sent = [...this.peers.values()].map((peer) => peer._flush()); // 'lobby_closed' is still waiting there
     this.stopped = true;
     this._turn.cancel();
     this._pendingSends = [];
@@ -396,6 +398,7 @@ class RelayLobbyHost extends EventEmitter {
       try { this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
     }
+    return Promise.allSettled(sent);
   }
 }
 
@@ -574,9 +577,9 @@ class RelayLobbyClient {
       if (this.ws && this.ws.readyState === 1) {
         try { this.ws.send(JSON.stringify(envelope)); } catch { /* ignore */ }
       }
-      return;
+      return undefined;
     }
-    publishRoomMessage(this.topic, envelope, this._fetch);
+    return publishRoomMessage(this.topic, envelope, this._fetch);
   }
 
   _flush() {
@@ -592,15 +595,20 @@ class RelayLobbyClient {
     });
   }
 
+  /**
+   * `notifyHost`: false makes it look like a lost connection, without `left: true`.
+   * @returns {Promise} settles once the goodbye is delivered, as far as this side can tell
+   */
   close(notifyHost = true) {
-    if (this.closed) return;
+    if (this.closed) return Promise.resolve();
+    let sent;
     this._flush();
     this.closed = true;
     this.readyState = 3;
     this._turn.cancel();
     clearTimeout(this._reconnectTimer);
     if (notifyHost) {
-      this._sendEnvelope({
+      sent = this._sendEnvelope({
         from: this.clientId,
         to: 'host',
         type: 'bye',
@@ -612,6 +620,7 @@ class RelayLobbyClient {
       this.ws = null;
     }
     this._emit('close', {});
+    return Promise.resolve(sent);
   }
 }
 

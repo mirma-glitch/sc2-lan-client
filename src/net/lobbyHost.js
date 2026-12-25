@@ -1959,6 +1959,7 @@ class LobbyHost extends EventEmitter {
     this.emit('state', state);
   }
 
+  /** @returns {Promise} settles once the relayed guests have been told */
   close() {
     this.turn?.cancel('Host closed the lobby');
     for (const peer of this.peers.values()) clearTimeout(peer.silenceTimer);
@@ -1968,12 +1969,13 @@ class LobbyHost extends EventEmitter {
     this.stopTunnels();
     this.wsServer.broadcast({ type: 'lobby_closed', message: 'Host closed the lobby.' });
     this.relayHost.broadcast({ type: 'lobby_closed', message: 'Host closed the lobby.' });
-    this.relayHost.close();
+    const told = this.relayHost.close();
     this.wsServer.closeAll();
     if (this.httpServer) {
       try { this.httpServer.close(); } catch { /* ignore */ }
       this.httpServer = null;
     }
+    return told;
   }
 }
 

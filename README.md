@@ -31,7 +31,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
    - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and live view work only on build `Base98745` (`5.0.17.98745`).
    - **Node.js 22 or later** (`node -v`).
    - At least one `.SC2Map` file for the **Host**. In a **Global** lobby, the Guest and the spectators need the same file ([Adding maps](#adding-maps)).
-2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it. If you close the window during a lobby or match, the server keeps running; start the `.bat` again to get the window back.
+2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it and leaves your lobby (a lobby you host closes for everyone). Reloading the page (F5) does not. If you close the window during a match, the server keeps running until the match is over, then leaves the lobby and stops; start the `.bat` again before that to get the window back.
    - The window is Edge (or Chrome) with its own profile in `data/browser-profile/`, separate from your normal browser. In a normal browser tab only **Quit App** stops the server.
    - The server log is `data/server.log`; the previous run's is `data/server.prev.log`.
    - To see the log live in a terminal, run the line below. `npm start` also works; then open `http://127.0.0.1:7777` yourself.
