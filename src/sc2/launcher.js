@@ -124,7 +124,7 @@ class SC2MatchRunner extends EventEmitter {
       const detail = {
         imported: 'Copied your Battle.net StarCraft II settings for LAN games.',
         not_found: 'No Battle.net StarCraft II settings found; SC2 starts with its defaults.',
-        unavailable: 'SC2 uses its normal settings folder: this PC does not allow a separate one.',
+        unavailable: `SC2 uses its normal settings folder, so hotkeys and observer mods chosen in the app do not apply. Reason: ${profile.fallbackReason}`,
         failed: 'Could not copy your Battle.net StarCraft II settings. Try the import in Settings.',
       }[profile.status];
       this.emit('status', { phase: 'preparing', message: profile.error ? `${detail} (${profile.error})` : detail });

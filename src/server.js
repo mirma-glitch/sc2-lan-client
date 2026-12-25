@@ -15,7 +15,7 @@ const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
-const { getProfile, importBattleNetSettings } = require('./sc2/settingsProfile');
+const { describeProfile, getProfile, importBattleNetSettings } = require('./sc2/settingsProfile');
 const { ConfigStore } = require('./store/config');
 const { buildDebugBundle } = require('./debugBundle');
 const { AppWindow, profileDirFor } = require('./appWindow');
@@ -34,7 +34,6 @@ const {
   listReplays,
   getHotkeysDir,
   listHotkeys,
-  detectSC2DocsDir,
   getInterfacesDir,
   listObserverInterfaces,
   listObserverInterfaceFiles,
@@ -248,7 +247,7 @@ class LocalAppDaemon {
     const interfaces = getLocalNetworkInterfaces();
     const replays = listReplays(PROJECT_ROOT);
     const hotkeysDir = getHotkeysDir(PROJECT_ROOT);
-    const hotkeys = listHotkeys(PROJECT_ROOT, getProfile(PROJECT_ROOT)?.docsDir);
+    const hotkeys = listHotkeys(PROJECT_ROOT, getProfile(PROJECT_ROOT).docsDir);
     const interfacesDir = getInterfacesDir(PROJECT_ROOT);
     const observerInterfaces = listObserverInterfaces(PROJECT_ROOT, sc2Root);
     const history = this.configStore.getHistory();
@@ -277,6 +276,7 @@ class LocalAppDaemon {
         replays,
         hotkeysDir,
         hotkeys,
+        sc2Settings: describeProfile(PROJECT_ROOT),
         history,
         guestHelperStatus: this.guestHelperStatus,
       },
@@ -368,6 +368,7 @@ class LocalAppDaemon {
       sc2 = `Base${build} (${exePath})`;
     } catch { /* not installed */ }
     const helper = this.guestHelperStatus;
+    const settings = describeProfile(PROJECT_ROOT);
     const tunnels = this.lobbyHost ? [...this.lobbyHost.tunnels.values()] : [this.guestTunnel].filter(Boolean);
     const viewers = this.lobbyHost ? [...this.lobbyHost._viewerPaths.values()] : [this.liveViewer.path].filter(Boolean);
     const now = [
@@ -382,6 +383,9 @@ class LocalAppDaemon {
         ['App version', APP_VERSION],
         ['Node.js / Windows', `${process.version} / ${os.release()}`],
         ['SC2 build', sc2],
+        ['SC2 settings folder', settings.fallbackReason
+          ? `normal one, fallbackReason=${settings.fallbackReason}${settings.error ? ` (${settings.error})` : ''}`
+          : 'separate (data/sc2-profile)'],
         ['Smart App Control', helper.sacState],
         ['Memory helper', `${helper.helperState}${helper.error ? ` (${helper.error})` : ''}`],
         ['Role', `${this.role || 'not in a lobby'}${lobbyLink}`],
@@ -562,7 +566,7 @@ class LocalAppDaemon {
 
       if (req.method === 'POST' && pathname === '/api/hotkeys/refresh') {
         this._broadcastUi(this._getFullSnapshot());
-        return this._sendJson(res, 200, { ok: true, hotkeys: listHotkeys(PROJECT_ROOT, getProfile(PROJECT_ROOT)?.docsDir) });
+        return this._sendJson(res, 200, { ok: true, hotkeys: listHotkeys(PROJECT_ROOT, getProfile(PROJECT_ROOT).docsDir) });
       }
 
       if (req.method === 'POST' && pathname === '/api/sc2-settings/import') {
@@ -577,7 +581,10 @@ class LocalAppDaemon {
         }
         if (result.status === 'not_found') return this._sendJson(res, 404, { error: 'No Battle.net StarCraft II settings found on this PC.' });
         if (result.status === 'unavailable') {
-          return this._sendJson(res, 409, { error: 'Your Documents folder was moved, so LAN games already use the normal StarCraft II settings folder.' });
+          return this._sendJson(res, 409, {
+            fallbackReason: result.fallbackReason,
+            error: `Nothing imported: LAN games already use the normal StarCraft II settings folder (${result.fallbackReason}).`,
+          });
         }
         this._broadcastUi(this._getFullSnapshot());
         return this._sendJson(res, 200, { ok: true, hotkeys: result.hotkeys });
@@ -1343,10 +1350,7 @@ class LocalAppDaemon {
 
     // 2. LAN lobby: download it from the host, directly
     if (!this.guestRemoteBaseUrl || this.guestWs?.isRelay) return null;
-    const docsDir = detectSC2DocsDir();
-    const targetDir = docsDir ? path.join(docsDir, 'Interfaces') : getInterfacesDir(PROJECT_ROOT);
-    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
-    const destPath = path.join(targetDir, safeFileName);
+    const destPath = path.join(getInterfacesDir(PROJECT_ROOT), safeFileName);
 
     const resp = await fetch(`${this.guestRemoteBaseUrl}/interface`);
     if (!resp.ok) return null;

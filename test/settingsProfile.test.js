@@ -6,10 +6,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const detector = require('../src/sc2/detector');
-const { getProfile, importBattleNetSettings, prepareProfile } = require('../src/sc2/settingsProfile');
+const { describeProfile, getProfile, importBattleNetSettings, prepareProfile, queryDocumentsSetting } = require('../src/sc2/settingsProfile');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
 
-const DOCUMENTS = '%USERPROFILE%\\Documents';
+const DOCUMENTS = { path: '%USERPROFILE%\\Documents' };
+const FIXED = { path: 'D:\\Documents' };
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2-profile-'));
@@ -100,17 +101,12 @@ test('an unreadable source does not block the launch', (t) => {
   assert.ok(result.error);
 });
 
-test('Documents elsewhere: below the user profile it works, a fixed path keeps the normal folder', (t) => {
+test('Documents elsewhere below the user profile works too', (t) => {
   const s = setup(t);
   write(path.join(s.home, 'OneDrive', 'Dokumente', 'StarCraft II', 'Variables.txt'), 'width=1111\r\n');
-  const moved = prepareProfile(s.project, '%USERPROFILE%\\OneDrive\\Dokumente');
+  const moved = prepareProfile(s.project, { path: '%USERPROFILE%\\OneDrive\\Dokumente' });
   assert.equal(moved.docsDir, path.join(moved.home, 'OneDrive', 'Dokumente', 'StarCraft II'));
   assert.equal(read(path.join(moved.docsDir, 'Variables.txt')), 'width=1111\r\n');
-
-  for (const setting of ['D:\\Documents', null]) {
-    const fixed = prepareProfile(s.project, setting);
-    assert.deepEqual([fixed.status, fixed.home, fixed.docsDir], ['unavailable', null, null]);
-  }
 });
 
 test('launcher: SC2 gets the profile, its LAN flags and the chosen hotkeys; Battle.net gets nothing', (t) => {
@@ -143,8 +139,73 @@ test('launcher: SC2 gets the profile, its LAN flags and the chosen hotkeys; Batt
   detector.applyObserverInterface('Obs', s.project, '', runner._gameDocsDir);
   assert.match(read(s.variables), /^observerinterface=Obs\r$/m);
   assert.deepEqual(contents(s.source), before);
+});
 
-  const normal = runner._prepareSettings(prepareProfile(s.project, 'D:\\Documents'));
-  assert.equal(normal, process.env);
-  assert.equal(runner._gameDocsDir, null);
+test('the reason is read from Windows: fixed path, no value, or a failed query', () => {
+  const key = '\r\nHKEY_CURRENT_USER\\Software\\...\\User Shell Folders\r\n';
+  const answer = (out) => queryDocumentsSetting(() => out);
+  assert.deepEqual(answer(`${key}    Personal    REG_EXPAND_SZ    %USERPROFILE%\\Documents\r\n`), DOCUMENTS);
+  assert.deepEqual(answer(`${key}    Personal    REG_SZ    D:\\My Documents\r\n`), { path: 'D:\\My Documents' });
+  for (const out of [`${key}    Desktop    REG_EXPAND_SZ    %USERPROFILE%\\Desktop\r\n`, `${key}    Personal    REG_SZ    \r\n    Desktop    REG_SZ    C:\\Desktop\r\n`]) {
+    assert.deepEqual(answer(out), { path: null, fallbackReason: 'missing' });
+  }
+  const fails = (props) => queryDocumentsSetting(() => { throw Object.assign(new Error('x'), props); });
+  assert.deepEqual(fails({ code: 'ETIMEDOUT' }), { path: null, fallbackReason: 'error', error: 'reg.exe: ETIMEDOUT' });
+  assert.deepEqual(fails({ status: 1 }), { path: null, fallbackReason: 'error', error: 'reg.exe: exit code 1' });
+});
+
+/** One launch up to the start of SC2, with everything the app would apply. */
+function launch(project, documents) {
+  const runner = new SC2MatchRunner({ sc2Root: 'x', projectRoot: project, config: { hotkeyProfile: 'Lan' } });
+  const messages = [];
+  runner.on('status', (s) => messages.push(s.message));
+  const env = runner._prepareSettings(prepareProfile(project, documents));
+  runner._applyHotkeys();
+  runner._applyObserverInterface('Obs', path.join(project, 'interfaces', 'Obs.SC2Interface'));
+  return { env, message: messages.join('\n') };
+}
+
+test('fallback: SC2 still starts, the reason is told, and Battle.net\'s folder is not touched', (t) => {
+  const cases = [
+    [FIXED, 'known-folder-override', null],
+    [{ path: null, fallbackReason: 'missing' }, 'missing', null],
+    [{ path: null, fallbackReason: 'error', error: 'reg.exe: ETIMEDOUT' }, 'error', 'reg.exe: ETIMEDOUT'],
+  ];
+  const s = setup(t);
+  // A fixed path that is the real folder: the most common case.
+  cases.push([{ path: path.join(s.home, 'Documents') }, 'known-folder-override', null]);
+  write(path.join(s.project, 'hotkeys', 'Lan.SC2Hotkeys'), 'lan');
+  write(path.join(s.project, 'interfaces', 'Obs.SC2Interface'), 'mod');
+  const before = contents(s.home);
+  const linked = t.mock.method(fs, 'symlinkSync');
+  const moved = t.mock.method(fs, 'renameSync');
+
+  for (const [documents, reason, error] of cases) {
+    const { env, message } = launch(s.project, documents);
+    assert.equal(env, process.env, 'SC2 starts with the normal environment');
+    assert.match(message, new RegExp(`Reason: ${reason}`));
+    assert.deepEqual(describeProfile(s.project, documents), { fallbackReason: reason, error });
+    const manual = importBattleNetSettings(s.project, documents);
+    assert.deepEqual([manual.status, manual.fallbackReason], ['unavailable', reason]);
+    assert.deepEqual(contents(s.home), before);
+  }
+  assert.equal(linked.mock.callCount() + moved.mock.callCount(), 0);
+  assert.equal(fs.existsSync(path.join(s.project, 'data')), false, 'no unused profile is left behind');
+});
+
+test('fallback: a profile folder that cannot be created is an error until a launch succeeds', (t) => {
+  const s = setup(t);
+  const before = contents(s.source);
+  write(path.join(s.project, 'data', 'sc2-profile'), 'a file is in the way');
+  const { env, message } = launch(s.project, DOCUMENTS);
+  assert.equal(env, process.env);
+  assert.match(message, /Reason: error \(.+\)/);
+  const told = describeProfile(s.project, DOCUMENTS);
+  assert.equal(told.fallbackReason, 'error');
+  assert.ok(told.error);
+
+  fs.rmSync(path.join(s.project, 'data', 'sc2-profile'));
+  assert.notEqual(launch(s.project, DOCUMENTS).env, process.env);
+  assert.deepEqual(describeProfile(s.project, DOCUMENTS), { fallbackReason: null, error: null });
+  assert.deepEqual(contents(s.source), before);
 });

@@ -638,50 +638,24 @@ function listHotkeys(projectRoot, gameDocsDir = null) {
   return results;
 }
 
-function applyHotkeyProfile(profileName, projectRoot, gameDocsDir = null) {
-  if (!profileName) return false;
+/** Writes only to `gameDocsDir`, the app's own SC2 profile. Without one it does nothing. */
+function applyHotkeyProfile(profileName, projectRoot, gameDocsDir) {
+  if (!profileName || !gameDocsDir) return false;
   const profiles = listHotkeys(projectRoot, gameDocsDir);
   const chosen = profiles.find((p) => p.name.toLowerCase() === profileName.toLowerCase());
   if (!chosen || !fs.existsSync(chosen.fullPath)) return false;
 
-  const docsDir = gameDocsDir || detectSC2DocsDir();
-  if (!docsDir) return false;
-
-  const fileContent = fs.readFileSync(chosen.fullPath);
-  const targetFileName = `${chosen.name}.SC2Hotkeys`;
-
-  // Sync the .SC2Hotkeys file into <StarCraft II>\Hotkeys and all Accounts\*\Hotkeys
-  const targetDirs = [path.join(docsDir, 'Hotkeys')];
-  const accountsDir = path.join(docsDir, 'Accounts');
-  if (fs.existsSync(accountsDir)) {
-    try {
-      for (const acc of fs.readdirSync(accountsDir)) {
-        const accPath = path.join(accountsDir, acc);
-        if (fs.statSync(accPath).isDirectory()) {
-          targetDirs.push(path.join(accPath, 'Hotkeys'));
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  for (const dir of targetDirs) {
-    try {
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const dest = path.join(dir, targetFileName);
-      // Hotkeys that the player changed later, inside the app's SC2, stay.
-      if (gameDocsDir && fs.existsSync(dest) && fs.statSync(dest).mtimeMs >= fs.statSync(chosen.fullPath).mtimeMs) continue;
-      if (path.resolve(dest).toLowerCase() !== path.resolve(chosen.fullPath).toLowerCase()) {
-        fs.writeFileSync(dest, fileContent);
-      }
-    } catch {
-      // ignore individual unwritable dirs
-    }
+  const hotkeysDir = path.join(gameDocsDir, 'Hotkeys');
+  fs.mkdirSync(hotkeysDir, { recursive: true });
+  const dest = path.join(hotkeysDir, `${chosen.name}.SC2Hotkeys`);
+  // Hotkeys that the player changed later, inside the app's SC2, stay.
+  const current = fs.statSync(dest, { throwIfNoEntry: false });
+  if (!current || current.mtimeMs < fs.statSync(chosen.fullPath).mtimeMs) {
+    fs.writeFileSync(dest, fs.readFileSync(chosen.fullPath));
   }
 
   // Update hotkeyprofile=<Name> in Variables.txt
-  const varsPath = path.join(docsDir, 'Variables.txt');
+  const varsPath = path.join(gameDocsDir, 'Variables.txt');
   let varsText = '';
   if (fs.existsSync(varsPath)) {
     varsText = fs.readFileSync(varsPath, 'utf8');
@@ -750,14 +724,13 @@ function listObserverInterfaces(projectRoot, sc2Root) {
 }
 
 /**
- * Applies an Observer/Caster .SC2Interface mod to Interfaces\ in `gameDocsDir` (default: Documents\StarCraft II)
+ * Applies an Observer/Caster .SC2Interface mod to Interfaces\ in `gameDocsDir`, the app's own SC2 profile (without one: nothing)
  * and sets observerinterface=<Name> in Variables.txt.
  * Should ONLY be called for Observer/Caster/Referee launches (never Player 1/2).
  * `sourcePath`: the exact file to use, because other local files can have the same name.
  */
-function applyObserverInterface(interfaceName, projectRoot, sourcePath = '', gameDocsDir = null) {
-  const docsDir = gameDocsDir || detectSC2DocsDir();
-  if (!docsDir) return false;
+function applyObserverInterface(interfaceName, projectRoot, sourcePath, gameDocsDir) {
+  if (!gameDocsDir) return false;
 
   const targetName = sourcePath
     ? path.basename(sourcePath).replace(/\.sc2interface$/i, '')
@@ -767,7 +740,7 @@ function applyObserverInterface(interfaceName, projectRoot, sourcePath = '', gam
       ? { fileName: path.basename(sourcePath), fullPath: sourcePath }
       : listObserverInterfaces(projectRoot).find((m) => m.name.toLowerCase() === targetName.toLowerCase());
     if (chosen && fs.existsSync(chosen.fullPath)) {
-      const destDir = path.join(docsDir, 'Interfaces');
+      const destDir = path.join(gameDocsDir, 'Interfaces');
       try {
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
         const destPath = path.join(destDir, chosen.fileName);
@@ -780,7 +753,7 @@ function applyObserverInterface(interfaceName, projectRoot, sourcePath = '', gam
     }
   }
 
-  const varsPath = path.join(docsDir, 'Variables.txt');
+  const varsPath = path.join(gameDocsDir, 'Variables.txt');
   let varsText = '';
   if (fs.existsSync(varsPath)) {
     varsText = fs.readFileSync(varsPath, 'utf8');

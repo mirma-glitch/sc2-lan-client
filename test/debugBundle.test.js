@@ -63,6 +63,7 @@ test('GET /api/debug-bundle: versions, SAC and connection; local page only, no n
   assert.ok(idle.body.content.includes(`App version: ${version}\n`));
   assert.match(idle.body.content, /Smart App Control: on\n/);
   assert.match(idle.body.content, /SC2 build: \S+/);
+  assert.match(idle.body.content, /SC2 settings folder: (separate|normal one, fallbackReason=(known-folder-override|missing|error))/);
   assert.match(idle.body.content, /Connection: not connected\nLast connection: none/);
   assert.match(idle.body.content, /--- data\/server\.log/);
   assert.match(idle.body.content, /--- data\/guest-unlock\.log/);

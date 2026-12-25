@@ -315,7 +315,7 @@ test('the observer mod is applied from the exact file', (t) => {
   const project = tempDir(t);
   write(path.join(project, 'interfaces', 'UnitTestObs.SC2Interface'), 'other');
   const exact = write(path.join(tempDir(t), 'Mine.SC2Interface'), 'the mod');
-  detector.applyObserverInterface('UnitTestObs', project, exact);
+  detector.applyObserverInterface('UnitTestObs', project, exact, docs);
   assert.equal(fs.readFileSync(path.join(docs, 'Interfaces', 'Mine.SC2Interface'), 'utf8'), 'the mod');
   assert.match(fs.readFileSync(path.join(docs, 'Variables.txt'), 'utf8'), /observerinterface=Mine/);
 });

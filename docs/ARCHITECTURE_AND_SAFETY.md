@@ -87,7 +87,13 @@ SC2 finds its settings in `<Documents>\StarCraft II`, and Windows stores `<Docum
 - **Later launches** keep everything. **Settings > Re-import from Battle.net** (`POST /api/sc2-settings/import`) replaces it, but not while SC2 runs, because SC2 writes its settings on exit.
 - The app's own choices still apply at every launch: display mode and window size (command line), hotkey profile and observer mod (`Variables.txt`). A hotkey file edited inside SC2 is replaced only by a newer one from `hotkeys/`.
 - Battle.net's settings are only read. Nothing here can stop a launch.
-- If Documents has a fixed path instead, SC2 uses the normal folder and nothing is imported.
+- **Fallback:** if SC2 cannot get its own folder, it starts with its normal one, which is Battle.net's. The app then writes nothing there and never links or moves it, so the hotkey profile and observer mod chosen in the app do not apply, and nothing is imported. SC2 itself still saves its settings there. `fallbackReason` is shown in Settings, at launch (also in `data/server.log`) and in the debug bundle:
+
+| `fallbackReason` | Meaning |
+|---|---|
+| `known-folder-override` | Documents has a fixed path (another drive, OneDrive backup, policy), so `USERPROFILE` does not move it |
+| `missing` | Windows has no path for Documents under `User Shell Folders` |
+| `error` | `reg.exe` failed, or `data/sc2-profile` could not be created; asked again at the next launch |
 
 ### Maps and observer mods
 

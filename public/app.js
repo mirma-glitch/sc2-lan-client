@@ -981,6 +981,17 @@ function renderSettings() {
   if (hkHint && state.env.hotkeysDir) {
     hkHint.textContent = `Copy any .SC2Hotkeys files into ${state.env.hotkeysDir} (or SC2 Documents) and click Refresh.`;
   }
+  const fallback = state.env.sc2Settings?.fallbackReason;
+  document.getElementById('btn-import-sc2-settings').disabled = Boolean(fallback);
+  const settingsHint = document.getElementById('sc2-settings-hint');
+  settingsHint.dataset.normal ??= settingsHint.textContent;
+  settingsHint.textContent = fallback
+    ? `${{
+      'known-folder-override': 'Windows keeps your Documents folder at a fixed path (for example OneDrive or another drive), so LAN games cannot have separate settings.',
+      missing: 'Windows has no path set for your Documents folder, so LAN games cannot have separate settings.',
+      error: `The separate settings folder for LAN games could not be set up${state.env.sc2Settings.error ? ` (${state.env.sc2Settings.error})` : ''}.`,
+    }[fallback]} They use your normal StarCraft II settings, and the hotkey profile above does not apply. Reason: ${fallback}`
+    : settingsHint.dataset.normal;
   document.getElementById('set-display-mode').value = String(state.config.displayMode ?? 2);
   document.getElementById('set-resolution').value = `${state.config.windowWidth || 1280}x${state.config.windowHeight || 720}`;
   document.getElementById('set-auto-replay').checked = state.config.autoSaveReplay !== false;

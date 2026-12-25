@@ -17,44 +17,71 @@ const { detectSC2DocsDir } = require('./detector');
 const USER_SHELL_FOLDERS = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders';
 const PRIVATE_VARIABLES = new Set(['lastaccountname']); // the account's e-mail address
 
-let documentsSettingCache = null;
+/**
+ * Why SC2 cannot get its own settings folder:
+ * - known-folder-override: Documents has a fixed path, so USERPROFILE does not move it
+ * - missing: Windows has no path for Documents at this place
+ * - error: the path could not be read, or the app's folder could not be created
+ * @typedef {'known-folder-override'|'missing'|'error'} FallbackReason
+ *
+ * Windows' unexpanded path of the Documents folder.
+ * @typedef {{ path: string|null, fallbackReason?: FallbackReason, error?: string }} DocumentsSetting
+ */
 
-/** Windows' unexpanded path of the Documents folder, or null. */
-function readDocumentsSetting() {
-  if (documentsSettingCache || process.platform !== 'win32') return documentsSettingCache;
+let documentsCache = null;
+let folderError = null; // why the app's own folder could not be created at the last launch
+
+/** @returns {DocumentsSetting} */
+function queryDocumentsSetting(run = execFileSync) {
   try {
-    const out = execFileSync('reg.exe', ['query', USER_SHELL_FOLDERS, '/v', 'Personal'], {
+    // The whole key: for a single value, reg.exe reports "missing" and "failed" alike.
+    const out = run('reg.exe', ['query', USER_SHELL_FOLDERS], {
       encoding: 'utf8', windowsHide: true, timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'],
     });
-    documentsSettingCache = /^\s*Personal\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/im.exec(out)?.[1] || null;
-    return documentsSettingCache;
-  } catch {
-    return null;
+    const found = /^\s*Personal\s+REG_(?:EXPAND_)?SZ[ \t]+(\S.*?)\s*$/im.exec(out)?.[1];
+    return found ? { path: found } : { path: null, fallbackReason: 'missing' };
+  } catch (err) {
+    return { path: null, fallbackReason: 'error', error: `reg.exe: ${err.code || `exit code ${err.status}`}` };
   }
 }
 
-function underUserProfile(documentsSetting) {
-  return /^%USERPROFILE%[\\/]+(.+)$/i.exec(documentsSetting || '')?.[1] || null;
+/** @param {{ retry?: boolean }} [o]  retry: ask Windows again if it failed before */
+function readDocumentsSetting({ retry = false } = {}) {
+  if (!documentsCache || (retry && !documentsCache.path)) documentsCache = queryDocumentsSetting();
+  return documentsCache;
+}
+
+function underUserProfile(documentsPath) {
+  return /^%USERPROFILE%[\\/]+(.+)$/i.exec(documentsPath || '')?.[1] || null;
 }
 
 /**
- * Where an SC2 started by this app keeps its settings.
- * @returns {{ home: string, docsDir: string }|null}  null: Documents was moved to a fixed path, so
- *   SC2 cannot be given its own folder and uses the normal one
+ * Where an SC2 started by this app keeps its settings. With a `fallbackReason` it is SC2's normal
+ * folder, which is Battle.net's: the app then neither writes nor links anything there.
+ * @returns {{ home: string|null, docsDir: string|null, fallbackReason: FallbackReason|null, error?: string }}
  */
-function getProfile(projectRoot, documentsSetting = readDocumentsSetting()) {
-  const relative = underUserProfile(documentsSetting);
-  if (!relative) return null;
+function getProfile(projectRoot, documents = readDocumentsSetting()) {
+  const none = { home: null, docsDir: null };
+  if (!documents.path) return { ...none, fallbackReason: documents.fallbackReason, error: documents.error };
+  const relative = underUserProfile(documents.path);
+  if (!relative) return { ...none, fallbackReason: 'known-folder-override' };
   const home = path.resolve(projectRoot, 'data', 'sc2-profile');
-  return { home, docsDir: path.join(home, relative, 'StarCraft II') };
+  return { home, docsDir: path.join(home, relative, 'StarCraft II'), fallbackReason: null };
+}
+
+/** For Settings and the debug bundle, including a failure at the last launch. */
+function describeProfile(projectRoot, documents = readDocumentsSetting()) {
+  const { fallbackReason, error } = getProfile(projectRoot, documents);
+  if (!fallbackReason && folderError) return { fallbackReason: 'error', error: folderError };
+  return { fallbackReason, error: error || null };
 }
 
 /** The player's normal StarCraft II folder in Documents, or null. */
-function findBattleNetDir(documentsSetting = readDocumentsSetting()) {
-  const relative = underUserProfile(documentsSetting);
-  const documents = relative ? path.join(os.homedir(), relative) : documentsSetting;
-  if (documents) {
-    const dir = path.join(documents, 'StarCraft II');
+function findBattleNetDir(documents = readDocumentsSetting()) {
+  const relative = underUserProfile(documents.path);
+  const documentsDir = relative ? path.join(os.homedir(), relative) : documents.path;
+  if (documentsDir) {
+    const dir = path.join(documentsDir, 'StarCraft II');
     if (fs.existsSync(dir)) return dir;
   }
   return detectSC2DocsDir();
@@ -114,12 +141,12 @@ function readBattleNetSettings(sourceDir) {
 
 /**
  * Copies Battle.net's settings over the app's own ones.
- * @returns {{ status: 'imported'|'not_found'|'unavailable', hotkeys?: number }}
+ * @returns {{ status: 'imported'|'not_found'|'unavailable', hotkeys?: number, fallbackReason?: FallbackReason, error?: string }}
  */
-function importBattleNetSettings(projectRoot, documentsSetting = readDocumentsSetting()) {
-  const profile = getProfile(projectRoot, documentsSetting);
-  if (!profile) return { status: 'unavailable' };
-  const sourceDir = findBattleNetDir(documentsSetting);
+function importBattleNetSettings(projectRoot, documents = readDocumentsSetting({ retry: true })) {
+  const profile = getProfile(projectRoot, documents);
+  if (profile.fallbackReason) return { status: 'unavailable', fallbackReason: profile.fallbackReason, error: profile.error };
+  const sourceDir = findBattleNetDir(documents);
   const found = sourceDir && readBattleNetSettings(sourceDir);
   if (!found || (!found.variables && !found.hotkeys.length)) return { status: 'not_found' };
 
@@ -138,22 +165,31 @@ function importBattleNetSettings(projectRoot, documentsSetting = readDocumentsSe
  * Call before every SC2 launch. Imports only while the app has no settings of its own; from then on
  * they belong to the player. Never throws, because SC2 also starts without any settings.
  * @returns {{ status: 'kept'|'imported'|'not_found'|'unavailable'|'failed', home: string|null,
- *   docsDir: string|null, hotkeys?: number, error?: string }}
+ *   docsDir: string|null, fallbackReason: FallbackReason|null, hotkeys?: number, error?: string }}
  */
-function prepareProfile(projectRoot, documentsSetting = readDocumentsSetting()) {
-  const profile = getProfile(projectRoot, documentsSetting);
-  if (!profile) return { status: 'unavailable', home: null, docsDir: null };
+function prepareProfile(projectRoot, documents = readDocumentsSetting({ retry: true })) {
+  folderError = null;
+  const profile = getProfile(projectRoot, documents);
+  if (profile.fallbackReason) return { status: 'unavailable', ...profile };
   try {
     if (fs.existsSync(path.join(profile.docsDir, 'Variables.txt'))) return { status: 'kept', ...profile };
     fs.mkdirSync(profile.docsDir, { recursive: true });
   } catch (err) {
-    return { status: 'unavailable', home: null, docsDir: null, error: err.message };
+    folderError = err.message;
+    return { status: 'unavailable', home: null, docsDir: null, fallbackReason: 'error', error: err.message };
   }
   try {
-    return { ...importBattleNetSettings(projectRoot, documentsSetting), ...profile };
+    return { ...importBattleNetSettings(projectRoot, documents), ...profile };
   } catch (err) {
     return { status: 'failed', ...profile, error: err.message };
   }
 }
 
-module.exports = { getProfile, findBattleNetDir, importBattleNetSettings, prepareProfile, readDocumentsSetting };
+module.exports = {
+  describeProfile,
+  findBattleNetDir,
+  getProfile,
+  importBattleNetSettings,
+  prepareProfile,
+  queryDocumentsSetting,
+};

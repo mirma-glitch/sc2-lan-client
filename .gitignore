@@ -8,6 +8,9 @@ data/server.prev.log
 # The app's own SC2 settings, copied from Battle.net
 data/sc2-profile/
 
+# Observer mods, some downloaded from LAN hosts
+interfaces/*.SC2Interface
+
 # Profile of the app's own browser window (one per port)
 data/browser-profile*/
 replays/*.SC2Replay
