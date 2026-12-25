@@ -881,11 +881,31 @@ class LocalAppDaemon {
 
   // --- Lobby Guest Flow ---
 
+  /**
+   * Does a join request point at the lobby this app hosts? An ID decides by itself, because another
+   * PC may advertise the same address. Without one: an address of this PC plus the lobby's own port,
+   * so a second app instance here (always on another port) can still be joined.
+   */
+  _isOwnLobby({ ip, port, lobbyId }) {
+    const host = this.role === 'host' ? this.lobbyHost : null;
+    if (!host) return false;
+    if (lobbyId) return lobbyId === host.id;
+    if (!ip || port !== host.port) return false;
+    const address = ip.toLowerCase();
+    return address === 'localhost' || address.startsWith('127.')
+      || address === host.localIp || address === host.hostIp
+      || Object.values(os.networkInterfaces()).flat().some((a) => a.address === address);
+  }
+
   async _joinLobby({ hostIp, lobbyPort, lobbyId, password = '', preferRole = '' }) {
-    this._leaveLobby();
-    await this._ensureGuestHelperProbed();
     const ip = String(hostIp || '').trim();
     const port = parseInt(lobbyPort, 10);
+    // Before leaving: _leaveLobby() would close the very lobby this request is for
+    if (this._isOwnLobby({ ip, port, lobbyId: String(lobbyId || '').trim() })) {
+      throw new Error('You are already hosting this lobby.');
+    }
+    this._leaveLobby();
+    await this._ensureGuestHelperProbed();
 
     // Resolve lobbyId from discovered lobbies if caller only passed IP + port
     let resolvedLobbyId = lobbyId ? String(lobbyId).trim() : '';

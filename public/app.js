@@ -123,7 +123,9 @@ function connectWs() {
       renderRoom();
     } else if (msg.type === 'room_update') {
       const wasInRoom = Boolean(state.room);
+      const prevHostedId = hostedLobbyId();
       state.room = msg.room;
+      if (hostedLobbyId() !== prevHostedId) renderLobbies(); // "Your lobby" instead of Join, or back
       renderRoomNav();
       renderRoom();
       renderMatchStatus();
@@ -400,6 +402,11 @@ function buildObserverInterfaceOptionsHtml() {
       .join('');
 }
 
+/** ID of the lobby this app hosts; lobby listings, LAN and Global, carry the same ID. */
+function hostedLobbyId() {
+  return state.room?.role === 'host' ? state.room.state.id : null;
+}
+
 function renderLobbies() {
   const badge = document.getElementById('badge-lobbies');
   if (state.lanLobbies.length > 0) {
@@ -427,6 +434,7 @@ function renderLobbies() {
     return;
   }
 
+  const ownId = hostedLobbyId();
   list.innerHTML = state.lanLobbies
     .map((l) => `
       <div class="lobby-row">
@@ -450,12 +458,13 @@ function renderLobbies() {
         </div>
         <div><span class="pill ${l.status === 'waiting' ? 'pill-ok' : 'pill-warn'}">${escapeHtml(l.status)}</span></div>
         <div style="display:flex;gap:6px;">
+          ${l.id && l.id === ownId ? '<span class="mini-tag host" title="You are hosting this lobby">Your lobby</span>' : `
           <button class="btn btn-primary btn-sm" data-join-ip="${escapeHtml(l.hostIp)}" data-join-port="${l.lobbyPort}" data-join-id="${escapeHtml(l.id || '')}" data-has-pwd="${l.hasPassword ? '1' : '0'}" data-prefer-role="">
             Join
           </button>
           <button class="btn btn-secondary btn-sm" data-join-ip="${escapeHtml(l.hostIp)}" data-join-port="${l.lobbyPort}" data-join-id="${escapeHtml(l.id || '')}" data-has-pwd="${l.hasPassword ? '1' : '0'}" data-prefer-role="observer" title="Join as Spectator / Observer">
             Obs
-          </button>
+          </button>`}
         </div>
       </div>
     `)
