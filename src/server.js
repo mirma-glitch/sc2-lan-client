@@ -696,6 +696,7 @@ class LocalAppDaemon {
       hostUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
       hostHelperStatus: this.guestHelperStatus,
       relayUrl: config.relayUrl || '',
+      lanOnly: mode !== 'public',
     });
 
     await host.start();
@@ -713,14 +714,7 @@ class LocalAppDaemon {
       }
     });
 
-    this.discovery.advertise(() => ({ ...host.getSummary(), hostIp: localIp }));
-    this.directory.advertise(() => ({ ...host.getSummary(), region: config.region || 'Global' }));
-    this.globalRelay.advertise(() => ({
-      ...host.getSummary(),
-      hostMode: mode,
-      relayMode: host.upnpOk === false,
-      region: config.region || 'Global',
-    }));
+    this._advertiseLobby(host, { mode, localIp, region: config.region || 'Global' });
     this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
 
     // Automatically forward ports on the host's router via UPnP when hosting globally
@@ -746,6 +740,26 @@ class LocalAppDaemon {
     }
   }
 
+  /** LAN-only lobbies are announced by UDP broadcast alone: nothing about them leaves the local network. */
+  _advertiseLobby(host, { mode, localIp, region }) {
+    this.discovery.advertise(() => ({ ...host.getSummary(), hostIp: localIp, hostMode: mode }));
+    if (host.lanOnly) return;
+    this.directory.advertise(() => ({ ...host.getSummary(), region }));
+    this.globalRelay.advertise(() => ({
+      ...host.getSummary(),
+      hostMode: mode,
+      relayMode: host.upnpOk === false,
+      region,
+    }));
+  }
+
+  _stopAdvertisingLobby(host) {
+    this.discovery.stopAdvertising(host.id);
+    if (host.lanOnly) return; // never listed, so do not send its id for removal either
+    this.directory.stopAdvertising(host.id);
+    this.globalRelay.stopAdvertising(host.id);
+  }
+
   // --- Lobby Guest Flow ---
 
   async _joinLobby({ hostIp, lobbyPort, lobbyId, password = '', preferRole = '' }) {
@@ -762,6 +776,9 @@ class LocalAppDaemon {
       );
       if (matched?.id) resolvedLobbyId = matched.id;
     }
+    // A LAN-only host has no relay room to fall back to
+    const lanOnly = this.discovery.getLobbies().some((l) => l.id === resolvedLobbyId && l.hostMode === 'lan');
+    if (lanOnly && ip && port) resolvedLobbyId = '';
 
     if ((!ip || !port) && !resolvedLobbyId) {
       throw new Error('Host IP and port are required.');
@@ -1195,9 +1212,7 @@ class LocalAppDaemon {
       this.guestPingTimer = null;
     }
     if (this.role === 'host' && this.lobbyHost) {
-      this.discovery.stopAdvertising(this.lobbyHost.id);
-      this.directory.stopAdvertising(this.lobbyHost.id);
-      this.globalRelay.stopAdvertising(this.lobbyHost.id);
+      this._stopAdvertisingLobby(this.lobbyHost);
       this.lobbyHost.close();
       this.lobbyHost = null;
     }

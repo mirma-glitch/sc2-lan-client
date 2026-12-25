@@ -60,7 +60,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 ## 3. Match lifecycle
 
 1. **Startup.** The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
-2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and fall back to the relay after 3 s. Missing maps sync to `<SC2>\Maps\SC2LAN\`. Launch stays blocked until every human player is Ready and everyone, spectators included, has the map and any observer mod; changing map, race or slot clears Ready.
+2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Missing maps sync to `<SC2>\Maps\SC2LAN\`. Launch stays blocked until every human player is Ready and everyone, spectators included, has the map and any observer mod; changing map, race or slot clears Ready.
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
 4. **Agreement.** `launch_prepare` opens the tunnels. The PCs measure their connections and agree on the turn length and on whether a native Observer is admitted. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
@@ -86,7 +86,7 @@ If any PC cannot confirm a scaled turn length or an observed start, `launch_abor
 | Cloudflare Worker (default) | 45 s | 120 s |
 | `ntfy.sh` (no relay URL set) | 30 s | 90 s |
 
-A private IP is not published in Global mode unless the lobby uses the relay. This check does not apply in LAN mode, which publishes the lobby with its local IP.
+A private IP is not published in Global mode unless the lobby uses the relay. A LAN-mode lobby (`lanOnly`) is announced only by UDP broadcast: it is not sent to the relay list or a directory server, and it opens no relay room.
 
 ## 4. Safety model
 

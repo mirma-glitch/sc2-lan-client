@@ -8,6 +8,7 @@ const { SimpleWSServer } = require('./wsServer');
 const { RelayLobbyHost, uploadMapToRelay } = require('./relayLobby');
 const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
+const { describeHelperFailure } = require('../sc2/guestInputUnlock');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
 const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay } = require('./nativeMesh');
 const {
@@ -33,21 +34,20 @@ function normalizeHelperState(helperStatus, legacyBlocked) {
       return helperStatus.helperState;
     }
     if (helperStatus.canRunHelper === true || helperStatus.allowed === true) return 'ok';
-    if (helperStatus.blockedBySac === true || helperStatus.sacState === 'on') return 'blocked_sac';
+    if (helperStatus.blockedBySac === true) return 'blocked_sac';
     if (helperStatus.canRunHelper === false || helperStatus.allowed === false) return 'blocked_other';
   }
-  if (legacyBlocked === true) return 'blocked_sac';
+  if (legacyBlocked === true) return 'blocked_other'; // the flag does not say why
   if (legacyBlocked === false) return 'ok';
   return 'probing';
 }
 
-function normalizeSacState(helperStatus, legacyBlocked) {
+function normalizeSacState(helperStatus) {
   if (helperStatus && typeof helperStatus === 'object') {
     const raw = String(helperStatus.sacState || '').toLowerCase();
     if (['off', 'on', 'eval', 'unknown'].includes(raw)) return raw;
     if (helperStatus.blockedBySac === true) return 'on';
   }
-  if (legacyBlocked === true) return 'on';
   return 'unknown';
 }
 
@@ -81,6 +81,7 @@ class LobbyHost extends EventEmitter {
     hostUnlockBlocked = false,
     hostHelperStatus = null,
     relayUrl = '',
+    lanOnly = false,
   }) {
     super();
     this.id = crypto.randomBytes(6).toString('hex');
@@ -96,10 +97,8 @@ class LobbyHost extends EventEmitter {
       hostHelperStatus,
       hostHelperStatus ? undefined : hostUnlockBlocked
     );
-    this.hostSacState = normalizeSacState(
-      hostHelperStatus,
-      hostHelperStatus ? undefined : hostUnlockBlocked
-    );
+    this.hostSacState = normalizeSacState(hostHelperStatus);
+    this.hostHelperFailure = describeHelperFailure(hostHelperStatus);
     this.hostHelperSigned = Boolean(hostHelperStatus?.signature?.signed);
     this.hostUnlockBlocked = isHelperStateBlocked(this.hostHelperState);
     this.status = 'waiting'; // waiting | launching | in_game
@@ -122,6 +121,7 @@ class LobbyHost extends EventEmitter {
     this.httpServer = null;
     this.wsServer = new SimpleWSServer();
     this.relayUrl = String(relayUrl || '').trim();
+    this.lanOnly = Boolean(lanOnly); // no relay room, so the lobby is reachable by direct connection only
     this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
     this._relayMapUrlCache = new Map(); // sha256 -> url
     this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded, durationSec }
@@ -254,7 +254,7 @@ class LobbyHost extends EventEmitter {
 
     this.wsServer.on('connection', (ws) => this._handleWsConnection(ws));
     this.relayHost.on('connection', (ws) => this._handleWsConnection(ws));
-    this.relayHost.start();
+    if (!this.lanOnly) this.relayHost.start();
 
     await new Promise((resolve, reject) => {
       this.httpServer.once('error', reject);
@@ -370,7 +370,7 @@ class LobbyHost extends EventEmitter {
 
         if (openSlot) {
           const hState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
-          const sState = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+          const sState = normalizeSacState(msg.guestHelperStatus);
           const blocked = isHelperStateBlocked(hState);
           openSlot.type = 'human';
           openSlot.peerId = peerId;
@@ -385,14 +385,13 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver });
+          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
           const assign = this.computeSc2MatchHost();
-          if (assign.autoSwapped && assign.swapReason === 'sac_auto_swap') {
-            const hostEntry = this._findPeerEntry(assign.sc2MatchHostPeerId)?.entry;
-            this._addSystemChat(`Smart App Control detected — Auto-Swap active: ${hostEntry?.name || playerName} will run as SC2 Match Host (CreateGame) so both players get full native 3D controls!`);
+          if (assign.autoSwapped) {
+            this._addAutoSwapChat(assign);
           } else if (assign.bothBlocked) {
             this._addSystemChat(`Warning: the Guest unlock helper can't run on EITHER PC. The SC2 Guest won't be able to click 3D units until it works on one PC (see Details on the home screen).`);
           }
@@ -408,7 +407,7 @@ class LobbyHost extends EventEmitter {
         }
         const role = SPECTATOR_ROLES.has(msg.preferRole) ? msg.preferRole : 'observer';
         const specHelperState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
-        const specSacState = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+        const specSacState = normalizeSacState(msg.guestHelperStatus);
         const spec = {
           peerId,
           name: playerName,
@@ -423,7 +422,7 @@ class LobbyHost extends EventEmitter {
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver });
+        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._broadcastState();
@@ -502,10 +501,14 @@ class LobbyHost extends EventEmitter {
         this._broadcastState();
       } else if (msg.type === 'unlock_status') {
         const nextState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
-        const nextSac = normalizeSacState(msg.guestHelperStatus, msg.guestUnlockBlocked);
+        const nextSac = normalizeSacState(msg.guestHelperStatus);
         const nextSigned = Boolean(msg.guestHelperStatus?.signature?.signed);
         const blocked = isHelperStateBlocked(nextState);
+        const nextFailure = describeHelperFailure(msg.guestHelperStatus);
+        const failureChanged = blocked && peer.helperFailure !== nextFailure;
+        peer.helperFailure = nextFailure;
         if (
+          failureChanged ||
           found.entry.helperState !== nextState ||
           found.entry.sacState !== nextSac ||
           found.entry.helperSigned !== nextSigned ||
@@ -520,9 +523,8 @@ class LobbyHost extends EventEmitter {
             const assign = this.computeSc2MatchHost();
             if (assign.bothBlocked) {
               this._addSystemChat(`Warning: the Guest unlock helper can't run on EITHER PC. The SC2 Guest won't be able to click 3D units until it works on one PC (see Details on the home screen).`);
-            } else if (assign.autoSwapped && assign.swapReason === 'sac_auto_swap') {
-              const hostEntry = this._findPeerEntry(assign.sc2MatchHostPeerId)?.entry;
-              this._addSystemChat(`Smart App Control detected — Auto-Swap active: ${hostEntry?.name || found.entry.name} will run as SC2 Match Host (CreateGame) so both players get full native 3D controls!`);
+            } else if (assign.autoSwapped) {
+              this._addAutoSwapChat(assign);
             }
           }
           this._broadcastState();
@@ -603,6 +605,7 @@ class LobbyHost extends EventEmitter {
     const blocked = isHelperStateBlocked(nextState);
     this.hostHelperState = nextState;
     this.hostSacState = nextSac;
+    this.hostHelperFailure = describeHelperFailure(helperStatus);
     this.hostHelperSigned = nextSigned;
     this.hostUnlockBlocked = blocked;
     const found = this._findPeerEntry('host');
@@ -688,7 +691,7 @@ class LobbyHost extends EventEmitter {
    * decoupled from who owns the Lobby WebSocket server (`peerId === 'host'`).
    *
    * Rules for 2 human players (p1, p2):
-   *  1. If exactly one has a blocked helper (SAC/policy), ALWAYS assign that blocked peer as SC2 Match Host.
+   *  1. If exactly one has a blocked helper (SAC or any other failure), ALWAYS assign that blocked peer as SC2 Match Host.
    *  2. If both can run the helper (or both are probing), default SC2 Match Host to Player 1.
    *  3. If both are blocked, assign Player 1 as SC2 Match Host and flag `bothBlocked = true`.
    */
@@ -718,8 +721,8 @@ class LobbyHost extends EventEmitter {
 
     const p1 = humanSlots[0];
     const p2 = humanSlots[1];
-    const p1State = p1.helperState || (p1.guestUnlockBlocked ? 'blocked_sac' : 'probing');
-    const p2State = p2.helperState || (p2.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+    const p1State = p1.helperState || (p1.guestUnlockBlocked ? 'blocked_other' : 'probing');
+    const p2State = p2.helperState || (p2.guestUnlockBlocked ? 'blocked_other' : 'probing');
     const p1Blocked = isHelperStateBlocked(p1State);
     const p2Blocked = isHelperStateBlocked(p2State);
 
@@ -740,7 +743,7 @@ class LobbyHost extends EventEmitter {
         swapSc2Host: p2.peerId !== 'host',
         autoSwapped: true,
         bothBlocked: false,
-        swapReason: 'sac_auto_swap',
+        ...this._autoSwapReason(p2),
       };
     }
     if (p1Blocked && !p2Blocked) {
@@ -750,7 +753,7 @@ class LobbyHost extends EventEmitter {
         swapSc2Host: p1.peerId !== 'host',
         autoSwapped: p1.peerId !== 'host',
         bothBlocked: false,
-        swapReason: 'sac_auto_swap',
+        ...this._autoSwapReason(p1),
       };
     }
 
@@ -763,6 +766,23 @@ class LobbyHost extends EventEmitter {
       bothBlocked: false,
       swapReason: p1.peerId !== 'host' ? 'slot1_assignment' : null,
     };
+  }
+
+  /** Why `slot`'s PC has to be the SC2 Match Host. Names Smart App Control only if it did the blocking. */
+  _autoSwapReason(slot) {
+    if (slot.helperState === 'blocked_sac') {
+      return { swapReason: 'sac_auto_swap', swapCause: `Smart App Control blocked the unlock helper on ${slot.name}'s PC` };
+    }
+    const failure = slot.peerId === 'host' ? this.hostHelperFailure : this.peers.get(slot.peerId)?.helperFailure;
+    return {
+      swapReason: 'helper_auto_swap',
+      swapCause: `the unlock helper can't run on ${slot.name}'s PC (${failure || describeHelperFailure(null)})`,
+    };
+  }
+
+  _addAutoSwapChat(assign) {
+    const name = this._findPeerEntry(assign.sc2MatchHostPeerId)?.entry.name;
+    this._addSystemChat(`Auto-Swap active: ${assign.swapCause}. ${name} will run as SC2 Match Host (CreateGame) so both players get full native 3D controls!`);
   }
 
   _logPlayerHelperStates(eventName) {
@@ -936,7 +956,7 @@ class LobbyHost extends EventEmitter {
       const srcIsHost = Boolean(found.entry.isHost);
       const srcMapSynced = Boolean(found.entry.mapSynced);
       const srcPing = found.entry.pingMs ?? null;
-      const srcHelperState = found.entry.helperState || (found.entry.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+      const srcHelperState = found.entry.helperState || (found.entry.guestUnlockBlocked ? 'blocked_other' : 'probing');
       const srcSacState = found.entry.sacState || 'unknown';
       const srcHelperSigned = Boolean(found.entry.helperSigned);
       const srcBlocked = Boolean(found.entry.guestUnlockBlocked);
@@ -1565,8 +1585,8 @@ class LobbyHost extends EventEmitter {
     };
 
     if (swapSc2Host && sc2HostSlot) {
-      const reasonTxt = assignment.swapReason === 'sac_auto_swap'
-        ? 'Smart App Control Auto-Swap'
+      const reasonTxt = assignment.autoSwapped
+        ? `Auto-Swap (${assignment.swapCause})`
         : 'Player 1 SC2 Host';
       this._addSystemChat(`${reasonTxt}: ${sc2HostSlot.name} is creating the SC2 match (CreateGame), ${this.hostName} will join as SC2 Guest.`);
     }
@@ -1733,6 +1753,7 @@ class LobbyHost extends EventEmitter {
       swapSc2Host: assignment.swapSc2Host,
       autoSwapped: assignment.autoSwapped,
       swapReason: assignment.swapReason,
+      swapCause: assignment.swapCause || null,
       turnInterval: this.turn?.view() || null,
       map: this.map
         ? {

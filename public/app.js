@@ -200,7 +200,7 @@ function renderSidebarAndHeader() {
 
 function formatSacStatusPillHtml(slot) {
   const sac = String(slot.sacState || 'unknown').toLowerCase();
-  const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+  const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_other' : 'probing');
   const signedTxt = slot.helperSigned ? 'Signed' : 'Not verified';
   const detail = `Windows Smart App Control: ${sac.toUpperCase()} | Helper probe: ${hs} | Portable Python: ${signedTxt}`;
   if (sac === 'off') {
@@ -583,11 +583,13 @@ function renderRoom() {
   const autoSwapEl = document.getElementById('room-autoswap-banner');
   const autoSwapText = document.getElementById('room-autoswap-text');
   if (autoSwapEl && autoSwapText) {
-    const showSwap = Boolean(lobby.autoSwapped && lobby.swapReason === 'sac_auto_swap' && !lobby.bothUnlockBlocked);
+    const showSwap = Boolean(lobby.autoSwapped && !lobby.bothUnlockBlocked);
     autoSwapEl.classList.toggle('hidden', !showSwap);
     if (showSwap) {
       const hostSlot = (lobby.slots || []).find((s) => s.peerId === lobby.sc2MatchHostPeerId);
-      autoSwapText.textContent = `Auto-Swap Active: ${hostSlot?.name || 'Player'} will host SC2 engine (CreateGame) because Smart App Control is ON — both players get full native 3D controls.`;
+      const name = hostSlot?.name || 'Player';
+      const cause = lobby.swapCause || `the unlock helper can't run on ${name}'s PC`; // older hosts send no cause
+      autoSwapText.textContent = `Auto-Swap Active: ${cause}. ${name} will host SC2 engine (CreateGame), so both players get full native 3D controls.`;
     }
   }
 
@@ -632,7 +634,7 @@ function renderRoom() {
       }
       if (slot.type === 'human' && slot.peerId) {
         badges.push(formatSacStatusPillHtml(slot));
-        const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_sac' : 'probing');
+        const hs = slot.helperState || (slot.guestUnlockBlocked ? 'blocked_other' : 'probing');
         const sacLabel = String(slot.sacState || 'unknown').toUpperCase();
         const helperTooltip = `sacState=${sacLabel} | helperState=${hs} | signed=${slot.helperSigned ? 'yes' : 'no'}`;
         if (hs === 'ok') badges.push(`<span class="mini-tag ready" title="${escapeHtml(helperTooltip)}">HELPER OK</span>`);

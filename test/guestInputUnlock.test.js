@@ -5,6 +5,7 @@ const os = require('os');
 const path = require('path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const {
   BUILD_PROFILES,
   WATCHDOG_INITIAL_DELAYS_MS,
@@ -15,6 +16,7 @@ const {
   buildHelperArgs,
   parseSmartAppControlRegOutput,
   probeGuestInputHelper,
+  describeHelperFailure,
   unlockGuestNativeInput,
   GuestUnlockWatchdog,
 } = require('../src/sc2/guestInputUnlock');
@@ -78,6 +80,17 @@ test('probeGuestInputHelper allows only a verified runtime with a successful pro
 
   // Helper ran but failed
   check(await probe('off', { result: { ok: false, exitCode: 1, error: 'returned no result' } }), 'blocked_other');
+
+  // SAC being on does not explain every failure, and SAC that is off or evaluating blocks nothing
+  const timedOut = { ok: false, exitCode: 1, errorCode: null, stderr: '', error: "Helper 'probe' timed out after 10000 ms" };
+  check(await probe('on', { result: timedOut }), 'blocked_other');
+  check(await probe('off', { result: r4551 }), 'blocked_other');
+  check(await probe('evaluation', { result: r4551 }), 'blocked_other');
+
+  // python.exe started, but SAC blocked _ctypes.pyd (the end of this message is translated by Windows)
+  const dll = { ok: false, exitCode: 1, stderr: '', error: 'ImportError: DLL load failed while importing _ctypes: ...' };
+  check(await probe('on', { result: dll }), 'blocked_sac');
+  check(await probe('off', { result: dll }), 'blocked_other');
 
   // Missing or untrusted Python is not a SAC block, even with SAC on
   const missing = await probe('on', { runtime: async () => { throw new PythonRuntimeError('download failed'); } });
@@ -477,4 +490,54 @@ test('LobbyHost tracks unlock_result state transitions (pending -> failed -> app
     host.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Auto-Swap messages blame Smart App Control only for a SAC block, and name the real reason otherwise', () => {
+  const blocked = (helperState, error, sacState = 'on') => ({ canRunHelper: false, checked: true, helperState, sacState, error });
+  // Player 1 is the lobby host with a working helper; the joining peer's helper is blocked.
+  const swapWith = (hello) => {
+    const host = new LobbyHost({ name: 'T', hostName: 'Alice', hostIp: '127.0.0.1', hostHelperStatus: { canRunHelper: true, helperState: 'ok', checked: true } });
+    const ws = new EventEmitter();
+    ws.send = () => {};
+    host._handleWsConnection(ws);
+    ws.emit('message', JSON.stringify({ type: 'hello', name: 'Bob', ...hello }));
+    return { host, ws, state: host.getState(), chat: () => host.chat.map((c) => c.text).filter((x) => /Auto-Swap/.test(x)) };
+  };
+
+  const sac = swapWith({ guestHelperStatus: blocked('blocked_sac', 'spawn UNKNOWN') });
+  assert.equal(sac.state.autoSwapped, true);
+  assert.equal(sac.state.swapReason, 'sac_auto_swap');
+  assert.match(sac.state.swapCause, /Smart App Control blocked .*Bob's PC/);
+  assert.match(sac.chat()[0], /Smart App Control/);
+
+  // SAC is on for all of these, but it is not the cause
+  for (const [error, reason] of [
+    ['Portable Python 3.14.11: download failed (The operation was aborted due to timeout). Connect to the internet', /download failed/],
+    ['Portable Python 3.14.11: SHA-256 mismatch: python.exe. Delete data', /SHA-256 check/],
+    ['Portable Python 3.14.11: signature check failed: python.exe (NotSigned, no signer).', /signature check/],
+    ['Unsupported SC2 baseBuild 11111', /build is not supported/],
+    ["Helper 'probe' timed out after 10000 ms", /timed out/],
+    ['spawn C:\\Users\\bob\\python.exe ENOENT', /failed its startup check/],
+  ]) {
+    const { state, chat } = swapWith({ guestHelperStatus: blocked('blocked_other', error) });
+    assert.equal(state.autoSwapped, true);
+    assert.equal(state.sc2MatchGuestPeerId, 'host');
+    assert.equal(state.swapReason, 'helper_auto_swap');
+    assert.match(state.swapCause, reason);
+    assert.match(chat()[0], reason);
+    assert.doesNotMatch(state.swapCause + chat().join(), /Smart App Control|Users/);
+  }
+
+  // Older peers send only a flag, which says nothing about the cause
+  const legacy = swapWith({ guestUnlockBlocked: true });
+  assert.equal(legacy.state.swapReason, 'helper_auto_swap');
+
+  // A late probe result updates the reason
+  const late = swapWith({ guestHelperStatus: { helperState: 'probing', checked: false } });
+  assert.equal(late.state.autoSwapped, false);
+  late.ws.emit('message', JSON.stringify({ type: 'unlock_status', guestHelperStatus: blocked('blocked_other', 'download failed (HTTP 503)') }));
+  assert.match(late.host.getState().swapCause, /download failed/);
+  assert.match(late.chat()[0], /download failed/);
+
+  assert.equal(describeHelperFailure(null), 'it failed its startup check');
 });

@@ -67,7 +67,7 @@ The `realtime` flags are not the cause: `0x043C6361` and `0x043C6AF1` are both 1
 
 ## 5. In the app
 
-- **Startup probe:** the lobby shows `HELPER OK`, `SAC BLOCKED`, `HELPER BLOCKED` or `PROBING...`, plus the Smart App Control (SAC) state from the registry.
+- **Startup probe:** the lobby shows `HELPER OK`, `SAC BLOCKED`, `HELPER BLOCKED` or `PROBING...`, plus the Smart App Control (SAC) state from the registry. `SAC BLOCKED` needs a Windows block error; SAC merely being on is not enough. Auto-Swap messages name the actual cause.
 - **During the match:** `UNLOCK APPLIED`, `UNLOCK FAILED (code N)` or `UNLOCK PENDING`, from real unlock results and visible to both players. `HELPER OK` alone does not mean the unlock worked.
 - **Watchdog:** re-checks after 1, 3, 10 and 30 s, then every 10 s for 3 minutes, and unlocks again if needed.
 - **Manual:** **Re-apply Unlock**, **Copy Unlock Log**, and `node scripts/unlock-diag.js` (wants Bit 10 = 0 and Bit 6 = 1).

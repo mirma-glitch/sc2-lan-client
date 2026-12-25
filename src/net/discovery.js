@@ -68,6 +68,7 @@ class LanDiscovery extends EventEmitter {
               maxPlayers: data.maxPlayers,
               sc2Version: data.sc2Version || '',
               region: data.region || 'LAN',
+              hostMode: data.hostMode || '',
               source: 'lan',
               status: data.status || 'waiting',
               lastSeen: Date.now(),

@@ -168,6 +168,30 @@ function isSacBlockError(res) {
   );
 }
 
+/** Windows can also let python.exe start and then block _ctypes.pyd; Python reports that on stderr. */
+function isBlockedDllLoad(res) {
+  return /DLL load failed/i.test(`${res?.error || ''} ${res?.stderr || ''}`);
+}
+
+const HELPER_FAILURE_REASONS = [
+  [/download failed/i, 'the portable Python download failed'],
+  [/not installed/i, 'portable Python is not installed'],
+  [/(SHA-?256|hash)[ _]mismatch/i, 'a file failed its SHA-256 check'],
+  [/signature check failed|could not read signatures/i, 'portable Python failed its signature check'],
+  [/(missing|unexpected) file\(s\)/i, 'portable Python has missing or unexpected files'],
+  [/unsupported.*build/i, 'this SC2 build is not supported'],
+  [/timed out/i, 'the helper timed out'],
+];
+
+/**
+ * Short reason for a failed helper probe, shown to everyone in the lobby. Always one of our own
+ * texts: the raw error comes from another PC and can contain local paths.
+ */
+function describeHelperFailure(status) {
+  const known = HELPER_FAILURE_REASONS.find(([pattern]) => pattern.test(String(status?.error || '')));
+  return known ? known[1] : 'it failed its startup check';
+}
+
 /**
  * Unlocks native 3D world-space mouse input on a Guest SC2_x64.exe process.
  * Pure `.data` (PAGE_READWRITE) dual-copy bit-10 clear + bit-6 set; zero `.text` writes.
@@ -451,7 +475,10 @@ async function probeGuestInputHelper({
   }
 
   const canRunHelper = Boolean(res?.ok === true && res.exitCode === 0 && signature?.signed);
-  const blockedBySac = !canRunHelper && !runtimeFailed && (sacState === 'on' || isSacBlockError(res));
+  // SAC blocks nothing while off or evaluating, and SAC being on does not explain e.g. a timeout.
+  const sacCanBlock = sacState === 'on' || sacState === 'unknown';
+  const blockedBySac = !canRunHelper && !runtimeFailed && sacCanBlock
+    && (isSacBlockError(res) || (sacState === 'on' && isBlockedDllLoad(res)));
   return {
     allowed: canRunHelper,
     canRunHelper,
@@ -484,6 +511,7 @@ module.exports = {
   parseSmartAppControlRegOutput,
   querySmartAppControlState,
   isSacBlockError,
+  describeHelperFailure,
   probeGuestInputHelper,
   unlockGuestNativeInput,
   GuestUnlockWatchdog,

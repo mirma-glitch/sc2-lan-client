@@ -155,3 +155,83 @@ test('GlobalRelay validates incoming beacons strictly and ignores lobby_closed f
   assert.equal(updates, 2);
   assert.equal(relay.getLobbies().length, 0);
 });
+
+test('LAN-mode lobby is announced over UDP only; Global mode still uses directory, relay list and relay room', async (t) => {
+  const { LocalAppDaemon } = require('../src/server');
+  const realFetch = globalThis.fetch;
+  const realWebSocket = globalThis.WebSocket;
+  const outside = []; // every HTTP request and WebSocket the app opens
+  globalThis.fetch = async (url) => {
+    outside.push(String(url));
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ok: true }) };
+  };
+  globalThis.WebSocket = class {
+    constructor(url) { outside.push(String(url)); }
+    addEventListener() {}
+    close() {}
+  };
+
+  const daemon = new LocalAppDaemon();
+  t.after(() => {
+    daemon._leaveLobby();
+    globalThis.fetch = realFetch;
+    globalThis.WebSocket = realWebSocket;
+  });
+  const config = {
+    ...daemon.configStore.get(),
+    sc2Root: __dirname, // no SC2 needed
+    preferredIp: '127.0.0.1', // also keeps UPnP off
+    customPublicIp: '8.8.8.8',
+    relayUrl: 'https://relay.test',
+    lobbyPort: 7990,
+  };
+  daemon.configStore.get = () => config;
+  daemon.globalRelay.relayUrl = config.relayUrl;
+  daemon.directory.directoryUrl = 'https://directory.test';
+  daemon._broadcastUi = () => {};
+  let beacon = null;
+  let closedId = null;
+  daemon.discovery.advertise = (fn) => { beacon = fn(); };
+  daemon.discovery.stopAdvertising = (id) => { closedId = id; };
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+
+  await daemon._hostLobby({ name: 'Private', hostMode: 'lan' });
+  const lanId = daemon.lobbyHost.id;
+  assert.equal(beacon.id, lanId);
+  assert.equal(beacon.hostMode, 'lan');
+  assert.equal(beacon.hostIp, '127.0.0.1');
+  daemon._leaveLobby();
+  await settle();
+  assert.equal(closedId, lanId);
+  assert.deepEqual(outside, [], 'nothing about a LAN lobby may leave the local network, even on closing');
+
+  await daemon._hostLobby({ name: 'Open', hostMode: 'public' });
+  const id = daemon.lobbyHost.id;
+  await settle();
+  assert.equal(beacon.id, id);
+  assert.ok(outside.includes('https://directory.test/api/lobbies/announce'));
+  assert.ok(outside.some((u) => u.startsWith('https://relay.test/')));
+  assert.ok(outside.some((u) => u.startsWith(`wss://relay.test/ws/room/${id}`)));
+});
+
+test('joining a LAN-mode lobby never falls back to the relay', async () => {
+  const { LocalAppDaemon } = require('../src/server');
+  const daemon = new LocalAppDaemon();
+  daemon._broadcastUi = () => {};
+  const tried = [];
+  daemon._connectGuestTransport = async (_create, _config, _timeout, ip) => {
+    tried.push(ip);
+    if (tried.length === 1) throw new Error('direct failed');
+  };
+  const lobby = { id: 'abc123', hostIp: '192.168.0.5', lobbyPort: 7780, hostMode: 'lan' };
+  daemon.discovery.getLobbies = () => [lobby];
+  const join = () => daemon._joinLobby({ hostIp: lobby.hostIp, lobbyPort: lobby.lobbyPort, lobbyId: lobby.id });
+
+  await assert.rejects(join(), /direct failed/);
+  assert.equal(tried.length, 1);
+
+  tried.length = 0;
+  lobby.hostMode = 'public';
+  await join();
+  assert.equal(tried.length, 2, 'Global lobbies keep the relay fallback');
+});

@@ -92,7 +92,7 @@ There is no analytics or telemetry. The app does contact these services:
 | Google and Cloudflare STUN servers | Match launch | Hole punching |
 | Your router (UPnP) | Hosting in Global mode | Open ports automatically |
 
-Hosting **publishes your lobby to the relay, including your IP address**: your public IP in Global mode, your local IP in LAN mode. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
+Hosting in Global mode **publishes your lobby to the relay, including your public IP address**. A lobby hosted in **LAN mode is never sent to the relay** or a directory server: it is announced only by UDP broadcast (port 41234) and can be joined only by direct connection. The app still reads the global lobby list in both modes. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
 
 ## Testing and troubleshooting
 
