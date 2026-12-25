@@ -18,6 +18,12 @@ const TURN_PEER_WINDOW_MS = 10 * 60 * 1000;
 const TURN_MAX_PER_PEER = 2;
 const TURN_ROOM_WINDOW_MS = 60 * 60 * 1000;
 const TURN_MAX_PER_ROOM = 10;
+// For the whole account, kept by the one LobbyDirectoryDO
+const TURN_MAX_PER_DAY = 200; // from 00:00 UTC
+const TURN_IP_WINDOW_MS = 60 * 60 * 1000;
+const TURN_MAX_PER_IP = 10;
+// Only Durable Objects can call this: the Worker's fetch() routes no such path.
+const TURN_AUTHORIZE_URL = 'https://directory.internal/internal/turn-mint';
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
@@ -61,6 +67,25 @@ function isPrivateOrNonPublicIp(ip) {
   if (a === 127) return true;
   if (a === 0) return true;
   return false;
+}
+
+/**
+ * What counts as one caller: an IPv4 address, or an IPv6 /64, since one home or PC has a whole /64
+ * to pick addresses from.
+ * @returns {string} '' if there is no usable address
+ */
+function callerKey(ip) {
+  const text = String(ip || '').trim().toLowerCase();
+  if (isValidIpv4(text)) return text;
+  if (!/^[0-9a-f:.]+$/.test(text) || !text.includes(':')) return '';
+  const mapped = text.slice(text.lastIndexOf(':') + 1);
+  if (isValidIpv4(mapped)) return mapped;
+  const [head, tail] = text.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const zeros = tail === undefined ? 0 : Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array(zeros).fill('0'), ...right];
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':')}::/64`;
 }
 
 function isValidPort(port) {
@@ -184,7 +209,8 @@ function validateLobbyPayload(raw) {
 }
 
 /**
- * Singleton Durable Object ("global") managing the live Global Lobby Browser.
+ * Singleton Durable Object ("global") managing the live Global Lobby Browser and the account-wide
+ * limits for TURN credentials.
  * Backed by SQLite storage + WebSocket Hibernation API.
  */
 export class LobbyDirectoryDO {
@@ -200,7 +226,30 @@ export class LobbyDirectoryDO {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_lobbies_expires ON lobbies(expires_at);
+      CREATE TABLE IF NOT EXISTS turn_days (day TEXT PRIMARY KEY, mints INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS turn_callers (caller TEXT NOT NULL, expires_at INTEGER NOT NULL);
     `);
+  }
+
+  /**
+   * Counts one TURN mint against the day's and the caller's limit, or says which one is used up.
+   * Must stay synchronous: with no await between check and write, no other request can get between.
+   * @returns {string|null} the reason for a refusal; refusals are not counted
+   */
+  _takeTurnMint(caller, now = Date.now()) {
+    const { sql } = this.ctx.storage;
+    const day = new Date(now).toISOString().slice(0, 10);
+    const today = Number(sql.exec('SELECT mints FROM turn_days WHERE day = ?', day).toArray()[0]?.mints || 0);
+    if (today >= TURN_MAX_PER_DAY) return 'daily_limit';
+    const used = sql
+      .exec('SELECT COUNT(*) AS c FROM turn_callers WHERE caller = ? AND expires_at > ?', caller, now)
+      .toArray();
+    if (Number(used[0]?.c || 0) >= TURN_MAX_PER_IP) return 'ip_limit';
+
+    sql.exec('DELETE FROM turn_days WHERE day <> ?', day);
+    sql.exec('INSERT INTO turn_days (day, mints) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET mints = mints + 1', day);
+    sql.exec('INSERT INTO turn_callers (caller, expires_at) VALUES (?, ?)', caller, now + TURN_IP_WINDOW_MS);
+    return null;
   }
 
   _pruneExpired(now = Date.now()) {
@@ -218,7 +267,8 @@ export class LobbyDirectoryDO {
 
   async _scheduleNextAlarm() {
     const rows = this.ctx.storage.sql
-      .exec('SELECT MIN(expires_at) AS next_exp FROM lobbies')
+      .exec(`SELECT MIN(expires_at) AS next_exp FROM
+        (SELECT expires_at FROM lobbies UNION ALL SELECT expires_at FROM turn_callers)`)
       .toArray();
     const nextExp = rows[0]?.next_exp;
     if (typeof nextExp === 'number' && Number.isFinite(nextExp)) {
@@ -261,6 +311,13 @@ export class LobbyDirectoryDO {
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (request.method === 'POST' && request.url === TURN_AUTHORIZE_URL) {
+      const caller = callerKey((await request.json())?.ip);
+      const reason = caller ? this._takeTurnMint(caller) : 'error';
+      if (!reason) await this._scheduleNextAlarm(); // addresses are deleted after their hour
+      return jsonResponse(reason ? { ok: false, reason } : { ok: true });
     }
 
     if (request.method === 'GET' && pathname === '/ws/directory') {
@@ -411,7 +468,9 @@ export class LobbyDirectoryDO {
   }
 
   async alarm() {
-    this._pruneExpired(Date.now());
+    const now = Date.now();
+    this._pruneExpired(now);
+    this.ctx.storage.sql.exec('DELETE FROM turn_callers WHERE expires_at <= ?', now);
     await this._scheduleNextAlarm();
   }
 }
@@ -476,6 +535,31 @@ export class RelayRoomDO {
   }
 
   /**
+   * Whether two or more members are connected from different callers. By member, so that a reconnect
+   * from a new address, with the old socket still closing, does not pass for a second one.
+   */
+  _hasDistinctMembers() {
+    const callers = new Map();
+    for (const ws of this.ctx.getWebSockets()) {
+      const meta = ws.readyState > 1 ? null : this._getSocketMeta(ws); // 2 and 3: closing, closed
+      if (meta?.ip) callers.set(meta.peerId, callerKey(meta.ip));
+    }
+    return new Set([...callers.values()].filter(Boolean)).size >= 2;
+  }
+
+  /** Asks the directory for one mint of the account's limits. No clear yes means no. */
+  async _authorizeTurnMint(ip) {
+    try {
+      const directory = this.env.LOBBY_DIRECTORY.get(this.env.LOBBY_DIRECTORY.idFromName('global'));
+      const resp = await directory.fetch(new Request(TURN_AUTHORIZE_URL, { method: 'POST', body: JSON.stringify({ ip }) }));
+      const answer = await resp.json();
+      return answer.ok === true ? null : answer.reason || 'error';
+    } catch {
+      return 'error';
+    }
+  }
+
+  /**
    * Answers only the socket that asked. Replies have no `from`: every message forwarded from another
    * member has one, so nobody in the room can forge them.
    */
@@ -484,8 +568,11 @@ export class RelayRoomDO {
 
     if (!this._turnConfigured()) return unavailable('disabled');
     if (!this.ctx.getWebSockets('role:host').length) return unavailable('no_host');
+    if (!meta.ip || !this._hasDistinctMembers()) return unavailable('not_enough_peers');
     // Counted before the call, so that parallel and failed requests use up the limit too.
     if (!this._takeTurnMint(meta.peerId)) return unavailable('rate_limited');
+    const refusal = await this._authorizeTurnMint(meta.ip);
+    if (refusal) return unavailable(refusal);
 
     let iceServers;
     try {
@@ -551,7 +638,9 @@ export class RelayRoomDO {
         }
         this.ctx.acceptWebSocket(server, ['role:peer', `peer:${peerId}`]);
       }
-      server.serializeAttachment({ role, peerId, room, mints: this._turnMints });
+      // Cloudflare sets this header itself, so a client cannot choose it. It never leaves the Worker.
+      const ip = request.headers.get('CF-Connecting-IP') || '';
+      server.serializeAttachment({ role, peerId, room, ip, mints: this._turnMints });
 
       return new Response(null, { status: 101, webSocket: client });
     }

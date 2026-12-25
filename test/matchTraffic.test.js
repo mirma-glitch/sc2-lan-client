@@ -117,7 +117,7 @@ async function pass(t, ms, step = 100) {
 function makeApp(t, { sc2Root, name, worker }) {
   const app = new LocalAppDaemon();
   const config = {
-    sc2Root, playerName: name, relayUrl: `https://${RELAY}`, hostMode: 'public', customPublicIp: '86.100.12.199', preferredIp: '127.0.0.1', lobbyPort: 7960, baseGamePort: 6900,
+    sc2Root, playerName: name, relayUrl: `https://${RELAY}`, hostMode: 'public', customPublicIp: '203.0.113.10', preferredIp: '127.0.0.1', lobbyPort: 7960, baseGamePort: 6900,
   };
   app.configStore = { get: () => config, addMatchRecord() {} };
   app.globalRelay = new GlobalRelay(undefined, { relayUrl: config.relayUrl });
@@ -291,7 +291,7 @@ test('GlobalRelay: a removal waits for the beacon under way, and a new listing w
       });
     },
   });
-  const summary = () => ({ id: 'l1', hostIp: '86.100.12.199', hostMode: 'public' });
+  const summary = () => ({ id: 'l1', hostIp: '203.0.113.10', hostMode: 'public' });
   const flush = () => new Promise(setImmediate);
   relay.advertise(summary);
   const removed = relay.stopAdvertising('l1');

@@ -42,7 +42,7 @@ The Worker stores and forwards no files.
 
 ## TURN credentials (optional, off by default)
 
-A socket connected to a room can send `{"type":"request_turn_credentials"}` and gets `turn_credentials` or `turn_unavailable` back. There is no HTTP endpoint. The desktop client does not use this yet.
+A socket connected to a room can send `{"type":"request_turn_credentials"}` and gets `turn_credentials` or `turn_unavailable` back. There is no HTTP endpoint. The desktop client asks only when no direct connection works.
 
 Off until both secrets exist (create a TURN key in the Cloudflare dashboard under Realtime):
 ```powershell
@@ -55,4 +55,14 @@ npx wrangler secret put TURN_KEY_API_TOKEN
 npx wrangler secret put TURN_DISABLED
 ```
 
-Limits: 2 requests per peer in 10 minutes and 10 per room in an hour. **They do not cap the whole account:** anyone can open new rooms, and each room has its own limit. TURN traffic above Cloudflare's free allowance is billed, so add an account-wide limit before turning this on.
+A request is granted only if two or more members are connected to the room from different public IPs (an IPv6 /64 counts as one). Limits:
+
+| Scope | Limit | Reason in `turn_unavailable` |
+| :--- | :--- | :--- |
+| Members on different IPs | at least 2 | `not_enough_peers` |
+| Peer | 2 in 10 minutes | `rate_limited` |
+| Room | 10 an hour | `rate_limited` |
+| Public IP, all rooms | 10 an hour | `ip_limit` |
+| Whole account | 200 a day, from 00:00 UTC | `daily_limit` |
+
+The last two are counted in `LobbyDirectoryDO`, which keeps a requester's IP for about an hour. If it does not answer, no credentials are given. These limits cap the number of credentials, not the traffic: TURN traffic above Cloudflare's free allowance is billed, so keep an eye on the dashboard.

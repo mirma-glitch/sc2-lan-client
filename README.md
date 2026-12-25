@@ -92,7 +92,7 @@ The app shows how a match or live view is connected:
 | `Direct IPv4`, `Direct IPv6` | PC to PC. Always tried first |
 | `Relayed (TURN)` | Through Cloudflare, with some extra delay. Works on networks that block UDP too, over TLS on port 443 or 5349. If a direct path opens later, the match moves to it |
 
-TURN needs a lobby that both joined through a Cloudflare relay with TURN set up, as the default one has. It is not available over `ntfy.sh`. The relay hands out a limited number of credentials: 2 per person in 10 minutes and 10 per lobby in an hour; the app reuses them.
+TURN needs a lobby that both joined through a Cloudflare relay with TURN set up, as the default one has. It is not available over `ntfy.sh`. The relay hands out a limited number of credentials: 2 per person in 10 minutes, 10 per lobby in an hour, 10 per public IP address in an hour and 200 a day for everyone together; the app reuses them. It gives none while everyone in the lobby has the same public IP address.
 
 **A running match sends nothing through the lobby relay.** From launch until the lobby is waiting again:
 - The lobby is off the Global list. It returns after the match. LAN discovery is not affected.

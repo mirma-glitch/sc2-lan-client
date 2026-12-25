@@ -73,7 +73,7 @@ test('GlobalRelay blocks private/link-local/loopback IPs in public mode unless r
   assert.equal(isPrivateOrNonPublicIp('192.168.1.50'), true);
   assert.equal(isPrivateOrNonPublicIp('169.254.10.20'), true);
   assert.equal(isPrivateOrNonPublicIp('127.0.0.1'), true);
-  assert.equal(isPrivateOrNonPublicIp('86.100.12.199'), false);
+  assert.equal(isPrivateOrNonPublicIp('203.0.113.10'), false);
 
   let fetchCalls = 0;
   const statuses = [];
@@ -114,7 +114,7 @@ test('GlobalRelay blocks private/link-local/loopback IPs in public mode unless r
 });
 
 test('GlobalRelay validates incoming beacons strictly and ignores lobby_closed for unknown IDs', () => {
-  assert.equal(isValidIpv4('86.100.12.199'), true);
+  assert.equal(isValidIpv4('203.0.113.10'), true);
   assert.equal(isValidIpv4('999.1.1.1'), false);
   assert.equal(isValidIpv4('not-an-ip'), false);
   assert.equal(isValidPort(7780), true);
@@ -123,9 +123,9 @@ test('GlobalRelay validates incoming beacons strictly and ignores lobby_closed f
 
   // Invalid beacons rejected
   assert.equal(validateIncomingBeacon({ id: 'ok', hostIp: '999.1.1.1', lobbyPort: 7780 }), null);
-  assert.equal(validateIncomingBeacon({ id: 'ok', hostIp: '86.100.12.199', lobbyPort: 0 }), null);
-  assert.equal(validateIncomingBeacon({ id: 'x'.repeat(40), hostIp: '86.100.12.199', lobbyPort: 7780 }), null);
-  assert.equal(validateIncomingBeacon({ id: 'ok', hostIp: '86.100.12.199', lobbyPort: 7780, name: 'a'.repeat(100) }), null);
+  assert.equal(validateIncomingBeacon({ id: 'ok', hostIp: '203.0.113.10', lobbyPort: 0 }), null);
+  assert.equal(validateIncomingBeacon({ id: 'x'.repeat(40), hostIp: '203.0.113.10', lobbyPort: 7780 }), null);
+  assert.equal(validateIncomingBeacon({ id: 'ok', hostIp: '203.0.113.10', lobbyPort: 7780, name: 'a'.repeat(100) }), null);
 
   const relay = new GlobalRelay('test_channel');
   let updates = 0;
@@ -141,7 +141,7 @@ test('GlobalRelay validates incoming beacons strictly and ignores lobby_closed f
     id: 'valid1',
     name: '1v1 Acropolis',
     hostName: 'ksk04',
-    hostIp: '86.100.12.199',
+    hostIp: '203.0.113.10',
     lobbyPort: 7780,
     mapName: 'Acropolis LE',
     playerCount: 1,

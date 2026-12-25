@@ -497,12 +497,12 @@ Only after Phase 3 passes. One commit per step.
 **Built and deployed 2026-12-25** (`a7df4b9`, version `147c66dd`, both TURN secrets set; tests against a mock, plus a run in the local Workers runtime with a fake TURN API). Everything listed is done; `RelayRoomDO` now uses no storage and sets no alarms. `left: true` passes through unchanged, with a test.
 
 Added by user request: **TURN credentials**, used by Phase 4f.
-- A member sends `{ type: 'request_turn_credentials' }` on its room WebSocket, at the top level and not inside `batch`. Only that socket gets the answer: `turn_credentials { to, ttl: 3600, iceServers }` or `turn_unavailable { to, reason }`, with reason `disabled`, `no_host`, `rate_limited` or `error`. There is no HTTP route.
+- A member sends `{ type: 'request_turn_credentials' }` on its room WebSocket, at the top level and not inside `batch`. Only that socket gets the answer: `turn_credentials { to, ttl: 3600, iceServers }` or `turn_unavailable { to, reason }`, with reason `disabled`, `no_host`, `not_enough_peers`, `rate_limited`, `ip_limit`, `daily_limit` or `error`. There is no HTTP route.
 - **The answers have no `from`.** Every message forwarded from another member has one, so 4f must reject a `turn_*` message with `from` as forged. Today's client ignores messages without `from`, so 4f must let these through.
 - Off when `TURN_DISABLED` is `true`, or when `TURN_KEY_ID` or `TURN_KEY_API_TOKEN` is missing. Credentials already given out stay valid for up to an hour.
 - Limits: 2 requests per peer ID in 10 minutes, 10 per room in an hour; failed API calls count. The host counts as a peer. A host must be connected.
 - Hibernation clears a Durable Object's memory after seconds of idling, so the counters are also kept in the WebSocket attachments (no rows).
-- **Not a cap for the whole account.** Rooms have no login: anyone can open new rooms, as host too, and each has its own 10 requests. The counters also start over once a room is empty. An account-wide limit is still open; `TURN_DISABLED` is the kill switch.
+- **Limits for the whole account (built 2026-12-25, not deployed; the live Worker does not have them yet):** 200 mints a day from 00:00 UTC and 10 an hour per public IP, counted in `LobbyDirectoryDO`. A room must also have two members connected from different IPs. An IPv6 /64 counts as one IP. If the directory does not answer, the request is refused. They cap credentials, not traffic; `TURN_DISABLED` is the kill switch.
 
 **4f. Better direct connections, TURN as last resort, debug bundle**
 

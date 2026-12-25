@@ -159,7 +159,7 @@ test('LobbyDirectoryDO supports authenticated create/refresh/delete, private-IP 
         id: 'pub01',
         name: '1v1 Acropolis',
         hostName: 'Raynor',
-        hostIp: '86.100.12.199',
+        hostIp: '203.0.113.10',
         lobbyPort: 7780,
         mapName: 'Acropolis LE',
         playerCount: 1,
@@ -190,7 +190,7 @@ test('LobbyDirectoryDO supports authenticated create/refresh/delete, private-IP 
         id: 'pub01',
         name: 'Hijacked',
         hostName: 'Evil',
-        hostIp: '86.100.12.199',
+        hostIp: '203.0.113.10',
         lobbyPort: 7780,
         hostToken: 'wrong_token',
       }),
@@ -208,7 +208,7 @@ test('LobbyDirectoryDO supports authenticated create/refresh/delete, private-IP 
         id: 'pub01',
         name: '1v1 Acropolis',
         hostName: 'Raynor',
-        hostIp: '86.100.12.199',
+        hostIp: '203.0.113.10',
         lobbyPort: 7780,
         mapName: 'Acropolis LE',
         playerCount: 2,
@@ -244,7 +244,7 @@ test('LobbyDirectoryDO supports authenticated create/refresh/delete, private-IP 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         id: 'exp01',
-        hostIp: '86.100.12.199',
+        hostIp: '203.0.113.10',
         lobbyPort: 7780,
       }),
     }));
@@ -299,9 +299,41 @@ const ICE_SERVERS = [
   { urls: ['turn:turn.cloudflare.com:3478?transport=udp'], username: 'opaque.user', credential: 'pw' },
 ];
 
-/** A RelayRoomDO joined through its real /ws/room/ route, with a fake Cloudflare TURN API. */
-async function withRoom(env, run, { room = 'room1', apiReply } = {}) {
+const AUTHORIZE_URL = 'https://directory.internal/internal/turn-mint';
+
+/** The real LobbyDirectoryDO behind a namespace binding, as the Worker and the rooms see it. */
+function makeDirectory(workerMod) {
+  const ctx = createMockDOContext();
+  const directory = {
+    ctx,
+    calls: 0,
+    DO: new workerMod.LobbyDirectoryDO(ctx, {}),
+    /** Hibernation or a restart: only the storage stays. */
+    restart() { this.DO = new workerMod.LobbyDirectoryDO(ctx, {}); },
+    async mint(ip) {
+      const resp = await this.DO.fetch(new Request(AUTHORIZE_URL, { method: 'POST', body: JSON.stringify({ ip }) }));
+      return resp.json();
+    },
+    binding: {
+      idFromName: (name) => name,
+      get(id) {
+        assert.equal(id, 'global');
+        return { fetch: (request) => { directory.calls++; return directory.DO.fetch(request); } };
+      },
+    },
+  };
+  return directory;
+}
+
+/**
+ * A RelayRoomDO joined through its real /ws/room/ route, with the real directory and a fake Cloudflare
+ * TURN API. Every member gets an address of its own unless `join` names one.
+ */
+async function withRoom(turnEnv, run, { room = 'room1', apiReply } = {}) {
   const workerMod = await loadWorkerModule();
+  const directory = makeDirectory(workerMod);
+  const env = { LOBBY_DIRECTORY: directory.binding, ...turnEnv };
+  const addresses = new Map();
   const saved = { WebSocketPair: globalThis.WebSocketPair, Response: globalThis.Response, fetch: globalThis.fetch };
   const NodeResponse = globalThis.Response;
   let lastPair = null;
@@ -326,13 +358,15 @@ async function withRoom(env, run, { room = 'room1', apiReply } = {}) {
   const r = {
     ctx,
     apiCalls,
+    directory,
     workerMod,
     roomDO: new workerMod.RelayRoomDO(ctx, env),
     /** Hibernation: memory is gone, sockets and their attachments stay. */
     hibernate() { this.roomDO = new workerMod.RelayRoomDO(ctx, env); },
-    async join(query) {
+    async join(query, ip) {
+      if (!addresses.has(query)) addresses.set(query, `203.0.113.${addresses.size + 1}`);
       const resp = await this.roomDO.fetch(new Request(`https://relay.example/ws/room/${room}?${query}`, {
-        headers: { Upgrade: 'websocket' },
+        headers: { Upgrade: 'websocket', 'CF-Connecting-IP': ip ?? addresses.get(query) },
       }));
       assert.equal(resp.status, 101);
       return lastPair[1];
@@ -361,7 +395,7 @@ test('Worker: the blob routes are gone and there is no HTTP route for TURN crede
     };
     const cases = [
       ['PUT', '/api/room/room1/blob/a.SC2Map'], ['GET', '/api/room/room1/blob/a.SC2Map'],
-      ['GET', '/turn'], ['POST', '/api/turn'], ['POST', '/api/room/room1/turn'],
+      ['GET', '/turn'], ['POST', '/api/turn'], ['POST', '/api/room/room1/turn'], ['POST', '/internal/turn-mint'],
     ];
     for (const [method, route] of cases) {
       const request = () => new Request(`https://relay.example${route}`, { method, body: method === 'GET' ? undefined : 'x' });
@@ -462,6 +496,7 @@ test('TURN: the kill switch and missing secrets answer without calling the API',
     });
   }
   await withRoom({ ...TURN_ENV, TURN_DISABLED: 'false' }, async (r) => {
+    await r.join('role=peer&peerId=g_1');
     assert.equal((await r.askTurn(await r.join('role=host'))).type, 'turn_credentials');
   });
 });
@@ -497,6 +532,7 @@ test('TURN: 10 per room in an hour, whoever asks', async (t) => {
       assert.equal((await r.askTurn(peer)).type, 'turn_credentials');
       await r.roomDO.webSocketClose(peer); // leaving does not give the request back
     }
+    await r.join('role=peer&peerId=g_last');
     r.hibernate();
     assert.equal((await r.askTurn(host)).reason, 'rate_limited');
     t.mock.timers.tick(60 * 60 * 1000 - 1);
@@ -516,11 +552,116 @@ test('TURN: a failing API gives turn_unavailable without details, and still coun
   for (const apiReply of replies) {
     await withRoom(TURN_ENV, async (r) => {
       const host = await r.join('role=host');
+      await r.join('role=peer&peerId=g_1');
       for (let i = 0; i < 2; i++) {
         assert.deepEqual(await r.askTurn(host), { type: 'turn_unavailable', to: 'host', reason: 'error' });
       }
       assert.equal((await r.askTurn(host)).reason, 'rate_limited');
     }, { apiReply });
+  }
+});
+
+test('TURN: a solo room, or one with a single IP, is refused before anything is counted', async () => {
+  await withRoom(TURN_ENV, async (r) => {
+    const refused = async (ws) => assert.equal((await r.askTurn(ws)).reason, 'not_enough_peers');
+    const host = await r.join('role=host', '203.0.113.10');
+    await refused(host);
+
+    // The same member again from a new address, with its old socket still listed, is one member.
+    host.close = () => {};
+    const again = await r.join('role=host', '198.51.100.20');
+    await refused(again);
+
+    const same = await r.join('role=peer&peerId=g_1', '198.51.100.20');
+    await refused(again);
+    await refused(same);
+    await refused(await r.join('role=peer&peerId=g_2', '')); // no address: never counts
+    assert.equal(r.directory.calls, 0);
+    assert.equal(r.apiCalls.length, 0);
+
+    const other = await r.join('role=peer&peerId=g_3', '192.0.2.30');
+    assert.equal((await r.askTurn(same)).type, 'turn_credentials');
+    await r.roomDO.webSocketClose(other);
+    await refused(same);
+  });
+
+  await withRoom(TURN_ENV, async (r) => { // one IPv6 /64 is one caller, however it is written
+    const host = await r.join('role=host', '2001:db8:0:1::5');
+    await r.join('role=peer&peerId=g_1', '2001:0db8::1:aaaa:bbbb:cccc:dddd');
+    assert.equal((await r.askTurn(host)).reason, 'not_enough_peers');
+    await r.join('role=peer&peerId=g_2', '2001:db8:0:2::5');
+    assert.equal((await r.askTurn(host)).type, 'turn_credentials');
+  });
+});
+
+test('TURN: mint 201 of a day is refused, for every room, until 00:00 UTC', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 25, 22, 30) });
+  await withRoom(TURN_ENV, async (r) => {
+    const host = await r.join('role=host');
+    const peer = await r.join('role=peer&peerId=g_1');
+    // 199 at once from 199 addresses, then the 200th through the room
+    const early = await Promise.all(Array.from({ length: 199 }, (_, i) => r.directory.mint(`198.51.100.${i + 1}`)));
+    assert.ok(early.every((a) => a.ok === true));
+    assert.equal((await r.askTurn(peer)).type, 'turn_credentials');
+
+    assert.deepEqual(await r.askTurn(host), { type: 'turn_unavailable', to: 'host', reason: 'daily_limit' });
+    assert.equal(r.apiCalls.length, 1);
+    r.directory.restart();
+    assert.deepEqual(await r.directory.mint('192.0.2.1'), { ok: false, reason: 'daily_limit' });
+
+    t.mock.timers.setTime(Date.UTC(2026, 11, 25, 23, 59, 59, 999));
+    assert.equal((await r.directory.mint('192.0.2.1')).reason, 'daily_limit');
+    t.mock.timers.tick(1);
+    assert.equal((await r.askTurn(host)).type, 'turn_credentials');
+    // A burst past the limit gets exactly what is left of the new day
+    const burst = await Promise.all(Array.from({ length: 220 }, (_, i) => r.directory.mint(`192.0.2.${i + 1}`)));
+    assert.equal(burst.filter((a) => a.ok).length, 199);
+  });
+});
+
+test('TURN: the 11th mint in an hour from one IP is refused, across rooms and restarts', async (t) => {
+  const start = Date.UTC(2026, 11, 25, 12);
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  await withRoom(TURN_ENV, async (r) => {
+    const ip = '203.0.113.10';
+    for (let i = 0; i < 10; i++) assert.deepEqual(await r.directory.mint(ip), { ok: true }); // from other rooms
+    r.directory.restart();
+
+    const host = await r.join('role=host', '198.51.100.20');
+    const peer = await r.join('role=peer&peerId=g_1', ip);
+    assert.deepEqual(await r.askTurn(peer), { type: 'turn_unavailable', to: 'g_1', reason: 'ip_limit' });
+    assert.equal(r.apiCalls.length, 0);
+    assert.equal((await r.askTurn(host)).type, 'turn_credentials'); // only that address is out
+
+    t.mock.timers.setTime(start + 60 * 60 * 1000 - 1);
+    assert.equal((await r.directory.mint(ip)).reason, 'ip_limit');
+    t.mock.timers.tick(1);
+    assert.deepEqual(await r.directory.mint(ip), { ok: true });
+
+    // Addresses are deleted once their hour is over, without needing another request
+    const { ctx } = r.directory;
+    while (ctx.storage.getAlarm() > Date.now()) {
+      t.mock.timers.setTime(ctx.storage.getAlarm());
+      await r.directory.DO.alarm();
+    }
+    assert.deepEqual(ctx.storage.sql.exec('SELECT * FROM turn_callers').toArray(), []);
+  });
+});
+
+test('TURN: no answer, or a broken one, from the directory means no credentials', async () => {
+  const fetches = [
+    async () => { throw new Error('down'); },
+    async () => new Response('oops', { status: 500 }),
+    async () => Response.json({ ok: false }, { status: 404 }),
+  ];
+  const bindings = [undefined, ...fetches.map((fetch) => ({ idFromName: (n) => n, get: () => ({ fetch }) }))];
+  for (const LOBBY_DIRECTORY of bindings) {
+    await withRoom({ ...TURN_ENV, LOBBY_DIRECTORY }, async (r) => {
+      await r.join('role=host');
+      const peer = await r.join('role=peer&peerId=g_1');
+      assert.deepEqual(await r.askTurn(peer), { type: 'turn_unavailable', to: 'g_1', reason: 'error' });
+      assert.equal(r.apiCalls.length, 0);
+    });
   }
 });
 
@@ -559,13 +700,13 @@ test('GlobalRelay in Cloudflare mode publishes with hostToken, handles WS push, 
   // Simulate incoming Cloudflare WS snapshot + upsert + removed
   relay._handleCloudflareMessage({
     type: 'snapshot',
-    lobbies: [{ id: 'l1', name: 'Ladder 1v1', hostName: 'P1', hostIp: '86.100.12.199', lobbyPort: 7780 }],
+    lobbies: [{ id: 'l1', name: 'Ladder 1v1', hostName: 'P1', hostIp: '203.0.113.10', lobbyPort: 7780 }],
   });
   assert.equal(relay.getLobbies().length, 1);
 
   relay._handleCloudflareMessage({
     type: 'lobby_upsert',
-    lobby: { id: 'l2', name: 'Practice', hostName: 'P2', hostIp: '86.100.12.200', lobbyPort: 7781 },
+    lobby: { id: 'l2', name: 'Practice', hostName: 'P2', hostIp: '198.51.100.20', lobbyPort: 7781 },
   });
   assert.equal(relay.getLobbies().length, 2);
 
@@ -578,7 +719,7 @@ test('GlobalRelay in Cloudflare mode publishes with hostToken, handles WS push, 
     id: 'cf01',
     name: 'CF Test',
     hostName: 'Host',
-    hostIp: '86.100.12.199',
+    hostIp: '203.0.113.10',
     lobbyPort: 7780,
     hostMode: 'public',
   });

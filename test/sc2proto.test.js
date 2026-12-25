@@ -196,7 +196,7 @@ test('Global Directory Server + DirectoryClient auto-discovers hosted games with
       id: 'lobby123',
       name: 'Global 1v1 Ladder',
       hostName: 'Flash',
-      hostIp: '86.100.12.199',
+      hostIp: '203.0.113.10',
       lobbyPort: 7780,
       mapName: 'AcropolisLE',
       playerCount: 1,

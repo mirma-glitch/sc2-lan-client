@@ -16,7 +16,7 @@ The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data
 ### 3. PR 4: clean-up
 The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
 - **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
-- **Phase 4:** built. Left: an account-wide limit for TURN credentials in the Worker.
+- **Phase 4:** built. Left: deploy the Worker with the account-wide limits for TURN credentials.
 
 ## Later
 
