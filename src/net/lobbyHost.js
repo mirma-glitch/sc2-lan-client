@@ -5,7 +5,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { SimpleWSServer } = require('./wsServer');
-const { RelayLobbyHost, uploadMapToRelay } = require('./relayLobby');
+const { RelayLobbyHost } = require('./relayLobby');
 const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { describeHelperFailure } = require('../sc2/guestInputUnlock');
@@ -29,9 +29,7 @@ const LEAD_SETTLE_MS = 300; // between its first turn and the next member's join
 // A Caster further behind the match than this would show the others an old place on the map. The
 // delay never shrinks, so this is final for their current view.
 const MAX_CAMERA_DELAY_MS = 10000;
-// The Worker deletes an uploaded file after 15 min. Counted from the start of the upload, so a
-// peer that gets the URL at the last moment still has about 3 min to download.
-const RELAY_URL_REUSE_MS = 12 * 60 * 1000;
+const FILE_CHECKS = new Set(['ok', 'missing', 'different']);
 
 function isSamePc(ws) {
   return ws.remoteAddress === '127.0.0.1' || ws.remoteAddress === '::1';
@@ -71,7 +69,8 @@ function isHelperStateBlocked(state) {
  * Runs a dedicated HTTP + WebSocket server on the host's LAN IP so peers can:
  *  - Authenticate with optional salted SHA-256 lobby password
  *  - Join/leave player slots or spectator roster (Caster / Observer / Referee)
- *  - Download .SC2Map (/map) and .SC2Interface observer mod (/interface) over HTTP
+ *  - LAN lobbies only: download .SC2Map (/map) and .SC2Interface observer mod (/interface) over HTTP.
+ *    In Global lobbies every PC checks its own files by hash and reports the result (files_checked)
  *  - Exchange live pre-game lobby RTT pings and in-game UDP RTT telemetry
  *  - Receive synchronized multi-client PortConfig & launch signals (launch_prepare -> launch_join)
  */
@@ -126,7 +125,7 @@ class LobbyHost extends EventEmitter {
     this.slots = this._createInitialSlots(maxPlayers, hostName);
     this.spectators = []; // [{ peerId, name, role: 'observer'|'caster'|'referee', isHost, mapSynced, modSynced, pingMs, guestUnlockBlocked }]
     this.chat = [];
-    this.peers = new Map(); // peerId -> { ws, name, slotIndex, spectatorRole }
+    this.peers = new Map(); // peerId -> { ws, name, slotIndex, spectatorRole, files: { map, mod } }
     this.tunnels = new Map(); // peerId -> SC2Tunnel
 
     this.httpServer = null;
@@ -134,7 +133,6 @@ class LobbyHost extends EventEmitter {
     this.relayUrl = String(relayUrl || '').trim();
     this.lanOnly = Boolean(lanOnly); // no relay room, so the lobby is reachable by direct connection only
     this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
-    this._relayMapUrlCache = new Map(); // sha256 -> { promise, expiresAt }
     this.turn = null; // TurnCoordinator of the current launch
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
     this.virtual = null; // the Virtual Observer of the current launch, see _prepareVirtualObserver()
@@ -179,41 +177,32 @@ class LobbyHost extends EventEmitter {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
-  _buildMapMeta(mapObj) {
-    let sha256 = '';
-    if (mapObj.fullPath && fs.existsSync(mapObj.fullPath)) {
-      try {
-        sha256 = hashFileSha256(mapObj.fullPath);
-      } catch {
-        sha256 = '';
-      }
+  /** Hash and size as they are on disk now. An empty hash blocks the launch, see getLaunchReadiness(). */
+  _readFile(file) {
+    try {
+      return { sha256: hashFileSha256(file.fullPath), size: fs.statSync(file.fullPath).size };
+    } catch {
+      return { sha256: '', size: file.size || 0 };
     }
+  }
+
+  _buildMapMeta(mapObj) {
     return {
       name: mapObj.name,
       fileName: mapObj.fileName,
       relativePath: mapObj.relativePath,
       fullPath: mapObj.fullPath,
-      size: mapObj.size || 0,
-      sha256,
+      ...this._readFile(mapObj),
     };
   }
 
   _buildInterfaceMeta(modObj) {
     if (!modObj || !modObj.fileName) return null;
-    let sha256 = '';
-    if (modObj.fullPath && fs.existsSync(modObj.fullPath)) {
-      try {
-        sha256 = hashFileSha256(modObj.fullPath);
-      } catch {
-        sha256 = '';
-      }
-    }
     return {
       name: modObj.name,
       fileName: modObj.fileName,
       fullPath: modObj.fullPath,
-      size: modObj.size || 0,
-      sha256,
+      ...this._readFile(modObj),
     };
   }
 
@@ -286,6 +275,11 @@ class LobbyHost extends EventEmitter {
     if (req.url === '/info') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(this.getSummary()));
+      return;
+    }
+    if (!this.lanOnly && (req.url === '/map' || req.url === '/interface')) {
+      res.writeHead(403);
+      res.end('Files are only shared in LAN lobbies');
       return;
     }
     if (req.url === '/map') {
@@ -389,7 +383,7 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
@@ -418,7 +412,7 @@ class LobbyHost extends EventEmitter {
           role,
           isHost: false,
           mapSynced: Boolean(msg.hasMap),
-          modSynced: !this.observerInterface,
+          modSynced: this._hasMod(peerId),
           pingMs: null,
           helperState: specHelperState,
           sacState: specSacState,
@@ -426,7 +420,7 @@ class LobbyHost extends EventEmitter {
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._syncViewers();
@@ -492,10 +486,10 @@ class LobbyHost extends EventEmitter {
           found.entry.ready = Boolean(msg.ready);
         }
         this._broadcastState();
+      } else if (msg.type === 'files_checked') {
+        this._filesChecked(peerId, msg);
       } else if (msg.type === 'map_synced') {
-        found.entry.mapSynced = true;
-        this._syncViewers();
-        this._broadcastState();
+        this._filesChecked(peerId, { map: 'ok' });
       } else if (msg.type === 'unlock_result' && found.kind === 'slot') {
         found.entry.lastUnlockResult = {
           ok: msg.ok === true ? true : msg.ok === false ? false : null,
@@ -538,18 +532,8 @@ class LobbyHost extends EventEmitter {
           }
           this._broadcastState();
         }
-      } else if (msg.type === 'interface_synced' && found.kind === 'spectator') {
-        found.entry.modSynced = true;
-        this._syncViewers();
-        this._broadcastState();
-      } else if (msg.type === 'request_map_relay') {
-        this._handleMapRelayRequest(ws).catch(() => {
-          ws.send({ type: 'map_relay_url', error: 'Failed to upload map to relay' });
-        });
-      } else if (msg.type === 'request_interface_relay') {
-        this._handleInterfaceRelayRequest(ws).catch(() => {
-          ws.send({ type: 'interface_relay_url', error: 'Failed to upload observer mod to relay' });
-        });
+      } else if (msg.type === 'interface_synced') {
+        this._filesChecked(peerId, { mod: 'ok' });
       } else if (msg.type === 'assign_role' && this._isAdmin(peerId)) {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {
@@ -604,6 +588,40 @@ class LobbyHost extends EventEmitter {
     });
   }
 
+  /** `map` and `mod`: ok, missing or different. The hashes say which files were meant. */
+  _filesChecked(peerId, { map, mod, mapSha256, modSha256 }) {
+    const { files } = this.peers.get(peerId);
+    const { entry } = this._findPeerEntry(peerId);
+    const before = JSON.stringify([files, entry.mapSynced, entry.modSynced]);
+    // An answer about a file that has been replaced since says nothing; the next one is on its way.
+    const current = (sha, file) => sha === undefined || sha === (file?.sha256 || '');
+    if (FILE_CHECKS.has(map) && current(mapSha256, this.map)) {
+      files.map = map;
+      entry.mapSynced = map === 'ok';
+    }
+    if (FILE_CHECKS.has(mod) && current(modSha256, this.observerInterface)) {
+      files.mod = mod;
+      if (entry.modSynced !== undefined) entry.modSynced = this._hasMod(peerId);
+    }
+    if (JSON.stringify([files, entry.mapSynced, entry.modSynced]) === before) return;
+    this._syncViewers();
+    this._broadcastState();
+  }
+
+  /** Whether a spectator has the observer mod, or none is needed. */
+  _hasMod(peerId) {
+    return !this.observerInterface || peerId === 'host' || this.peers.get(peerId)?.files.mod === 'ok';
+  }
+
+  /** What is wrong with this person's copy of the map or mod, for the launch button. */
+  _fileBlocker({ peerId, name }, kind) {
+    const status = this.peers.get(peerId)?.files[kind];
+    const { fileName } = kind === 'map' ? this.map : this.observerInterface;
+    if (status === 'missing') return `${name} is missing ${fileName}`;
+    if (status === 'different') return `${name} has a different version of ${fileName}`;
+    return `Waiting for ${name} to sync ${kind === 'map' ? 'map' : 'observer mod'}`;
+  }
+
   setHostHelperStatus(helperStatus) {
     const nextState = normalizeHelperState(helperStatus);
     const nextSac = normalizeSacState(helperStatus);
@@ -655,7 +673,9 @@ class LobbyHost extends EventEmitter {
    * - Map must be selected and lobby must be in 'waiting' state.
    * - At least 2 active players (Human or AI) and at most 2 human players.
    * - EVERY occupied human Player slot must have ready === true AND mapSynced === true.
-   * - Every spectator must have mapSynced === true (and modSynced === true if an obs mod is set).
+   * - The same for every spectator who can watch live, plus modSynced === true if an obs mod is set.
+   *   Spectators who cannot watch never open the files, so theirs do not matter.
+   * - The host's own files must have a hash, because names prove nothing.
    */
   getLaunchReadiness() {
     if (this.status !== 'waiting') {
@@ -663,6 +683,9 @@ class LobbyHost extends EventEmitter {
     }
     if (!this.map) {
       return { canLaunch: false, blocker: 'Select a map before launching.' };
+    }
+    if (!this.map.sha256) {
+      return { canLaunch: false, blocker: `Cannot read ${this.map.fileName} on ${this.hostName}'s PC` };
     }
     const activePlayerSlots = this.slots.filter((s) => s.type === 'human' || s.type === 'ai');
     if (activePlayerSlots.length < 2) {
@@ -674,19 +697,20 @@ class LobbyHost extends EventEmitter {
     }
     for (const s of humanPlayerSlots) {
       if (!s.isHost && !s.mapSynced) {
-        return { canLaunch: false, blocker: `Waiting for ${s.name} to sync map` };
+        return { canLaunch: false, blocker: this._fileBlocker(s, 'map') };
       }
       if (!s.ready) {
         return { canLaunch: false, blocker: `Waiting for ${s.name} to click Ready` };
       }
     }
-    for (const sp of this.spectators) {
-      if (!sp.isHost && !sp.mapSynced) {
-        return { canLaunch: false, blocker: `Waiting for ${sp.name} to sync map` };
-      }
-      if (!sp.isHost && this.observerInterface && !sp.modSynced) {
-        return { canLaunch: false, blocker: `Waiting for ${sp.name} to sync observer mod` };
-      }
+    const { reasons } = this._checkLiveViewing();
+    const viewers = this.spectators.filter((sp) => !reasons.has(sp.peerId));
+    if (viewers.length && this.observerInterface && !this.observerInterface.sha256) {
+      return { canLaunch: false, blocker: `Cannot read ${this.observerInterface.fileName} on ${this.hostName}'s PC` };
+    }
+    for (const sp of viewers) {
+      if (!sp.mapSynced) return { canLaunch: false, blocker: this._fileBlocker(sp, 'map') };
+      if (!sp.modSynced) return { canLaunch: false, blocker: this._fileBlocker(sp, 'mod') };
     }
     return { canLaunch: true, blocker: null };
   }
@@ -918,7 +942,7 @@ class LobbyHost extends EventEmitter {
           role: targetRole,
           isHost: Boolean(s.isHost),
           mapSynced: Boolean(s.mapSynced),
-          modSynced: !this.observerInterface || Boolean(s.isHost),
+          modSynced: this._hasMod(s.peerId),
           pingMs: s.pingMs ?? null,
           helperState: s.helperState || 'probing',
           sacState: s.sacState || 'unknown',
@@ -1012,7 +1036,7 @@ class LobbyHost extends EventEmitter {
             role: 'observer',
             isHost: Boolean(displaced.isHost),
             mapSynced: Boolean(displaced.mapSynced),
-            modSynced: !this.observerInterface || Boolean(displaced.isHost),
+            modSynced: this._hasMod(displaced.peerId),
             pingMs: displaced.pingMs ?? null,
             helperState: displaced.helperState || 'probing',
             guestUnlockBlocked: Boolean(displaced.guestUnlockBlocked),
@@ -1089,27 +1113,33 @@ class LobbyHost extends EventEmitter {
   }
 
   setMap(mapObj) {
+    const before = this.map?.sha256;
     this.map = this._buildMapMeta(mapObj);
+    // The same content again: guests see no new hash, so they would not report it a second time.
+    const changed = !before || before !== this.map.sha256;
     for (const slot of this.slots) {
       if (slot.type === 'human') {
         slot.ready = false;
-        if (!slot.isHost) {
-          slot.mapSynced = false;
-        }
+        if (changed && !slot.isHost) slot.mapSynced = false;
       }
     }
-    for (const spec of this.spectators) {
-      if (!spec.isHost) spec.mapSynced = false;
+    if (changed) {
+      for (const spec of this.spectators) {
+        if (!spec.isHost) spec.mapSynced = false;
+      }
+      for (const peer of this.peers.values()) peer.files.map = null;
     }
     this._addSystemChat(`Map changed to ${this.map.name}`);
     this._broadcastState();
   }
 
   setObserverInterface(modObj) {
+    const before = this.observerInterface?.sha256;
     this.observerInterface = modObj ? this._buildInterfaceMeta(modObj) : null;
-    for (const spec of this.spectators) {
-      spec.modSynced = !this.observerInterface || Boolean(spec.isHost);
+    if (!before || before !== this.observerInterface?.sha256) {
+      for (const peer of this.peers.values()) peer.files.mod = null;
     }
+    for (const spec of this.spectators) spec.modSynced = this._hasMod(spec.peerId);
     this._addSystemChat(
       this.observerInterface
         ? `Observer mod set to ${this.observerInterface.name}`
@@ -1118,51 +1148,11 @@ class LobbyHost extends EventEmitter {
     this._broadcastState();
   }
 
-  /** Uploads once per key: peers asking at the same time share the upload, later ones its URL. */
-  _relayUploadUrl(cache, key, fileName, readData) {
-    const now = Date.now();
-    const cached = cache.get(key);
-    if (cached && now < cached.expiresAt) return cached.promise;
-    const entry = { promise: null, expiresAt: now + RELAY_URL_REUSE_MS };
-    entry.promise = uploadMapToRelay(this.id, fileName, readData(), { relayUrl: this.relayUrl }).then((url) => {
-      if (!url && cache.get(key) === entry) cache.delete(key); // failed, so the next request retries
-      return url;
-    });
-    cache.set(key, entry);
-    return entry.promise;
-  }
-
-  async _handleMapRelayRequest(ws) {
-    if (!this.map?.fullPath || !fs.existsSync(this.map.fullPath)) {
-      ws.send({ type: 'map_relay_url', error: 'Map file not found on host' });
-      return;
-    }
-    const { fullPath, fileName, sha256 } = this.map; // the host may pick another map during the upload
-    const url = await this._relayUploadUrl(this._relayMapUrlCache, sha256 || fileName, fileName, () => fs.readFileSync(fullPath));
-    if (url) {
-      ws.send({ type: 'map_relay_url', url, fileName, sha256 });
-    } else {
-      ws.send({ type: 'map_relay_url', error: 'Relay map upload failed' });
-    }
-  }
-
-  async _handleInterfaceRelayRequest(ws) {
-    if (!this.observerInterface?.fullPath || !fs.existsSync(this.observerInterface.fullPath)) {
-      ws.send({ type: 'interface_relay_url', error: 'Observer interface mod not found on host' });
-      return;
-    }
-    const { fullPath, fileName, sha256 } = this.observerInterface;
-    const url = await this._relayUploadUrl(this._relayMapUrlCache, `if:${sha256 || fileName}`, fileName, () => fs.readFileSync(fullPath));
-    if (url) {
-      ws.send({
-        type: 'interface_relay_url',
-        url,
-        fileName,
-        sha256,
-      });
-    } else {
-      ws.send({ type: 'interface_relay_url', error: 'Relay observer mod upload failed' });
-    }
+  /** The host's own Check again: tries to read a file that had no hash. */
+  recheckFiles() {
+    if (this.map && !this.map.sha256 && this._readFile(this.map).sha256) this.setMap(this.map);
+    const mod = this.observerInterface;
+    if (mod && !mod.sha256 && this._readFile(mod).sha256) this.setObserverInterface(mod);
   }
 
   addChat(sender, text, isSystem = false) {
@@ -1239,7 +1229,11 @@ class LobbyHost extends EventEmitter {
 
   /** What a spectator who could watch live is still waiting for, or null. */
   _viewerWaitsFor(spec) {
-    if (!spec.mapSynced || !spec.modSynced) return 'getting the map';
+    if (!spec.mapSynced || !spec.modSynced) {
+      const kind = spec.mapSynced ? 'mod' : 'map';
+      const wrong = ['missing', 'different'].includes(this.peers.get(spec.peerId)?.files[kind]);
+      return wrong ? `needs the host's version of ${(kind === 'map' ? this.map : this.observerInterface).fileName}` : 'getting the map';
+    }
     return this._viewerPaths.get(spec.peerId)?.state === 'checking' ? 'testing the direct connection' : null;
   }
 
@@ -1826,6 +1820,7 @@ class LobbyHost extends EventEmitter {
       realtime: this.realtime,
       status: this.status,
       hasPassword: this.hasPassword,
+      lanOnly: this.lanOnly, // true: guests download files from the host; false: they check their own
       hostHelperState: this.hostHelperState,
       hostUnlockBlocked: this.hostUnlockBlocked,
       bothUnlockBlocked: assignment.bothBlocked,
@@ -1855,6 +1850,7 @@ class LobbyHost extends EventEmitter {
         : null,
       slots: this.slots,
       spectators: this._spectatorsWithView(),
+      fileChecks: Object.fromEntries([...this.peers].map(([peerId, peer]) => [peerId, peer.files])),
       launchReadiness: this.getLaunchReadiness(),
       chat: this.chat,
     };

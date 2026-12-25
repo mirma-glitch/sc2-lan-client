@@ -197,12 +197,12 @@ function wsFor(port, hello) {
   });
 }
 
-async function lobby(t, { lobbyPort, base, player = {}, observer = {} }) {
+async function lobby(t, { lobbyPort, base, player = {}, observer = {}, lanOnly = false }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-mesh-'));
   const fullPath = path.join(dir, 'm.SC2Map');
   fs.writeFileSync(fullPath, 'MAP');
   const host = new LobbyHost({
-    name: 'N', hostName: 'H', hostIp: '127.0.0.1', lobbyPort, baseGamePort: base, maxPlayers: 2,
+    name: 'N', hostName: 'H', hostIp: '127.0.0.1', lobbyPort, baseGamePort: base, maxPlayers: 2, lanOnly,
     map: { name: 'M', fileName: 'm.SC2Map', relativePath: 'm.SC2Map', fullPath, size: 3 },
   });
   const port = await host.start();
@@ -554,7 +554,7 @@ test('LobbyHost: players on two PCs, with either one as Match Host', async (t) =
 });
 
 test('app as spectator: opens the live view, keeps it when the lobby closes, and closes it on leaving', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7895, base: 6600 });
+  const l = await lobby(t, { lobbyPort: 7895, base: 6600, lanOnly: true });
   const { host } = l;
   const daemon = new LocalAppDaemon();
   const runners = [];
@@ -588,7 +588,7 @@ test('app as spectator: opens the live view, keeps it when the lobby closes, and
   await until(() => host.spectators.length === 1 && host._viewers.size === 1, 'gone at the host');
   assert.equal(host.virtual.observer.stopped, false, 'the match does not notice');
 
-  const second = await lobby(t, { lobbyPort: 7896, base: 6620 });
+  const second = await lobby(t, { lobbyPort: 7896, base: 6620, lanOnly: true });
   await join(7896);
   await start(second);
   second.host.close();

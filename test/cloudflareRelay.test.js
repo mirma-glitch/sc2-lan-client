@@ -18,7 +18,6 @@ const {
 const {
   RelayLobbyHost,
   RelayLobbyClient,
-  uploadMapToRelay,
 } = require('../src/net/relayLobby');
 
 /**
@@ -390,36 +389,11 @@ test('GlobalRelay in Cloudflare mode publishes with hostToken, handles WS push, 
   assert.equal(delCall.headers.Authorization, 'Bearer tok_secret_123');
 });
 
-test('RelayLobbyHost, RelayLobbyClient, and uploadMapToRelay work end-to-end over Cloudflare Relay URL', async () => {
-  const blobs = new Map();
+test('RelayLobbyHost and RelayLobbyClient work end-to-end over Cloudflare Relay URL', async () => {
   let hostSocket = null;
   const peerSockets = new Map();
 
   const server = http.createServer((req, res) => {
-    const urlObj = new URL(req.url, 'http://127.0.0.1');
-    const m = /^\/api\/room\/([^/]+)\/blob\/([^/]+)$/.exec(urlObj.pathname);
-    if (m && req.method === 'PUT') {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
-        const buf = Buffer.concat(chunks);
-        blobs.set(`${m[1]}:${m[2]}`, buf);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, size: buf.length }));
-      });
-      return;
-    }
-    if (m && req.method === 'GET') {
-      const buf = blobs.get(`${m[1]}:${m[2]}`);
-      if (!buf) {
-        res.writeHead(404);
-        res.end('Not found');
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-      res.end(buf);
-      return;
-    }
     res.writeHead(404);
     res.end();
   });
@@ -484,16 +458,6 @@ test('RelayLobbyHost, RelayLobbyClient, and uploadMapToRelay work end-to-end ove
     const clientGotWelcome = await clientRecvPromise;
     assert.equal(clientGotWelcome.type, 'welcome');
     assert.equal(clientGotWelcome.peerId, 'p2');
-
-    // Test binary map/replay blob upload & download through Cloudflare Relay URL
-    const sampleBuf = Buffer.from('SC2MAP_BINARY_PAYLOAD_123456');
-    const uploadedUrl = await uploadMapToRelay('room_cf_1', 'Acropolis LE.SC2Map', sampleBuf, { relayUrl: baseUrl });
-    assert.ok(uploadedUrl && uploadedUrl.startsWith(`${baseUrl}/api/room/room_cf_1/blob/`));
-
-    const dlResp = await fetch(uploadedUrl);
-    assert.equal(dlResp.status, 200);
-    const dlBuf = Buffer.from(await dlResp.arrayBuffer());
-    assert.equal(Buffer.compare(dlBuf, sampleBuf), 0);
   } finally {
     if (relayClient) relayClient.close(false);
     relayHost.close();

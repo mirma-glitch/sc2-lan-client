@@ -433,7 +433,7 @@ function pc(t, options = {}) {
   const v = new LiveViewer({
     ...options,
     send: (m) => sent.push(m),
-    prepareFiles: async () => 'C:/map',
+    prepareFiles: async () => ({ mapFullPath: 'C:/map' }),
     onView: (x) => log.push(x),
     onRunner: (r, message, failed) => log.push({ open: Boolean(r), message, failed }),
     createRunner: () => {

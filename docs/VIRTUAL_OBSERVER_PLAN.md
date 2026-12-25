@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3, 3B, 4a and 4b built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4c.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3, 3B and 4a-4c built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4d.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -464,6 +464,15 @@ Only after Phase 3 passes. One commit per step.
 - Show the affected person where to put the file, with a **Check again** button.
 - Remove `uploadMapToRelay`, `_relayUploadUrl`, `_relayMapUrlCache`, `request_map_relay`, `request_interface_relay`, their replies and the tests for them.
 - README: "Only the Host needs the map" becomes true for LAN lobbies only.
+
+**Built 2026-12-25** (unit tests only, no SC2 launched, not tried between two PCs). Everything listed is done. What the list does not say:
+- `files_checked` also carries `mapSha256` and `modSha256`, so an answer about a file the host has replaced since is ignored. The state has `fileChecks` by peer. LAN guests still send `map_synced` and `interface_synced`.
+- `UNAVAILABLE` spectators no longer block the launch over files (left over from 4a).
+- The viewer's SC2 gets the exact mod file that matched. Before, it was looked up by name and could be another one.
+- Two old stalls are gone: choosing the same map again, and a player with the mod becoming a spectator.
+- A host with an unreadable file sees the banner too; its **Check again** reads the file again.
+- Mixed app versions: an older guest without the file waits at "sync map" in a Global lobby. Everyone should update.
+- The Worker still has its file storage until 4e; no code here uses it.
 
 **4d. No relay traffic during a match**
 - From launch until the lobby is waiting again, with a relayed connection: no `lobby_ping`, no `ping_report`, and no state broadcast for a ping change. RTT comes from the UDP tunnel and is shown locally.

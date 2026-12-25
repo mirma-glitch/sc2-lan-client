@@ -591,6 +591,7 @@ function renderRoom() {
     }
   }
 
+  renderFilesBanner();
   renderViewBar();
 
   // Players Slots
@@ -649,11 +650,7 @@ function renderRoom() {
       }
       if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
       if (slot.type === 'human' && !slot.isHost) {
-        badges.push(
-          slot.mapSynced
-            ? '<span class="mini-tag ready">MAP OK</span>'
-            : '<span class="mini-tag syncing">SYNCING MAP</span>'
-        );
+        badges.push(formatFileBadgeHtml('MAP', slot.mapSynced, lobby.fileChecks?.[slot.peerId]?.map));
       }
 
       return `
@@ -709,9 +706,10 @@ function renderRoom() {
           }
           if (sp.steersCamera) badges.push('<span class="mini-tag role-caster" title="Viewers can follow this camera: 3 in StarCraft II, C to stop or go on">CAMERA</span>');
           if (!sp.isHost) {
-            badges.push(sp.mapSynced ? '<span class="mini-tag ready">MAP OK</span>' : '<span class="mini-tag syncing">SYNCING MAP</span>');
+            const checks = lobby.fileChecks?.[sp.peerId];
+            badges.push(formatFileBadgeHtml('MAP', sp.mapSynced, checks?.map));
             if (lobby.observerInterface) {
-              badges.push(sp.modSynced ? '<span class="mini-tag ready">MOD OK</span>' : '<span class="mini-tag syncing">SYNCING MOD</span>');
+              badges.push(formatFileBadgeHtml('MOD', sp.modSynced, checks?.mod));
             }
           }
           const roleCtrl = canAssignRoles
@@ -1373,6 +1371,64 @@ document.getElementById('btn-autodetect-sc2')?.addEventListener('click', async (
     btn.textContent = 'Auto-Detect';
   }
 });
+
+document.getElementById('btn-check-files')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-check-files');
+  btn.disabled = true;
+  try {
+    await api('/api/lobby/action', { action: 'check_files' });
+    toast('Files checked');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/** `kind`: MAP or MOD. `status` is known in Global lobbies only. */
+function formatFileBadgeHtml(kind, synced, status) {
+  if (synced) return `<span class="mini-tag ready">${kind} OK</span>`;
+  if (status === 'missing') return `<span class="mini-tag sac-blocked" title="Not found on their PC">${kind} MISSING</span>`;
+  if (status === 'different') return `<span class="mini-tag sac-blocked" title="Their file is not the same as the host's">WRONG ${kind}</span>`;
+  return `<span class="mini-tag syncing">SYNCING ${kind}</span>`;
+}
+
+/** The files this PC has to fix before it can play or watch: [{ file, status, folders }]. */
+function findFileProblems() {
+  const { state: lobby, myPeerId, role } = state.room;
+  const env = state.env || {};
+  const maps = [env.sc2Root && `${env.sc2Root}\\Maps`, env.mapsDir].filter(Boolean);
+  const mods = [env.interfacesDir, 'Documents\\StarCraft II\\Interfaces'].filter(Boolean);
+  const wanted = [
+    { file: lobby.map, kind: 'map', folders: maps },
+    { file: lobby.observerInterface, kind: 'mod', folders: mods },
+  ].filter((w) => w.file);
+  if (role === 'host') {
+    return wanted.filter((w) => !w.file.sha256).map((w) => ({ file: w.file.fileName, status: 'unreadable', folders: w.folders }));
+  }
+  const me = (lobby.spectators || []).find((sp) => sp.peerId === myPeerId);
+  if (me?.view?.mode === 'unavailable') return []; // cannot watch, so needs no files
+  const checks = lobby.fileChecks?.[myPeerId] || {};
+  return wanted
+    .filter((w) => (w.kind === 'map' || me) && ['missing', 'different'].includes(checks[w.kind]))
+    .map((w) => ({ file: w.file.fileName, status: checks[w.kind], folders: w.folders }));
+}
+
+function renderFilesBanner() {
+  const problems = findFileProblems();
+  document.getElementById('room-files-banner').classList.toggle('hidden', !problems.length);
+  if (!problems.length) return;
+  const what = {
+    missing: (f) => `You are missing ${f}`,
+    different: (f) => `You have a different version of ${f}`,
+    unreadable: (f) => `Cannot read ${f} on this PC`,
+  };
+  document.getElementById('room-files-title').textContent = problems.map((p) => what[p.status](p.file)).join('. ');
+  const where = problems.map((p) => `${p.file} in ${p.folders.join(' or ')}`).join('; ');
+  document.getElementById('room-files-help').textContent = state.room.role === 'host'
+    ? `Put ${where}. Then click Check again.`
+    : `Global lobbies do not send files. Get the exact file from the host and put ${where}. Then click Check again.`;
+}
 
 /** How a spectator sees the match: [css class, label, explanation]. */
 function observerViewLabel({ mode, reason }) {

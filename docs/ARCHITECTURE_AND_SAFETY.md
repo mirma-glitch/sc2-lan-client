@@ -26,8 +26,8 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | File | Responsibility |
 |---|---|
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
-| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info`, `/map`, `/interface` |
-| [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages and file uploads over the relay |
+| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info` and, in LAN lobbies only, `/map` and `/interface` |
+| [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
 | [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC |
@@ -65,7 +65,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 ## 3. Match lifecycle
 
 1. **Startup.** `Launch-SC2-LAN.bat` starts the server hidden through the inbox `powershell.exe` (no wrapper executable or script host, for Smart App Control); `scripts/launch.js` checks the port, rotates `data/server.log` and opens the UI as an Edge or Chrome `--app` window with its own profile. `src/appWindow.js` finds that browser process by its profile path, closes it on quitting (never by force) and, if the user closes it while no lobby or match is active, stops the server. The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
-2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Missing maps sync to `<SC2>\Maps\SC2LAN\`. Launch stays blocked until every human player is Ready and everyone, spectators included, has the map and any observer mod; changing map, race or slot clears Ready.
+2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Everyone needs the host's exact map, and viewers also its observer mod ([below](#maps-and-observer-mods)). Launch stays blocked until every human player is Ready and has the map, and every spectator who can watch live has the map and any observer mod; changing map, race or slot clears Ready.
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
 4. **Agreement.** `launch_prepare` opens the tunnels. The players' PCs measure their connection and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
@@ -73,6 +73,18 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
 
 If either PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on both. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
+
+### Maps and observer mods
+
+| Lobby | Rule |
+|---|---|
+| LAN (`lanOnly`, includes VPN) | A guest without an identical copy downloads it from the host over HTTP (`/map`, `/interface`) |
+| Global, direct or relayed | No file is sent; both paths answer 403. Each PC checks its own files and reports `files_checked { map, mod }`: `ok`, `missing` or `different` |
+
+- Files are compared by hash across **all** local copies, so two files with one name are not a problem. A name alone is never trusted. Hashes are cached by path, size and time.
+- `different` means a local file has the right name but not the right content. The launch blocker names the person and the file, and that person gets a **Check again** button.
+- If the host cannot read its own file, there is no hash and the launch is blocked.
+- The map in use is copied to `<SC2>\Maps\SC2LAN\`.
 
 ### Match traffic
 
@@ -82,7 +94,7 @@ If either PC cannot confirm a scaled turn length or an observed start, `launch_a
 | Relay | Direct UDP with FEC | Reliable TCP-over-UDP (`SC2T` / `SC2F` / `SC2K`) on the same direct UDP path |
 | Live viewer, from the lobby host | None | Match history over the lobby WebSocket, or over direct UDP (`SC2T`, with a random token on every packet) in a relay lobby |
 
-**The cloud relay never carries match traffic.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator's view is `UNAVAILABLE`.
+**The cloud relay never carries match traffic, maps or observer mods.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator's view is `UNAVAILABLE`.
 
 ### Lobby list timing
 

@@ -22,7 +22,8 @@ const {
   pickPreferredBaseVersion,
   browseForFolder,
   listMaps,
-  hashFileSha256,
+  listMapFiles,
+  findFileByHash,
   getLocalNetworkInterfaces,
   detectPublicIp,
   listReplays,
@@ -32,6 +33,7 @@ const {
   detectSC2DocsDir,
   getInterfacesDir,
   listObserverInterfaces,
+  listObserverInterfaceFiles,
 } = require('./sc2/detector');
 const {
   SC2MatchRunner,
@@ -109,12 +111,11 @@ class LocalAppDaemon {
     this.guestLobbyState = null;
     this.guestRemoteBaseUrl = null;
     this.guestSyncedMapPath = null;
+    this.guestSyncedModPath = null;
     this.guestTunnel = null;
     this.guestPendingTunnelMsgs = [];
     this.guestPingTimer = null;
     this.guestPingMs = null;
-    this._pendingRelayMapResolver = null;
-    this._pendingRelayInterfaceResolver = null;
 
     // Active SC2 match runner
     this.matchRunner = null;
@@ -240,6 +241,7 @@ class LocalAppDaemon {
         versions,
         maps,
         interfaces,
+        mapsDir: path.join(PROJECT_ROOT, 'maps'),
         interfacesDir,
         observerInterfaces,
         publicIp: this.publicIp,
@@ -886,24 +888,6 @@ class LocalAppDaemon {
           return;
         }
 
-        if (msg.type === 'map_relay_url') {
-          if (this._pendingRelayMapResolver) {
-            const fn = this._pendingRelayMapResolver;
-            this._pendingRelayMapResolver = null;
-            fn(msg);
-          }
-          return;
-        }
-
-        if (msg.type === 'interface_relay_url') {
-          if (this._pendingRelayInterfaceResolver) {
-            const fn = this._pendingRelayInterfaceResolver;
-            this._pendingRelayInterfaceResolver = null;
-            fn(msg);
-          }
-          return;
-        }
-
         if (msg.type === 'lobby_pong' && typeof msg.ts === 'number') {
           const rtt = Math.max(1, Date.now() - msg.ts);
           this.guestPingMs = this.guestPingMs === null ? rtt : Math.round(this.guestPingMs * 0.6 + rtt * 0.4);
@@ -926,22 +910,17 @@ class LocalAppDaemon {
           this.guestPingMs = null;
           this._startGuestLobbyPing(ws);
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
-          this._syncGuestMap(msg.state.map).catch(() => {});
-          if (msg.state.observerInterface) {
-            this._syncGuestInterface(msg.state.observerInterface).catch(() => {});
-          }
+          this._syncGuestFiles();
           resolve();
         } else if (msg.type === 'state') {
           const prevSha = this.guestLobbyState?.map?.sha256;
           const prevModSha = this.guestLobbyState?.observerInterface?.sha256;
           this.guestLobbyState = msg.state;
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
-          if (msg.state.map && msg.state.map.sha256 !== prevSha) {
-            this._syncGuestMap(msg.state.map).catch(() => {});
-          }
-          if (msg.state.observerInterface && msg.state.observerInterface.sha256 !== prevModSha) {
-            this._syncGuestInterface(msg.state.observerInterface).catch(() => {});
-          }
+          this._syncGuestFiles({
+            map: Boolean(msg.state.map && msg.state.map.sha256 !== prevSha),
+            mod: Boolean(msg.state.observerInterface && msg.state.observerInterface.sha256 !== prevModSha),
+          });
         } else if (msg.type === 'auth_error') {
           if (!settled) {
             settled = true;
@@ -1024,8 +1003,78 @@ class LocalAppDaemon {
     });
   }
 
+  _sendToHost(msg) {
+    if (this.guestWs?.readyState === 1) this.guestWs.send(JSON.stringify(msg));
+  }
+
+  /** Gets the lobby's files ready: LAN lobbies download what is missing, Global ones only check. */
+  _syncGuestFiles({ map = true, mod = true } = {}) {
+    const state = this.guestLobbyState;
+    if (!map && !mod) return;
+    if (this._checksOwnFiles()) {
+      try {
+        this._checkGuestFiles(state);
+      } catch (err) {
+        console.warn(`[SC2 LAN Client] Could not check the map files: ${err.message}`);
+      }
+      return;
+    }
+    if (map) this._syncGuestMap(state.map).catch(() => {});
+    if (mod) this._syncGuestInterface(state.observerInterface).catch(() => {});
+  }
+
+  /** Global lobbies never send files. A host with an older app version does not say which kind it is. */
+  _checksOwnFiles() {
+    return this.guestLobbyState?.lanOnly === false;
+  }
+
+  /** Global lobby: compares this PC's files with the host's hashes and tells the host the result. */
+  _checkGuestFiles({ map, observerInterface }) {
+    const { sc2Root: configured } = this.configStore.get();
+    const sc2Root = configured || detectSC2Root();
+    // Without a hash from the host there is nothing to compare, and the host blocks the launch itself.
+    const check = (wanted, list) => (wanted?.sha256 ? findFileByHash(list(), wanted) : { status: wanted ? null : 'ok', file: null });
+    const mapCheck = check(map, () => listMapFiles(sc2Root, PROJECT_ROOT));
+    const modCheck = check(observerInterface, () => listObserverInterfaceFiles(PROJECT_ROOT, sc2Root));
+    this.guestSyncedMapPath = mapCheck.file ? this._stageMap(mapCheck.file.fullPath, map.fileName, sc2Root) : null;
+    this.guestSyncedModPath = modCheck.file?.fullPath || null;
+    this._sendToHost({
+      type: 'files_checked',
+      map: mapCheck.status,
+      mod: modCheck.status,
+      mapSha256: map?.sha256 || '',
+      modSha256: observerInterface?.sha256 || '',
+    });
+  }
+
+  /** Copies a map to where SC2 looks for it. Returns the path to use. */
+  _stageMap(sourcePath, fileName, sc2Root) {
+    if (!sc2Root) return sourcePath;
+    const stagePath = path.join(sc2Root, 'Maps', 'SC2LAN', path.basename(fileName));
+    try {
+      fs.mkdirSync(path.dirname(stagePath), { recursive: true });
+      if (path.resolve(sourcePath).toLowerCase() !== path.resolve(stagePath).toLowerCase()) {
+        fs.copyFileSync(sourcePath, stagePath);
+      }
+      return stagePath;
+    } catch {
+      return sourcePath;
+    }
+  }
+
+  /** The map for a launch. Never starts SC2 with a file that is not the host's. */
+  async _guestMapPath(mapMeta) {
+    const mapPath = this.guestSyncedMapPath || (await this._syncGuestMap(mapMeta));
+    if (!mapPath) throw new Error(`${mapMeta.fileName} is not on this PC, or it is a different version`);
+    return mapPath;
+  }
+
   async _syncGuestMap(mapMeta) {
     if (!mapMeta || !mapMeta.fileName) return null;
+    if (this._checksOwnFiles()) {
+      this._checkGuestFiles({ map: mapMeta, observerInterface: this.guestLobbyState.observerInterface });
+      return this.guestSyncedMapPath;
+    }
     const config = this.configStore.get();
     const sc2Root = config.sc2Root || detectSC2Root();
     if (!sc2Root) return null;
@@ -1034,33 +1083,16 @@ class LocalAppDaemon {
     const sc2StageDir = path.join(sc2Root, 'Maps', 'SC2LAN');
     const sc2StagePath = path.join(sc2StageDir, safeFileName);
 
-    const stageIntoSC2Maps = (sourcePath) => {
-      try {
-        if (!fs.existsSync(sc2StageDir)) fs.mkdirSync(sc2StageDir, { recursive: true });
-        if (path.resolve(sourcePath).toLowerCase() !== path.resolve(sc2StagePath).toLowerCase()) {
-          fs.copyFileSync(sourcePath, sc2StagePath);
-        }
-        return sc2StagePath;
-      } catch {
-        return sourcePath;
-      }
-    };
-
-    // 1. Check if we already have a matching map locally (in app maps/ or SC2/Maps/)
-    const localMaps = listMaps(sc2Root, PROJECT_ROOT);
-    for (const m of localMaps) {
-      if (m.fileName.toLowerCase() === safeFileName.toLowerCase()) {
-        if (!mapMeta.sha256 || hashFileSha256(m.fullPath) === mapMeta.sha256) {
-          this.guestSyncedMapPath = stageIntoSC2Maps(m.fullPath);
-          if (this.guestWs && this.guestWs.readyState === 1) {
-            this.guestWs.send(JSON.stringify({ type: 'map_synced' }));
-          }
-          return this.guestSyncedMapPath;
-        }
-      }
+    // 1. Use an identical local copy, whatever its name
+    const { file } = findFileByHash(listMapFiles(sc2Root, PROJECT_ROOT), mapMeta);
+    if (file) {
+      this.guestSyncedMapPath = this._stageMap(file.fullPath, safeFileName, sc2Root);
+      this._sendToHost({ type: 'map_synced' });
+      return this.guestSyncedMapPath;
     }
 
-    // 2. Download .SC2Map from Host (over HTTP directly, or via Relay upload if host is behind NAT)
+    // 2. LAN lobby: download it from the host, directly
+    if (!this.guestRemoteBaseUrl || this.guestWs?.isRelay) return null;
     const fallbackDir = path.join(PROJECT_ROOT, 'maps', 'SC2LAN');
     let destPath = sc2StagePath;
     try {
@@ -1070,29 +1102,8 @@ class LocalAppDaemon {
       destPath = path.join(fallbackDir, safeFileName);
     }
 
-    let downloadUrl = this.guestRemoteBaseUrl ? `${this.guestRemoteBaseUrl}/map` : null;
-    if (this.guestWs?.isRelay) {
-      this._setMatchStatus('syncing', `Requesting map ${safeFileName} via relay...`);
-      const relayInfo = await new Promise((resolve) => {
-        const t = setTimeout(() => {
-          this._pendingRelayMapResolver = null;
-          resolve({ error: 'Timed out waiting for host map upload' });
-        }, 30000);
-        this._pendingRelayMapResolver = (msg) => {
-          clearTimeout(t);
-          resolve(msg);
-        };
-        this.guestWs.send(JSON.stringify({ type: 'request_map_relay' }));
-      });
-      if (!relayInfo?.url) {
-        throw new Error(relayInfo?.error || 'Failed to obtain relay map URL');
-      }
-      downloadUrl = relayInfo.url;
-    }
-
-    if (!downloadUrl) return null;
     this._setMatchStatus('syncing', `Downloading map ${safeFileName}...`);
-    const resp = await fetch(downloadUrl);
+    const resp = await fetch(`${this.guestRemoteBaseUrl}/map`);
     if (!resp.ok) {
       throw new Error(`Failed to download map (${resp.status})`);
     }
@@ -1101,9 +1112,7 @@ class LocalAppDaemon {
     this.guestSyncedMapPath = destPath;
     this._setMatchStatus('idle', `Map synced: ${safeFileName}`);
 
-    if (this.guestWs && this.guestWs.readyState === 1) {
-      this.guestWs.send(JSON.stringify({ type: 'map_synced' }));
-    }
+    this._sendToHost({ type: 'map_synced' });
     return destPath;
   }
 
@@ -1128,50 +1137,33 @@ class LocalAppDaemon {
     if (!modMeta || !modMeta.fileName) return null;
     const safeFileName = path.basename(modMeta.fileName);
 
-    // 1. Check if we already have this .SC2Interface locally
-    const localMods = listObserverInterfaces(PROJECT_ROOT);
-    for (const m of localMods) {
-      if (m.fileName.toLowerCase() === safeFileName.toLowerCase()) {
-        if (!modMeta.sha256 || hashFileSha256(m.fullPath) === modMeta.sha256) {
-          if (this.guestWs && this.guestWs.readyState === 1) {
-            this.guestWs.send(JSON.stringify({ type: 'interface_synced' }));
-          }
-          return m.fullPath;
-        }
-      }
+    if (this._checksOwnFiles()) {
+      this._checkGuestFiles({ map: this.guestLobbyState.map, observerInterface: modMeta });
+      return this.guestSyncedModPath;
     }
 
-    // 2. Download .SC2Interface from Host (over HTTP directly, or via Relay upload if host is behind NAT)
-    let downloadUrl = this.guestRemoteBaseUrl ? `${this.guestRemoteBaseUrl}/interface` : null;
-    if (this.guestWs?.isRelay) {
-      const relayInfo = await new Promise((resolve) => {
-        const t = setTimeout(() => {
-          this._pendingRelayInterfaceResolver = null;
-          resolve({ error: 'Timed out waiting for host observer mod upload' });
-        }, 30000);
-        this._pendingRelayInterfaceResolver = (msg) => {
-          clearTimeout(t);
-          resolve(msg);
-        };
-        this.guestWs.send(JSON.stringify({ type: 'request_interface_relay' }));
-      });
-      if (!relayInfo?.url) return null;
-      downloadUrl = relayInfo.url;
+    // 1. Use an identical local copy, whatever its name
+    const sc2Root = this.configStore.get().sc2Root || detectSC2Root();
+    const { file } = findFileByHash(listObserverInterfaceFiles(PROJECT_ROOT, sc2Root), modMeta);
+    if (file) {
+      this.guestSyncedModPath = file.fullPath;
+      this._sendToHost({ type: 'interface_synced' });
+      return file.fullPath;
     }
 
-    if (!downloadUrl) return null;
+    // 2. LAN lobby: download it from the host, directly
+    if (!this.guestRemoteBaseUrl || this.guestWs?.isRelay) return null;
     const docsDir = detectSC2DocsDir();
     const targetDir = docsDir ? path.join(docsDir, 'Interfaces') : getInterfacesDir(PROJECT_ROOT);
     if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
     const destPath = path.join(targetDir, safeFileName);
 
-    const resp = await fetch(downloadUrl);
+    const resp = await fetch(`${this.guestRemoteBaseUrl}/interface`);
     if (!resp.ok) return null;
     const arrayBuf = await resp.arrayBuffer();
     fs.writeFileSync(destPath, Buffer.from(arrayBuf));
-    if (this.guestWs && this.guestWs.readyState === 1) {
-      this.guestWs.send(JSON.stringify({ type: 'interface_synced' }));
-    }
+    this.guestSyncedModPath = destPath;
+    this._sendToHost({ type: 'interface_synced' });
     return destPath;
   }
 
@@ -1212,9 +1204,8 @@ class LocalAppDaemon {
     this.guestLobbyState = null;
     this.guestRemoteBaseUrl = null;
     this.guestSyncedMapPath = null;
+    this.guestSyncedModPath = null;
     this.guestPingMs = null;
-    this._pendingRelayMapResolver = null;
-    this._pendingRelayInterfaceResolver = null;
     this.globalPublishStatus = null;
     this.lastUnlockResult = null;
     this.activeIsSc2Guest = false;
@@ -1241,6 +1232,8 @@ class LocalAppDaemon {
         this.lobbyHost.addSlot();
       } else if (action === 'remove_slot') {
         this.lobbyHost.removeSlot();
+      } else if (action === 'check_files') {
+        this.lobbyHost.recheckFiles();
       } else if (action === 'set_map') {
         const config = this.configStore.get();
         const maps = listMaps(config.sc2Root || detectSC2Root(), PROJECT_ROOT);
@@ -1275,6 +1268,8 @@ class LocalAppDaemon {
         } else {
           this.guestWs.send(JSON.stringify({ type: 'set_ready', ready: Boolean(body.ready) }));
         }
+      } else if (action === 'check_files') {
+        this._syncGuestFiles();
       } else if (action === 'assign_role') {
         this.guestWs.send(JSON.stringify({
           type: 'assign_role',
@@ -1560,7 +1555,7 @@ class LocalAppDaemon {
     const sc2Root = config.sc2Root || detectSC2Root();
     if (!sc2Root) throw new Error('StarCraft II installation not found.');
 
-    const mapPath = this.guestSyncedMapPath || (await this._syncGuestMap(launchMsg.map));
+    const mapPath = await this._guestMapPath(launchMsg.map);
     const mySlot =
       launchMsg.slots.find((s) => s.peerId === this.guestPeerId) ||
       (this.guestSlotIndex !== null ? launchMsg.slots[this.guestSlotIndex] : null) || {
@@ -1628,7 +1623,7 @@ class LocalAppDaemon {
     const sc2Root = config.sc2Root || detectSC2Root();
     if (!sc2Root) throw new Error('StarCraft II installation not found.');
 
-    const mapPath = this.guestSyncedMapPath || (await this._syncGuestMap(launchMsg.map));
+    const mapPath = await this._guestMapPath(launchMsg.map);
     const mySlot =
       launchMsg.slots.find((s) => s.peerId === this.guestPeerId) ||
       (this.guestSlotIndex !== null ? launchMsg.slots[this.guestSlotIndex] : null) || {
@@ -1703,8 +1698,8 @@ class LocalAppDaemon {
         return new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
       },
       prepareFiles: async ({ map, observerInterface }) => {
-        if (observerInterface) await this._syncGuestInterface(observerInterface).catch(() => {});
-        return this.guestSyncedMapPath || this._syncGuestMap(map);
+        const observerInterfacePath = observerInterface ? await this._syncGuestInterface(observerInterface).catch(() => null) : null;
+        return { mapFullPath: await this._guestMapPath(map), observerInterfacePath };
       },
       onView: (view) => {
         this.liveView = view;

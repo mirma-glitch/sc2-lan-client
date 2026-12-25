@@ -6,7 +6,7 @@ How spectators watch a match today, what was measured, and the engine findings b
 
 ## 1. Roles
 
-Up to 6 spectators can join a lobby. They take no player slot and need no Ready, but launch waits until they have the map and any observer mod.
+Up to 6 spectators can join a lobby. They take no player slot and need no Ready, but launch waits until those who can watch live have the map and any observer mod. In a Global lobby they need their own copies ([rules](ARCHITECTURE_AND_SAFETY.md#maps-and-observer-mods)).
 
 | Role | Watching | Lobby rights |
 |---|---|---|
@@ -16,7 +16,7 @@ Up to 6 spectators can join a lobby. They take no player slot and need no Ready,
 
 - The lobby host can take a spectator role but cannot watch their own lobby.
 - Every member's ping is shown in the lobby and during the match.
-- The host can pick an `.SC2Interface` observer mod; it syncs to spectators and is set in their `Variables.txt`. SC2 ignores that setting for API replays. Whether the live view shows it was not tested.
+- The host can pick an `.SC2Interface` observer mod; spectators download it in LAN lobbies and need their own copy in Global ones. It is set in their `Variables.txt`. SC2 ignores that setting for API replays. Whether the live view shows it was not tested.
 
 ## 2. Live view
 

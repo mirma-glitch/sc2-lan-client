@@ -16,7 +16,7 @@ class LiveViewer {
    * @param {object} o
    * @param {(msg: object) => void} o.send  to the lobby host
    * @param {() => object} o.createRunner  a new SC2MatchRunner
-   * @param {(launch: object) => Promise<string>} o.prepareFiles  resolves with the map's path
+   * @param {(launch: object) => Promise<{ mapFullPath: string, observerInterfacePath?: string }>} o.prepareFiles
    * @param {(view: object|null) => void} o.onView  { state: waiting|live|ended, behindMs, lead: null|'follow'|'steer' } or null
    * @param {(runner: object|null, message: string, failed: boolean) => void} o.onRunner  a view opened (runner) or closed
    * @param {() => { send: Function, queued: Function }|null} o.directLink  the lobby connection, if it is not a relay
@@ -107,7 +107,7 @@ class LiveViewer {
 
     try {
       const portConfig = await feed.open();
-      const mapFullPath = await this.prepareFiles(msg);
+      const { mapFullPath, observerInterfacePath } = await this.prepareFiles(msg);
       if (!current()) return;
       this.send({ type: 'observer_ready', stream: session.id });
       await runner.launchMatch({
@@ -122,6 +122,7 @@ class LiveViewer {
         native: { role: 'observer', portConfig, lobbyOpen: feed.ready },
         autoSaveReplay: false,
         observerInterfaceName: msg.observerInterface?.name || '',
+        observerInterfacePath,
       });
     } catch (err) {
       this._failed(session, err);

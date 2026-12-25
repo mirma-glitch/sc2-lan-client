@@ -22,13 +22,6 @@ function sanitizeRoomId(lobbyId) {
   return String(lobbyId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
 }
 
-function sanitizeBlobKey(fileName) {
-  const base = String(fileName || 'blob.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const suffix = crypto.randomBytes(4).toString('hex');
-  const trimmedBase = base.slice(0, Math.max(1, 80 - suffix.length - 1));
-  return `${suffix}_${trimmedBase}`;
-}
-
 function getRoomTopic(lobbyId) {
   return `${ROOM_TOPIC_PREFIX}${sanitizeRoomId(lobbyId)}`;
 }
@@ -46,63 +39,6 @@ async function publishRoomMessage(topic, envelope, fetchImpl = null) {
     return Boolean(resp && resp.ok);
   } catch {
     return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Uploads a map or observer interface mod to the active relay
- * so NAT-bound hosts can share binary files without needing an open HTTP port.
- * Uses Cloudflare Worker `/api/room/:roomId/blob/:key` when `relayUrl` is configured,
- * falling back to `ntfy.sh` attachment uploads when empty.
- */
-async function uploadMapToRelay(lobbyId, fileName, buffer, { relayUrl = '', fetchImpl = null } = {}) {
-  const doFetch = fetchImpl || ((...args) => fetch(...args));
-  const cfBase = normalizeRelayUrl(relayUrl);
-  const safeRoom = sanitizeRoomId(lobbyId);
-
-  if (cfBase) {
-    const key = sanitizeBlobKey(fileName);
-    const blobUrl = `${cfBase}/api/room/${encodeURIComponent(safeRoom)}/blob/${encodeURIComponent(key)}`;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 30000);
-    try {
-      const resp = await doFetch(blobUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-File-Name': String(fileName || key),
-        },
-        body: buffer,
-        signal: ctrl.signal,
-      });
-      if (!resp || !resp.ok) return null;
-      return blobUrl;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  const topic = `sc2lan_map_v1_${safeRoom}`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30000);
-  try {
-    const resp = await doFetch(`${RELAY_BASE}/${topic}`, {
-      method: 'PUT',
-      headers: {
-        Filename: fileName,
-      },
-      body: buffer,
-      signal: ctrl.signal,
-    });
-    if (!resp || !resp.ok) return null;
-    const json = await resp.json();
-    return json?.attachment?.url || null;
-  } catch {
-    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -524,7 +460,6 @@ module.exports = {
   getRoomTopic,
   normalizeRelayUrl,
   toWsBaseUrl,
-  uploadMapToRelay,
   RelayLobbyHost,
   RelayLobbyClient,
 };

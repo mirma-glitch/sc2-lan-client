@@ -127,6 +127,7 @@ test('LobbyHost supports guest WebSocket join, chat, race change, map download, 
     name: 'Test LAN Match',
     hostName: 'Raynor',
     hostIp: '127.0.0.1',
+    lanOnly: true,
     map: {
       name: 'TestMap',
       fileName: path.basename(tmpMap),

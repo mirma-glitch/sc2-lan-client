@@ -51,6 +51,7 @@ test('Milestone 1: Lobby password auth, /interface sync, spectators, Referee rol
     lobbyPort: 7860,
     baseGamePort: 5800,
     password: 'secret-pass',
+    lanOnly: true,
     map: {
       name: 'TestArena',
       fileName: 'TestArena.SC2Map',

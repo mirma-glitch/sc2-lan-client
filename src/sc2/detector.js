@@ -380,9 +380,18 @@ function scanMapsRecursive(baseDir, currentDir, results) {
   }
 }
 
-function listMaps(sc2Root, projectRoot) {
-  const results = [];
+/** The first of each file name, compared without case. */
+function uniqueByFileName(files) {
   const seen = new Set();
+  return files.filter((f) => {
+    const key = f.fileName.toLowerCase();
+    return !seen.has(key) && seen.add(key);
+  });
+}
+
+/** Every local .SC2Map, including files that share a name. The app's own maps/ folder comes first. */
+function listMapFiles(sc2Root, projectRoot) {
+  const results = [];
   const dirs = [];
 
   if (projectRoot) {
@@ -398,24 +407,46 @@ function listMaps(sc2Root, projectRoot) {
     }
   }
 
-  for (const dir of dirs) {
-    const found = [];
-    scanMapsRecursive(dir, dir, found);
-    for (const m of found) {
-      const key = m.fileName.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push(m);
-      }
-    }
-  }
-  results.sort((a, b) => a.name.localeCompare(b.name));
+  for (const dir of dirs) scanMapsRecursive(dir, dir, results);
   return results;
 }
 
+/** The maps to choose from: one per file name. */
+function listMaps(sc2Root, projectRoot) {
+  return uniqueByFileName(listMapFiles(sc2Root, projectRoot)).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const fileHashCache = new Map(); // path -> { size, mtimeMs, hash }
+
+/** Reads the file again only if its size or modification time changed. */
 function hashFileSha256(filePath) {
-  const data = fs.readFileSync(filePath);
-  return crypto.createHash('sha256').update(data).digest('hex').slice(0, 16);
+  const key = path.resolve(filePath);
+  const { size, mtimeMs } = fs.statSync(key);
+  const cached = fileHashCache.get(key);
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs) return cached.hash;
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(key)).digest('hex').slice(0, 16);
+  fileHashCache.set(key, { size, mtimeMs, hash });
+  return hash;
+}
+
+/**
+ * Looks for the wanted file among all local ones by content; its name does not matter.
+ * @param {{ fileName: string, fullPath: string, size: number }[]} files
+ * @param {{ fileName: string, sha256: string, size?: number }} wanted  without a hash nothing matches
+ * @returns {{ status: 'ok'|'missing'|'different', file: object|null }}  different: only the name matches
+ */
+function findFileByHash(files, { fileName, sha256, size }) {
+  const file = files.find((f) => {
+    if (!sha256 || (size && f.size !== size)) return false; // another size cannot match, so do not read it
+    try {
+      return hashFileSha256(f.fullPath) === sha256;
+    } catch {
+      return false;
+    }
+  }) || null;
+  if (file) return { status: 'ok', file };
+  const wantedName = path.basename(String(fileName)).toLowerCase();
+  return { status: files.some((f) => f.fileName.toLowerCase() === wantedName) ? 'different' : 'missing', file: null };
 }
 
 function labelInterface(name, address) {
@@ -661,13 +692,9 @@ function getInterfacesDir(projectRoot) {
   return dir;
 }
 
-/**
- * Lists available StarCraft II Observer/Caster interface mods (*.SC2Interface)
- * from the app's interfaces/ folder and Documents\StarCraft II\Interfaces\.
- */
-function listObserverInterfaces(projectRoot, sc2Root) {
+/** Every local .SC2Interface, including files that share a name. The app's interfaces/ folder comes first. */
+function listObserverInterfaceFiles(projectRoot, sc2Root) {
   const results = [];
-  const seen = new Set();
 
   const scanDir = (dir, source) => {
     if (!dir || !fs.existsSync(dir)) return;
@@ -677,17 +704,13 @@ function listObserverInterfaces(projectRoot, sc2Root) {
         const fullPath = path.join(dir, name);
         const stat = fs.statSync(fullPath);
         if (!stat.isFile()) continue;
-        const key = name.toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          results.push({
-            name: name.replace(/\.sc2interface$/i, ''),
-            fileName: name,
-            fullPath,
-            size: stat.size,
-            source,
-          });
-        }
+        results.push({
+          name: name.replace(/\.sc2interface$/i, ''),
+          fileName: name,
+          fullPath,
+          size: stat.size,
+          source,
+        });
       }
     } catch {
       // ignore unreadable dirs
@@ -704,24 +727,34 @@ function listObserverInterfaces(projectRoot, sc2Root) {
   if (sc2Root) {
     scanDir(path.join(sc2Root, 'Interfaces'), 'SC2 Built-in');
   }
-
-  results.sort((a, b) => a.name.localeCompare(b.name));
   return results;
+}
+
+/**
+ * The StarCraft II Observer/Caster interface mods (*.SC2Interface) to choose from: one per file name,
+ * from the app's interfaces/ folder, Documents\StarCraft II\Interfaces\ and the SC2 folder.
+ */
+function listObserverInterfaces(projectRoot, sc2Root) {
+  return uniqueByFileName(listObserverInterfaceFiles(projectRoot, sc2Root)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**
  * Applies an Observer/Caster .SC2Interface mod to Documents\StarCraft II\Interfaces\
  * and sets observerinterface=<Name> in Variables.txt.
  * Should ONLY be called for Observer/Caster/Referee launches (never Player 1/2).
+ * `sourcePath`: the exact file to use, because other local files can have the same name.
  */
-function applyObserverInterface(interfaceName, projectRoot) {
+function applyObserverInterface(interfaceName, projectRoot, sourcePath = '') {
   const docsDir = detectSC2DocsDir();
   if (!docsDir) return false;
 
-  const targetName = String(interfaceName || '').trim();
+  const targetName = sourcePath
+    ? path.basename(sourcePath).replace(/\.sc2interface$/i, '')
+    : String(interfaceName || '').trim();
   if (targetName) {
-    const mods = listObserverInterfaces(projectRoot);
-    const chosen = mods.find((m) => m.name.toLowerCase() === targetName.toLowerCase());
+    const chosen = sourcePath
+      ? { fileName: path.basename(sourcePath), fullPath: sourcePath }
+      : listObserverInterfaces(projectRoot).find((m) => m.name.toLowerCase() === targetName.toLowerCase());
     if (chosen && fs.existsSync(chosen.fullPath)) {
       const destDir = path.join(docsDir, 'Interfaces');
       try {
@@ -764,7 +797,9 @@ module.exports = {
   browseForFolder,
   getSupport64Dir,
   listMaps,
+  listMapFiles,
   hashFileSha256,
+  findFileByHash,
   getLocalNetworkInterfaces,
   detectPublicIp,
   getReplaysDir,
@@ -775,5 +810,6 @@ module.exports = {
   applyHotkeyProfile,
   getInterfacesDir,
   listObserverInterfaces,
+  listObserverInterfaceFiles,
   applyObserverInterface,
 };

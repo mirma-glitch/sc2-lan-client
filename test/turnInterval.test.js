@@ -189,7 +189,7 @@ test('ping burst is pipelined, tolerates loss and gives up cleanly', async (t) =
 });
 
 function lobbyWithPeer({ turnScaling = 1, remoteAddress = '10.0.0.2', helperState = 'ok' } = {}) {
-  const host = new LobbyHost({ name: 'L', hostName: 'H', hostIp: '127.0.0.1', map: { name: 'm', fileName: 'm.SC2Map' }, hostHelperStatus: { canRunHelper: true, checked: true } });
+  const host = new LobbyHost({ name: 'L', hostName: 'H', hostIp: '127.0.0.1', map: { name: 'm', fileName: 'm.SC2Map', fullPath: __filename }, hostHelperStatus: { canRunHelper: true, checked: true } });
   host._addSystemChat = () => {};
   const ws = Object.assign(new EventEmitter(), { remoteAddress, sent: [], send(m) { this.sent.push(m); }, close() {} });
   host._handleWsConnection(ws);

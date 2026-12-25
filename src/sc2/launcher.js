@@ -128,9 +128,9 @@ class SC2MatchRunner extends EventEmitter {
     }
   }
 
-  _applyObserverInterface(name) {
+  _applyObserverInterface(name, sourcePath) {
     try {
-      applyObserverInterface(name || '', this.projectRoot);
+      applyObserverInterface(name || '', this.projectRoot, sourcePath);
     } catch {
       // non-fatal
     }
@@ -165,6 +165,7 @@ class SC2MatchRunner extends EventEmitter {
     disableFog = false,
     autoSaveReplay = true,
     observerInterfaceName = '',
+    observerInterfacePath = '',
     turnMs = DEFAULT_TURN_MS,
     native = null,
   }) {
@@ -181,7 +182,7 @@ class SC2MatchRunner extends EventEmitter {
 
     this.nativeObserver = native?.role === 'observer';
     this._applyHotkeys();
-    if (this.nativeObserver) this._applyObserverInterface(observerInterfaceName);
+    if (this.nativeObserver) this._applyObserverInterface(observerInterfaceName, observerInterfacePath);
     const args = this._launchArgs(wsPort);
 
     this.emit('status', { phase: 'spawning', message: `Launching SC2_x64.exe (API port ${wsPort})...` });

@@ -11,7 +11,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 - **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
 - **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay.
 - **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone without a direct connection to the lobby host cannot watch; the lobby shows `UNAVAILABLE` and the reason.
-- **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, automatic map sync, chat, Ready gating, match history and saved replays.
+- **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, map sync in LAN lobbies, chat, Ready gating, match history and saved replays.
 - **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.
 
 ## What has been tested
@@ -25,12 +25,12 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 
 ## Quick start
 
-> **Maps are not included.** A fresh download has no `.SC2Map` files, so the Host's map list stays empty until you add some. See [Adding maps](#adding-maps). Guests and Observers can skip this.
+> **Maps are not included.** A fresh download has no `.SC2Map` files, so the Host's map list stays empty until you add some. See [Adding maps](#adding-maps). In a LAN lobby only the Host needs the map; in a Global lobby everyone does.
 
 1. **Requirements**
    - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and live view work only on build `Base98745` (`5.0.17.98745`).
    - **Node.js 22 or later** (`node -v`).
-   - **Host only:** at least one `.SC2Map` file ([Adding maps](#adding-maps)).
+   - At least one `.SC2Map` file for the **Host**. In a **Global** lobby, the Guest and the spectators need the same file ([Adding maps](#adding-maps)).
 2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it. If you close the window during a lobby or match, the server keeps running; start the `.bat` again to get the window back.
    - The window is Edge (or Chrome) with its own profile in `data/browser-profile/`, separate from your normal browser. In a normal browser tab only **Quit App** stops the server.
    - The server log is `data/server.log`; the previous run's is `data/server.prev.log`.
@@ -45,7 +45,16 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 
 ## Adding maps
 
-**Only the Host needs the map.** When Guests and Observers join, or the Host changes the map, the app checks for an identical copy on their PC and otherwise downloads it from the Host. The match cannot launch until everyone has it. In a lobby joined through the default relay, the map file can be at most 20 MB.
+Who needs the map depends on the lobby:
+
+| Lobby | Who needs the map |
+|---|---|
+| **LAN / VPN** | **Only the Host.** The others download it directly from the Host if they do not have an identical copy |
+| **Global** | **Everyone.** No files are sent. Each PC checks its own files |
+
+In a Global lobby the file must be exactly the Host's: the app compares the content, not the name. The easiest way is for the Host to send the `.SC2Map` to the others beforehand. If a file is missing or different, the launch is blocked and the lobby names the person and the file. That person sees where to put it and clicks **Check again**.
+
+The same rules apply to an observer mod (`.SC2Interface`), which only spectators need. Its folders are `<this app>\interfaces\` and `Documents\StarCraft II\Interfaces\`. A spectator who cannot watch live needs no files and never blocks the launch.
 
 ### Where to put the files
 
@@ -56,7 +65,7 @@ Put `.SC2Map` files in either folder. Subfolders are scanned too.
 | `<StarCraft II>\Maps\` | Usually `C:\Program Files (x86)\StarCraft II\Maps\`. Uses the SC2 folder chosen in **Settings**. |
 | `<this app>\maps\` | Next to `Launch-SC2-LAN.bat`. |
 
-Create the folder if it does not exist. If two files have the same name, only one is listed, and the app's `maps\` folder wins. The app keeps its own working copies in `<StarCraft II>\Maps\SC2LAN\`.
+Create the folder if it does not exist. If two files have the same name, only one is listed for hosting, and the app's `maps\` folder wins. When joining, the app checks all of them. The app keeps its own working copies in `<StarCraft II>\Maps\SC2LAN\`.
 
 The **Maps** tab lists what was found and has a **Host This Map** button. It has no import or refresh button: after adding files, press **F5** in the app window or restart the app.
 
@@ -69,7 +78,7 @@ Extract zip files first; the app does not read maps inside a zip.
 
 ## What the relay does
 
-The relay carries **lobby messages and files only** (maps, observer interfaces). It never carries the game itself.
+The relay carries **lobby messages only**. It never carries maps, observer mods or the game itself.
 
 | How the Guest joined the lobby | Path of the match traffic |
 |---|---|
@@ -115,7 +124,7 @@ There is no analytics or telemetry. The app does contact these services:
 
 | Service | When | Why |
 |---|---|---|
-| Relay in Settings (default: the project's Cloudflare Worker), or `ntfy.sh` | From app start | Lobby list; also lobby messages and files for relay lobbies |
+| Relay in Settings (default: the project's Cloudflare Worker), or `ntfy.sh` | From app start | Lobby list; also lobby messages for relay lobbies |
 | `api.ipify.org`, then `ifconfig.me` | App start and IP refresh | Find your public IP |
 | `python.org` | First run | Portable Python |
 | Google and Cloudflare STUN servers | Match launch | Hole punching |
