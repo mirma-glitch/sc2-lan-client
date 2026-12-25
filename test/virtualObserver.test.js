@@ -741,3 +741,86 @@ test('tunnel: an unexpected extra link is closed, and a busy extra port leaves t
   assert.equal(pair[1].tcpServer.listening, true);
   assert.equal(warn.mock.callCount(), 1);
 });
+
+// --- Lead Observer ---
+
+test('lead: pan, zoom and rotation go into its next turn, the same for both players and the viewers', async (t) => {
+  const sent = [];
+  const m = await match(t, { name: 'LeadObs', ready: null, history: { append() {} }, onTurn: (n, frame) => sent.push([n, frame]) });
+  let n = await m.load();
+  m.vo.moveCamera({ target: { x: 10, y: 20 } });
+  await m.both(n++);
+  assert.equal(m.host.got(n - 1).length, 0, 'not before the match has begun');
+  await m.both(n++, BEGIN, BEGIN);
+  assert.equal(m.host.got(n - 1).payload.toString('hex'), '100d', 'the match itself comes first');
+  const next = async () => {
+    await m.both(n++);
+    const { payload } = m.host.got(n - 1);
+    assert.deepEqual(m.guest.got(n - 1).payload, payload);
+    assert.deepEqual(wire.parseTurn(sent.at(-1)[1]).payload, payload);
+    assert.equal(sent.at(-1)[0], n - 1);
+    return payload.length ? wire.plainCamera(payload) : null;
+  };
+  assert.deepEqual(await next(), { target: { x: 10, y: 20 } });
+  assert.equal(await next(), null, 'once');
+  // Several moves between two turns: the newest of each field, in one event.
+  m.vo.moveCamera({ target: { x: 11, y: 20 }, distance: 34 });
+  m.vo.moveCamera({ target: { x: 12.5, y: 20 } });
+  m.vo.moveCamera({ pitch: 1300 });
+  assert.deepEqual(await next(), { target: { x: 12.5, y: 20 }, distance: 34, pitch: 1300 });
+  // The Caster's PC always sends the whole camera; only what changed is passed on.
+  m.vo.moveCamera({ target: { x: 12.5, y: 20 }, distance: 34, pitch: 1300, yaw: 700 });
+  assert.deepEqual(await next(), { yaw: 700 });
+  m.vo.moveCamera({ target: { x: 12.5, y: 20 }, distance: 34, pitch: 1300, yaw: 700 });
+  assert.equal(await next(), null);
+  // Every field can change again and again, also when nothing else does.
+  for (const fields of [{ distance: 30 }, { distance: 29.5 }, { pitch: 1200 }, { pitch: 1100 }, { yaw: 650 }, { yaw: 600 }, { target: { x: 12.5, y: 21 } }]) {
+    m.vo.moveCamera(fields);
+    assert.deepEqual(await next(), fields);
+  }
+  m.vo.moveCamera({ yaw: 1 });
+  m.vo.releaseCamera();
+  assert.equal(await next(), null, 'released');
+  assert.equal(m.host.got(J + 2).length, 0, 'never says it is ready');
+});
+
+test('lead: a flood of moves, or none, does not change when turns are answered', async (t) => {
+  const m = await match(t, { ready: null });
+  let n = await m.load();
+  await m.both(n++, BEGIN, BEGIN);
+  const longest = async (each) => {
+    let worst = 0;
+    for (let i = 0; i < 150; i++, n++) {
+      each(i);
+      const at = performance.now();
+      m.host.turn(n);
+      while (!(m.host.got(n) && m.guest.got(n))) await new Promise((r) => { setImmediate(r); });
+      worst = Math.max(worst, performance.now() - at);
+    }
+    return worst;
+  };
+  const without = await longest(() => {});
+  const flood = await longest((i) => { for (let k = 0; k < 200; k++) m.vo.moveCamera({ target: { x: i, y: k } }); });
+  assert.ok(without < 150 && flood < 150, `${without.toFixed(1)} and ${flood.toFixed(1)} ms`);
+  assert.deepEqual(wire.plainCamera(m.host.got(n - 1).payload), { target: { x: 149, y: 199 } });
+});
+
+test('tunnel: two extra links, one per observer', async (t) => {
+  const port = (c, i) => c.clientPorts[0].basePort + 2 + 2 * i;
+  const { cfgs } = await tunnels(t, 6900, {
+    relayMode: false, hostExtra: (c) => [{ target: port(c, 0) }, { target: port(c, 1) }], guestExtra: (c) => [{ bind: port(c, 0) }, { bind: port(c, 1) }],
+  });
+  for (const i of [0, 1]) {
+    const s = net.createServer((c) => { c.on('error', () => {}); c.on('data', (d) => c.write(`vo${i}:${d}`)); });
+    t.after(() => s.close());
+    await new Promise((r) => { s.listen(port(cfgs[0], i), '127.0.0.1', r); });
+  }
+  for (const i of [1, 0]) {
+    const s = net.connect(port(cfgs[1], i), '127.0.0.1');
+    let got = '';
+    s.on('data', (d) => { got += d; });
+    s.write('hi');
+    await until(() => got === `vo${i}:hi`, `link ${i}`);
+    s.destroy();
+  }
+});

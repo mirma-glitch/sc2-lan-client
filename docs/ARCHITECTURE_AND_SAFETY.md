@@ -32,9 +32,9 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
 | [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC; the native Observer's mesh code is unused |
 | [src/net/sc2Wire.js](../src/net/sc2Wire.js) | Codec for SC2's own LAN frames |
-| [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
+| [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers. A second one, `LeadObs`, carries the Caster's camera ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
 | [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, direct UDP path for relay lobbies |
-| [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players towards the viewer's SC2, on ports from 5740 up |
+| [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players and `LeadObs` towards the viewer's SC2, on ports from 5740 up; reads the Caster's camera |
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
@@ -122,7 +122,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 ### Fair play
 - The writes do not touch fog of war, vision, units, resources or random numbers.
 - Both players must use the same turn length. It changes input delay equally for both.
-- A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
+- A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. Only a Caster's camera leaves it, as position, zoom, pitch and rotation. The lobby host decodes it, accepts only plain camera events and builds a new one from the values. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
 - Players join with `raw: false`: no bot-style observation data.
 
 ### Network exposure

@@ -30,7 +30,7 @@ const RUDP_FAST_RETX_OUT_OF_ORDER = 2; // Fast retransmit after 2 higher SACKed 
 const BIN_TCP_DATA = 0x01; // Binary WS frame prefix for zero-Base64 TCP tunnel chunks
 const MAX_UDP_BUNDLE_BYTES = 1200; // Safe under PPPoE/VPN MTU (avoids IP fragmentation)
 const MAX_CANDIDATES = 8;
-const EXTRA_CONN = 'x'; // connection IDs of the extraTcp link; the main link's start with h or g
+const EXTRA_CONNS = ['x', 'y']; // connection IDs of the extraTcp links; the main link's start with h or g
 const REDUNDANCY_DEPTH = 3; // Bundle current packet + up to 2 previous packets (instant loss recovery!)
 
 function encodeBinaryTcpFrame(clientIndex, connId, chunk) {
@@ -81,7 +81,7 @@ class SC2Tunnel {
     onLocalUdp = () => {}, // every UDP packet from the local SC2
     onRemoteUdp = () => {}, // every UDP packet from the remote SC2
     onTcpData = () => {}, // (connId, chunk, inbound) for every piece of TCP data
-    extraTcp = null, // second TCP link: { bind } listens here, { target } is where the peer's end leads
+    extraTcp = null, // more TCP links, one or a list: { bind } listens here, { target } is where the peer's end leads
     onStream = null, // stream only: no SC2 on either side, just sendStream() to the peer's onStream(bytes)
     token = null, // Buffer that ends every UDP packet; packets without it are ignored. Both peers need the same
   }) {
@@ -103,7 +103,7 @@ class SC2Tunnel {
     this.onLocalUdp = onLocalUdp;
     this.onRemoteUdp = onRemoteUdp;
     this.onTcpData = onTcpData;
-    this.extraTcp = extraTcp || {};
+    this.extraTcp = [extraTcp || []].flat().slice(0, EXTRA_CONNS.length);
     this.onStream = onStream;
     this.token = token;
     this.lastHeardAt = 0;
@@ -166,7 +166,7 @@ class SC2Tunnel {
     this._burst = null; // running measureRtt(): (seq) => void
 
     this.tcpServer = null;
-    this.extraTcpServer = null;
+    this.extraTcpServers = [];
     this.tcpSockets = new Map();
     this.nextConnId = 1;
     this.closed = false;
@@ -203,11 +203,12 @@ class SC2Tunnel {
 
     // 3. Bind local TCP proxy server (SC2 control channel)
     this.tcpServer = await this._listenTcp(this.bindTcpPort, this.role[0]);
-    if (this.extraTcp.bind) {
+    for (const [i, { bind }] of this.extraTcp.entries()) {
+      if (!bind) continue;
       try {
-        this.extraTcpServer = await this._listenTcp(this.extraTcp.bind, `${EXTRA_CONN}${this.role[0]}`);
+        this.extraTcpServers.push(await this._listenTcp(bind, `${EXTRA_CONNS[i]}${this.role[0]}`));
       } catch (err) { // the players' own link works without it
-        console.warn(`[SC2 LAN Client] TCP port ${this.extraTcp.bind} for live observing is not available: ${err.message}`);
+        console.warn(`[SC2 LAN Client] TCP port ${bind} for live observing is not available: ${err.message}`);
       }
     }
   }
@@ -878,7 +879,8 @@ class SC2Tunnel {
 
   _openLocalTcpConn(connId) {
     if (this.closed || !connId) return;
-    const port = connId.startsWith(EXTRA_CONN) ? this.extraTcp.target : this.targetTcpPort;
+    const extra = EXTRA_CONNS.indexOf(connId[0]);
+    const port = extra < 0 ? this.targetTcpPort : this.extraTcp[extra]?.target;
     if (!port) {
       this._sendTcpClose(connId);
       return;
@@ -972,9 +974,8 @@ class SC2Tunnel {
       try { this.tcpServer.close(); } catch { /* ignore */ }
       this.tcpServer = null;
     }
-    if (this.extraTcpServer) {
-      try { this.extraTcpServer.close(); } catch { /* ignore */ }
-      this.extraTcpServer = null;
+    for (const server of this.extraTcpServers.splice(0)) {
+      try { server.close(); } catch { /* ignore */ }
     }
     if (this.localUdp) {
       try { this.localUdp.close(); } catch { /* ignore */ }

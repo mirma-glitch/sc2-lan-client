@@ -13,7 +13,7 @@ const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
 const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay, LocalPlayerRelay } = require('./nativeMesh');
 const { VirtualObserver, LobbyWatcher } = require('./virtualObserver');
 const {
-  VIEWER_STREAM_PROTOCOL, TOKEN_BYTES, webSocketLink, DirectPath, ViewerStream,
+  VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, TOKEN_BYTES, webSocketLink, DirectPath, ViewerStream, decodeCameraMessage,
 } = require('./observerStream');
 const {
   DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator,
@@ -28,6 +28,11 @@ const EDGE_SILENCE_MS = 5000;
 // After the match, the other player still needs the Virtual Observer's turns until their SC2 is
 // done: under a second if we left properly, about 14 s if our SC2 crashed. A new launch cuts it short.
 const LINGER_MS = 20000;
+const LEAD_NAME = 'LeadObs'; // as viewers see it in their SC2
+const LEAD_SETTLE_MS = 300; // between its first turn and the next member's join, as tested
+// A Caster further behind the match than this would show the others an old place on the map. The
+// delay never shrinks, so this is final for their current view.
+const MAX_CAMERA_DELAY_MS = 10000;
 // The Worker deletes an uploaded file after 15 min. Counted from the start of the upload, so a
 // peer that gets the URL at the last moment still has about 3 min to download.
 const RELAY_URL_REUSE_MS = 12 * 60 * 1000;
@@ -142,7 +147,9 @@ class LobbyHost extends EventEmitter {
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
     this.virtual = null; // the Virtual Observer of the current launch, see _prepareVirtualObserver()
     this._liveLaunch = null; // what a viewer needs to know about the current match; null: no live view
-    this._viewers = new Map(); // peerId -> { id, stream }: who is being sent a match
+    this._viewers = new Map(); // peerId -> { id, stream, late }: who is being sent a match
+    this._steering = null; // { peerId, viewer }: whose camera the Lead Observer shows
+    this._leadFallbackReason = null; // set when a launch with a Lead Observer failed; lasts as long as this lobby
     this._viewerPaths = new Map(); // peerId -> DirectPath, for spectators without a direct connection
     this._nextStreamId = 1;
     this._lingerTimer = null;
@@ -359,6 +366,11 @@ class LobbyHost extends EventEmitter {
 
     ws.on('message', (raw) => {
       if (Buffer.isBuffer(raw)) {
+        const camera = !ws.isRelay && decodeCameraMessage(raw);
+        if (camera) {
+          this._moveLeadCamera(peerId, camera);
+          return;
+        }
         const frame = decodeBinaryTcpFrame(raw);
         if (frame) {
           const tunnel = this.tunnels.get(peerId);
@@ -402,7 +414,7 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+          this.peers.set(peerId, { ws, name: playerName, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
@@ -439,7 +451,7 @@ class LobbyHost extends EventEmitter {
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+        this.peers.set(peerId, { ws, name: playerName, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._syncViewers();
@@ -1298,11 +1310,26 @@ class LobbyHost extends EventEmitter {
     return { needed: this.spectators.some((s) => !reasons.has(s.peerId)), reasons };
   }
 
+  /**
+   * Whether the match gets a Lead Observer: someone who can watch live is Caster, and everybody
+   * involved can handle one. `reasons` as from _checkLiveViewing().
+   */
+  _checkLeadObserver(reasons) {
+    const viewers = this.spectators.filter((s) => !reasons.has(s.peerId));
+    if (!viewers.some((s) => s.role === 'caster')) return { lead: false, reason: null };
+    const others = [...this.slots.filter((s) => s.type === 'human' && s.peerId !== 'host'), ...viewers];
+    const old = others.find((s) => this.peers.get(s.peerId)?.leadObserver !== LEAD_OBSERVER_PROTOCOL);
+    if (this._leadFallbackReason) return { lead: false, reason: `an earlier launch in this lobby failed (${this._leadFallbackReason})` };
+    if (old) return { lead: false, reason: `${old.name} uses an older app version` };
+    return { lead: true, reason: null };
+  }
+
   /** Why this spectator cannot watch live, or null. */
   _viewerBlocker(spec) {
     const peer = this.peers.get(spec.peerId);
     if (!peer) return 'the lobby host cannot observe their own lobby';
     if (peer.nativeObserver !== NATIVE_OBSERVER_PROTOCOL || peer.viewerStream !== VIEWER_STREAM_PROTOCOL) return 'older app version';
+    if (this.virtual?.lead && peer.leadObserver !== LEAD_OBSERVER_PROTOCOL) return 'older app version';
     if (spec.helperState !== 'ok') return 'the memory helper is not available on their PC';
     if (this._viewerPaths.get(spec.peerId)?.state === 'blocked') return 'no direct connection to the lobby host';
     return null;
@@ -1344,7 +1371,8 @@ class LobbyHost extends EventEmitter {
       send: (m) => peer.ws.send(m),
       onChange: () => this._broadcastState(),
       onAbort: ({ reason: why, fallback, observer }) => {
-        if (fallback && observer) this._nativeFallbackReason = why;
+        if (fallback && observer && virtual.lead) this._leadFallbackReason = why; // next: without that one
+        else if (fallback && observer) this._nativeFallbackReason = why;
         else if (fallback) this._turnFallbackReason = why;
         this.emit('turn_abort', { reason: why });
       },
@@ -1381,13 +1409,27 @@ class LobbyHost extends EventEmitter {
   // --- Virtual Observer: a third lobby member without an SC2 (see src/net/virtualObserver.js) ---
 
   /** Opens its ports. It always runs on this PC, also when the other player creates the game. */
-  _prepareVirtualObserver({ portConfig, swapSc2Host, samePc }) {
+  _prepareVirtualObserver({ portConfig, swapSc2Host, samePc, withLead }) {
     const myRole = swapSc2Host ? 'guest' : 'host';
     const playerRole = swapSc2Host ? 'host' : 'guest';
     const sets = meshPortSets(portConfig);
-    const listenPort = sets.observer.basePort;
-    const observer = new VirtualObserver({ hostPort: sets.host.basePort, listenPort });
-    const watcher = new LobbyWatcher((offer) => observer.join(offer));
+    const hostPort = sets.host.basePort;
+    // The first member to join gets the first port. The Lead Observer joins first and never says it
+    // is ready, which the start gate accepts; the other one has to be in the last slot.
+    const ports = [sets.observer.basePort, ...(withLead ? [sets.observer.basePort + 2] : [])];
+    const observer = new VirtualObserver({ hostPort, listenPort: ports.at(-1), slot: withLead ? 3 : 2 });
+    const lead = withLead
+      ? new VirtualObserver({
+        hostPort, listenPort: ports[0], name: LEAD_NAME, ready: null, history: { append() {} }, // the other one's is enough
+        onTurn: (turn, frame) => observer.recordTurn('lead', turn, frame),
+      })
+      : null;
+    const members = lead ? [lead, observer] : [observer];
+    const watcher = new LobbyWatcher((offer) => {
+      lead?.once('joined', () => setTimeout(() => observer.join(offer), LEAD_SETTLE_MS));
+      members[0].join(offer);
+    });
+    const links = (key) => (lead ? ports.map((port) => ({ [key]: port })) : { [key]: ports[0] });
     const relay = samePc
       ? new LocalPlayerRelay(portConfig, {
         onHostUdp: (msg) => watcher.hostUdp(msg),
@@ -1396,31 +1438,33 @@ class LobbyHost extends EventEmitter {
       : null;
     const configFor = (role) => (relay ? relay.portConfigFor(role) : portConfigFor(portConfig, role));
     const virtual = {
-      observer, watcher, relay,
+      observer, lead, watcher, relay,
       myNative: { role: myRole, portConfig: configFor(myRole) },
       forPlayer: {
         role: playerRole,
         portConfig: configFor(playerRole),
         samePc,
-        // The Match Guest dials the observer; from another PC that takes a second link in the tunnel.
-        extraTcp: !samePc && playerRole === 'guest' ? { bind: listenPort } : null,
+        // The Match Guest dials the observers; from another PC each takes one more link in the tunnel.
+        extraTcp: !samePc && playerRole === 'guest' ? links('bind') : null,
       },
       tunnelOptions: {
-        extraTcp: myRole === 'host' ? { target: listenPort } : null,
+        extraTcp: myRole === 'host' ? links('target') : null,
         onHostUdp: (msg) => watcher.hostUdp(msg),
         // Guest to Host is inbound if the Match Host is here
         onTcpData: (connId, chunk, inbound) => { if (inbound === (myRole === 'host')) watcher.guestTcp(connId, chunk); },
       },
-      ready: Promise.all([observer.listen(), relay?.start()]),
+      ready: Promise.all([...members.map((m) => m.listen()), relay?.start()]),
     };
-    virtual.ready.catch(() => {}); // negotiateTurnInterval() reports it
-    observer.on('started', () => {
-      if (this.virtual === virtual) this.turn?.report('observer', { ok: true, turnMs: this.turn.turnMs });
-    });
-    observer.on('failed', (err) => {
-      if (this.virtual === virtual) this._virtualObserverFailed(err.message);
-    });
-    observer.on('warning', (err) => console.warn(`[SC2 LAN Client] Virtual Observer: ${err.message}`));
+    virtual.ready.catch((err) => { if (lead) this._leadFallbackReason = err.message; }); // negotiateTurnInterval() reports it
+    for (const m of members) {
+      m.on('started', () => {
+        if (this.virtual === virtual && members.every((x) => x.started)) this.turn?.report('observer', { ok: true, turnMs: this.turn.turnMs });
+      });
+      m.on('failed', (err) => {
+        if (this.virtual === virtual) this._virtualObserverFailed(err.message);
+      });
+      m.on('warning', (err) => console.warn(`[SC2 LAN Client] Virtual Observer (${m.name}): ${err.message}`));
+    }
     return virtual;
   }
 
@@ -1429,7 +1473,7 @@ class LobbyHost extends EventEmitter {
     if (turn.observer) {
       launchPayload.native = virtual.myNative;
       this._liveLaunch = {
-        type: 'observer_launch', turnMs: turn.turnMs, map: launchPayload.map, observerInterface: launchPayload.observerInterface, slots: launchPayload.slots,
+        type: 'observer_launch', turnMs: turn.turnMs, map: launchPayload.map, observerInterface: launchPayload.observerInterface, slots: launchPayload.slots, lead: Boolean(virtual.lead),
       };
       this._syncViewers();
     } else {
@@ -1449,6 +1493,7 @@ class LobbyHost extends EventEmitter {
   _stopVirtualObserver(virtual = this.virtual) {
     virtual?.watcher.stop();
     virtual?.observer.stop();
+    virtual?.lead?.stop();
     virtual?.relay?.stop();
     if (virtual === this.virtual) this.virtual = null;
   }
@@ -1490,7 +1535,11 @@ class LobbyHost extends EventEmitter {
     }
 
     const observer = this.virtual?.observer;
-    if (!this._liveLaunch || !observer || observer.stopped) return;
+    if (this._liveLaunch && observer && !observer.stopped) this._startViewers(observer);
+    this._syncSteering();
+  }
+
+  _startViewers(observer) {
     for (const spec of this.spectators) {
       if (this._viewers.has(spec.peerId) || !['checking', undefined].includes(spec.view?.mode)) continue;
       const blocker = this._viewerBlocker(spec);
@@ -1511,6 +1560,10 @@ class LobbyHost extends EventEmitter {
       role: 'host',
       token,
       signal: (m) => peer.ws.send({ type: 'observer_signal', m }),
+      onBytes: (bytes) => { // one message each, because they are small
+        const camera = decodeCameraMessage(bytes);
+        if (camera) this._moveLeadCamera(peerId, camera);
+      },
       onChange: (state) => {
         const viewer = this._viewers.get(peerId);
         if (state === 'blocked' && viewer) this._viewerLeft(peerId, { failed: true, reason: 'the direct connection was lost' });
@@ -1534,7 +1587,7 @@ class LobbyHost extends EventEmitter {
         else this._viewers.delete(peerId);
       },
     });
-    this._viewers.set(peerId, { id, stream });
+    this._viewers.set(peerId, { id, stream, late: false });
     this._setView(spec, 'live');
     ws.send({ ...this._liveLaunch, stream: id }); // they answer observer_ready
   }
@@ -1545,7 +1598,50 @@ class LobbyHost extends EventEmitter {
     if (!viewer) return;
     viewer.stream.stop();
     this._viewers.delete(peerId);
+    this._syncSteering();
     if (tell) this.peers.get(peerId)?.ws.send({ type: 'observer_stop', stream: viewer.id, reason: tell });
+  }
+
+  // --- Lead Observer: the Caster's camera, which every viewer's SC2 can follow ---
+
+  /**
+   * A Caster who watches live, and is not too far behind, steers until that changes; then the next
+   * one does. Without one the camera
+   * rests; its turns go on all the same, so neither the players nor the viewers wait for anybody.
+   */
+  _syncSteering() {
+    const lead = this._liveLaunch && this.virtual?.lead;
+    const canSteer = (s) => s.role === 'caster' && this._viewers.get(s.peerId)?.late === false;
+    const before = this._steering;
+    const casters = lead ? this.spectators.filter(canSteer) : [];
+    const spec = casters.find((s) => s.peerId === before?.peerId) || casters[0];
+    const viewer = spec ? this._viewers.get(spec.peerId) : null;
+    if (viewer === (before?.viewer ?? null)) return;
+    const tell = ({ peerId, viewer: v }, on) => this.peers.get(peerId)?.ws.send({ type: 'observer_steer', stream: v.id, on });
+    this._steering = viewer && { peerId: spec.peerId, viewer };
+    if (before) tell(before, false);
+    if (viewer) tell(this._steering, true);
+    for (const s of this.spectators) s.steersCamera = s === spec;
+    if (!lead) return; // the match is over
+    lead.releaseCamera();
+    this._addSystemChat(spec
+      ? `Viewers can follow ${spec.name}'s camera: press 3 in StarCraft II, and C to stop or go on.`
+      : 'Nobody steers the shared camera now. Viewers who follow it press C for their own.');
+  }
+
+  /** A camera move from a viewer's PC. Only the steering one counts. */
+  _moveLeadCamera(peerId, { streamId, turn, fields }) {
+    const lead = this.virtual?.lead;
+    const viewer = this._steering?.viewer;
+    if (!lead || !viewer || this._steering.peerId !== peerId || viewer.id !== streamId) return;
+    if (lead.turnsSince(turn) * this._liveLaunch.turnMs <= MAX_CAMERA_DELAY_MS) {
+      lead.moveCamera(fields);
+      return;
+    }
+    viewer.late = true;
+    this._addSystemChat(`${this.peers.get(peerId)?.name}'s view is too far behind the match to share its camera.`);
+    this._syncSteering();
+    this._broadcastState();
   }
 
   _forgetViewer(peerId, tell) {
@@ -1787,9 +1883,11 @@ class LobbyHost extends EventEmitter {
       const reason = reasons.get(spec.peerId);
       this._setView(spec, reason ? 'replay' : 'checking', reason || 'waiting for the match');
     }
+    const { lead: withLead, reason: noLead } = needed ? this._checkLeadObserver(reasons) : {};
+    if (noLead) this._addSystemChat(`The Caster's camera cannot be shared in this match: ${noLead}.`);
     this.virtual = needed
       ? this._prepareVirtualObserver({
-        portConfig, swapSc2Host, samePc: isSamePc(guestPlayerPeers[0][1].ws),
+        portConfig, swapSc2Host, samePc: isSamePc(guestPlayerPeers[0][1].ws), withLead,
       })
       : null;
     if (!needed) this._announceReplayViewers();

@@ -7,16 +7,15 @@ Only work that is **not built yet**. What exists today is in the [README](../REA
 ### 1. Real-PC verification
 Everything since turn scaling was tested on one PC only.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
-- **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, and the match end.
+- **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, a Caster whose camera another viewer follows, and the match end.
 - Also cover packet loss and a relay lobby whose hole punch fails.
 
 ### 2. Turn pacing at 150 ms
 The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: check motion, speed and input delay by hand on two real PCs at 170-275 ms RTT. SC2 does not save the value when it closes (checked).
 
-### 3. PR 4: Lead Observer and clean-up
-The Virtual Observer and the live view for all spectators are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
+### 3. PR 4: clean-up
+The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
 - **Phase 3 exit list:** two viewers at once and a 20-minute match on real SC2s.
-- **Phase 3B, Lead Observer:** spectators can follow one person's camera inside their own SC2.
 - **Phase 4:** remove the delayed replay and the native Observer's code, and stop Cloudflare use during matches.
 
 ## Later

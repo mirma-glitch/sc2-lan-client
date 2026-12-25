@@ -10,6 +10,7 @@ const { MatchHistory } = require('../src/net/virtualObserver');
 const { ViewerFeed } = require('../src/net/viewerFeed');
 const {
   encodeRecord, encodeChunk, StreamReader, webSocketLink, streamBytes, DirectPath, ViewerStream, HIGH_WATER,
+  encodeCameraMessage, decodeCameraMessage,
 } = require('../src/net/observerStream');
 const { LiveViewer } = require('../src/liveViewer');
 const fixtures = require('./fixtures/wire/frames.json');
@@ -18,6 +19,8 @@ const { OP, LEAVE_REASON } = wire;
 const F = Object.fromEntries(Object.entries(fixtures.frames).map(([k, hex]) => [k, Buffer.from(hex, 'hex')]));
 const HOST = wire.senderOf(F.lobby);
 const GUEST = 0x1234567;
+const LEAD = 0x7654321;
+const IDS = { host: HOST, guest: GUEST, lead: LEAD };
 const J = 38;
 const L = '127.0.0.1';
 const NONE = Buffer.alloc(0);
@@ -44,9 +47,9 @@ function resender(sender, frame, seq) {
 }
 const turn = (member, n, payload = NONE) => ({
   type: 'turn', member, turn: n,
-  frame: wire.buildTurn({ seq: n & 0xffff, ack: n & 0xffff, sender: member === 'host' ? HOST : GUEST, hash: (n * 7) & 0xffff, payload }),
+  frame: wire.buildTurn({ seq: n & 0xffff, ack: n & 0xffff, sender: IDS[member], hash: (n * 7) & 0xffff, payload }),
 });
-const CODES = { host: [1, 1], guest: [3, 2] };
+const CODES = { host: [1, 1], guest: [3, 2], lead: [5, 3] };
 const leave = (member, last, { via = member, reason = LEAVE_REASON.LEFT } = {}) => ({
   type: 'leave', via, member, turn: last, reason,
   frame: wire.buildLeave({
@@ -68,15 +71,22 @@ function play(from, to) {
 
 /** What a viewer's SC2 does on the network: finds the lobby, joins, and answers complete turns. */
 class FakeSc2 {
-  constructor(ports, { joinTurn = J } = {}) {
-    Object.assign(this, { ports, joinTurn, frozen: false, links: {}, mine: joinTurn, frames: { host: [], guest: [] } });
+  constructor(ports, { joinTurn = J, lead = false } = {}) {
+    this.members = { host: 1, guest: 2, ...(lead ? { lead: 3 } : {}) };
+    Object.assign(this, { ports, joinTurn, frozen: false, links: {}, mine: joinTurn, frames: { host: [], guest: [], lead: [] } });
     this.gone = new Map(); // member number -> last turn
     this.id = wire.randomId();
   }
 
   async start() {
     const own = this.ports.clientPorts[0];
-    this.server = net.createServer((s) => { this.attach('guest', s); });
+    this.server = net.createServer((s) => {
+      s.on('error', () => {});
+      s.once('data', (d) => { // the first frame says who it is
+        this.attach(wire.senderOf(d) === LEAD ? 'lead' : 'guest', s);
+        s.emit('data', d);
+      });
+    });
     await new Promise((r) => { this.server.listen(own.basePort, L, r); });
     this.udp = dgram.createSocket('udp4');
     this.udp.on('message', (m) => {
@@ -121,16 +131,18 @@ class FakeSc2 {
     this.advance();
   }
 
-  answer(n) {
+  answer(n, payload = NONE) {
     this.mine = n;
-    const frame = wire.buildTurn({ seq: n & 0xffff, ack: n & 0xffff, sender: this.id, hash: 1 });
+    const frame = wire.buildTurn({ seq: n & 0xffff, ack: n & 0xffff, sender: this.id, hash: 1, payload: this.nextPayload ?? payload });
+    this.nextPayload = null;
     for (const [who, l] of Object.entries(this.links)) if (!l.closed) this.send(who, frame);
   }
 
   has(who, member, n) { return n > (this.gone.get(member) ?? Infinity) || this.links[who]?.turns.has(n); }
 
   advance() {
-    while (!this.frozen && this.roster && this.gone.size < 2 && this.has('host', 1, this.mine) && this.has('guest', 2, this.mine)) this.answer(this.mine + 1);
+    const members = Object.entries(this.members);
+    while (!this.frozen && this.roster && this.gone.size < members.length && members.every(([who, m]) => this.has(who, m, this.mine))) this.answer(this.mine + 1);
   }
 
   of(who, op) { return this.frames[who].filter((f) => wire.opcode(f) === op); }
@@ -146,12 +158,12 @@ class FakeSc2 {
 }
 
 /** A feed and an SC2 joined to it. */
-async function viewer(t, records, { joinTurn = J } = {}) {
-  const feed = new ViewerFeed({ turnMs: 62 });
+async function viewer(t, records, { joinTurn = J, lead = false } = {}) {
+  const feed = new ViewerFeed({ turnMs: 62, ...(lead ? { members: ['host', 'guest', 'lead'] } : {}) });
   const events = [];
   feed.on('finished', (e) => events.push(e));
   feed.on('failed', (e) => events.push(e));
-  const sc2 = new FakeSc2(await feed.open(), { joinTurn });
+  const sc2 = new FakeSc2(await feed.open(), { joinTurn, lead });
   t.after(() => { feed.stop(); sc2.kill(); });
   records.forEach((r) => feed.push(r));
   await sc2.start();
@@ -414,11 +426,12 @@ test('direct path: a vanished viewer is noticed', async (t) => {
 
 // --- The viewer's PC ---
 
-function pc(t) {
+function pc(t, options = {}) {
   const sent = [];
   const log = [];
   const runners = [];
   const v = new LiveViewer({
+    ...options,
     send: (m) => sent.push(m),
     prepareFiles: async () => 'C:/map',
     onView: (x) => log.push(x),
@@ -429,7 +442,7 @@ function pc(t) {
       r.launchMatch = async (o) => {
         r.options = o;
         await o.native.lobbyOpen;
-        r.sc2 = await new FakeSc2(o.portConfig).start();
+        r.sc2 = await new FakeSc2(o.portConfig, { lead: options.lead }).start();
       };
       runners.push(r);
       return r;
@@ -479,5 +492,154 @@ test('viewer PC: after losing the lobby it still plays what it has', async (t) =
   v.disconnected();
   await until(() => v.session.ended, 'finished');
   assert.equal(runners[0].killed, undefined, 'SC2 stays on the result');
-  assert.equal(runners[0].sc2.gone.size, 2);
+  await until(() => runners[0].sc2.gone.size === 2, 'both goodbyes'); // written before it reports the end, read after
+});
+
+// --- Lead Observer: a third member whose camera viewers can follow ---
+
+const BEGIN = Buffer.from([0x10, 0x0d]);
+const withLead = (from, to, payload = () => NONE) => {
+  const out = [];
+  for (let n = from; n <= to; n++) out.push(turn('host', n), turn('guest', n), turn('lead', n, payload(n)));
+  return out;
+};
+/** The last frames on one link, as [opcode, turn]. */
+const tailOf = (sc2, who, count) => sc2.frames[who].filter((f) => [OP.TURN, OP.LEAVE].includes(wire.opcode(f))).slice(-count)
+  .map((f) => (wire.opcode(f) === OP.LEAVE ? ['leave', wire.parseLeave(f).member, wire.parseLeave(f).lastTurn] : ['turn', wire.seqOf(f)]));
+
+test('lead: camera turns reach the viewer unchanged, and its goodbye follows a surrender at once', async (t) => {
+  for (const [loser, winner] of [['guest', 'host'], ['host', 'guest']]) {
+    const N = J + 20;
+    const pan = wire.encodeCamera({ target: { x: 88, y: 86 } });
+    const { sc2, events } = await viewer(t, [
+      ...opening(), ...withLead(J + 1, N, (n) => (n === J + 9 ? pan : NONE)),
+      leave(loser, N), turn(loser, N + 1), turn(winner, N + 1), turn('lead', N + 1),
+      turn(winner, N + 2), turn('lead', N + 2), turn(winner, N + 3), turn('lead', N + 3),
+      leave(winner, N + 3), turn(winner, N + 4), turn('lead', N + 4), // and no `end` yet: the players' SC2s are still closing
+    ], { lead: true });
+    await until(() => events.length, `finished after ${loser} left`);
+    assert.deepEqual(events, [{ cut: false }]);
+    await until(() => sc2.gone.size === 3, 'nobody left to wait for');
+    assert.deepEqual(tailOf(sc2, 'lead', 3), [['turn', N + 4], ['leave', 3, N + 4], ['turn', N + 5]]);
+    const l = wire.parseLeave(sc2.of('lead', OP.LEAVE)[0]);
+    assert.deepEqual([l.memberCode, l.reason, l.sender, l.seq], [5, LEAVE_REASON.LEFT, LEAD, 0]);
+    assert.equal(sc2.of('lead', OP.LEAVE).length, 1);
+    const sent = sc2.of('lead', OP.TURN).map((f) => wire.parseTurn(f)).filter((x) => x.length);
+    assert.deepEqual(sent.map((x) => [x.seq, x.payload.toString('hex')]), [[J + 9, pan.toString('hex')]]);
+  }
+});
+
+test('lead: after a crash it confirms the drop, then leaves after the survivor', async (t) => {
+  for (const [lost, alive] of [['guest', 'host'], ['host', 'guest']]) {
+    const N = J + 12;
+    const { feed, sc2, events } = await viewer(t, [...opening(), ...withLead(J + 1, N), { type: 'closed', member: lost, turn: N }], { lead: true });
+    await until(() => sc2.links[lost]?.closed, 'link closed');
+    assert.deepEqual([sc2.gone.size, events.length], [0, 0], 'waits for SC2\'s own timeout');
+    feed.push(leave(lost, N, { via: alive, reason: LEAVE_REASON.DROPPED }));
+    for (let n = N + 1; n <= N + 5; n++) { feed.push(turn(alive, n)); feed.push(turn('lead', n)); }
+    await until(() => sc2.links.lead.turns.has(N + 5), 'goes on');
+    for (const who of [alive, 'lead']) {
+      const l = wire.parseLeave(sc2.of(who, OP.LEAVE)[0]);
+      assert.deepEqual([l.member, l.reason], [CODES[lost][1], LEAVE_REASON.DROPPED], `${who} confirms`);
+    }
+    [leave(alive, N + 5), turn(alive, N + 6), turn('lead', N + 6)].forEach((r) => feed.push(r));
+    await until(() => events.length && sc2.gone.size === 3, 'everyone out');
+    assert.deepEqual(events, [{ cut: false }]);
+    assert.deepEqual(tailOf(sc2, 'lead', 2), [['leave', 3, N + 6], ['turn', N + 7]]);
+  }
+});
+
+test('lead: a recording that stops early still ends with every goodbye; a dropped lead is no result', async (t) => {
+  const N = J + 8;
+  const a = await viewer(t, [...opening(), ...withLead(J + 1, N), leave('guest', N), turn('guest', N + 1), turn('host', N + 1), { type: 'end' }], { lead: true });
+  await until(() => a.events.length && a.sc2.gone.size === 3, 'made up');
+  assert.deepEqual(a.events, [{ cut: false }]);
+
+  const b = await viewer(t, [...opening(), ...withLead(J + 1, N), leave('lead', N, { via: 'host', reason: LEAVE_REASON.DROPPED }), ...play(N + 1, N + 9)], { lead: true });
+  await until(() => b.sc2.mine === N + 10, 'the match goes on without it');
+  b.feed.push({ type: 'end' });
+  await until(() => b.events.length, 'end');
+  assert.deepEqual(b.events, [{ cut: true }]);
+});
+
+test('lead: the camera of this SC2 is reported; steering hides the lead\'s own camera from it', async (t) => {
+  const move = wire.encodeCamera({ target: { x: 40, y: 50 } });
+  const begin = [turn('host', J + 1, BEGIN), turn('guest', J + 1, BEGIN), turn('lead', J + 1)];
+  const { feed, sc2 } = await viewer(t, [...opening(), ...begin, ...withLead(J + 2, J + 5, () => move)], { lead: true });
+  const seen = [];
+  feed.on('camera', (c) => seen.push(c));
+  await until(() => sc2.mine === J + 6, 'plays');
+  const say = async (payload) => {
+    sc2.nextPayload = payload;
+    const n = sc2.mine;
+    withLead(n, n, () => move).forEach((r) => feed.push(r));
+    await until(() => feed.turn === n + 1, 'turn');
+  };
+  await say(wire.encodeCamera({ distance: 20, pitch: 900 }));
+  await say(Buffer.concat([BEGIN, wire.encodeCamera({ yaw: 700 })])); // behind another event
+  await say(Buffer.from('0102030405', 'hex'));
+  assert.deepEqual(seen, [{ distance: 20, pitch: 900 }, { yaw: 700 }]);
+  const before = sc2.of('lead', OP.TURN).length;
+  feed.steersLead = true;
+  await say(NONE);
+  const last = sc2.of('lead', OP.TURN).map((f) => wire.parseTurn(f));
+  assert.deepEqual([last[before - 1].length, last.at(-1).length, last.at(-1).sender], [move.length, 0, LEAD]);
+});
+
+test('camera message: only a plain camera event passes', () => {
+  const fields = { target: { x: 88.5, y: 12.25 }, distance: 30, pitch: 1200, yaw: 700 };
+  assert.deepEqual(decodeCameraMessage(encodeCameraMessage(7, 70000, fields)), { streamId: 7, turn: 70000, fields });
+  const raw = (event) => Buffer.concat([encodeCameraMessage(7, 1, { yaw: 1 }).subarray(0, 9), event]);
+  assert.ok(decodeCameraMessage(raw(wire.encodeCamera({ yaw: 1 }))));
+  for (const [what, event] of Object.entries({
+    nothing: NONE, empty: wire.encodeCamera({}), reason: wire.encodeCamera({ yaw: 1, reason: 1 }), follow: wire.encodeCamera({ yaw: 1, follow: true }),
+    leave: BEGIN, command: Buffer.from('77d65cfd50', 'hex'), 'more behind it': Buffer.concat([wire.encodeCamera({ yaw: 1 }), BEGIN]),
+    'one before it': Buffer.concat([BEGIN, wire.encodeCamera({ yaw: 1 })]), short: wire.encodeCamera({ yaw: 1 }).subarray(0, 3),
+  })) assert.equal(decodeCameraMessage(raw(event)), null, what);
+  for (const m of [Buffer.from([3]), Buffer.from([1, 2, 3]), 'text', undefined]) assert.equal(decodeCameraMessage(m), null);
+});
+
+test('viewer PC: the Caster sends only the newest whole camera, never over a relay, and only while asked', async (t) => {
+  const out = [];
+  const link = { pending: 0, send: (b) => out.push(decodeCameraMessage(b)), queued: () => link.pending };
+  let direct = link;
+  const { v, sent, log, runners, msg, feed } = pc(t, { lead: true, directLink: () => direct });
+  v.launch({ ...msg(1), lead: true });
+  await until(() => sent.length, 'ready');
+  feed(1, [...opening(), turn('host', J + 1, BEGIN), turn('guest', J + 1, BEGIN), turn('lead', J + 1), ...withLead(J + 2, J + 5)]);
+  await until(() => runners[0].sc2?.mine === J + 6, 'plays');
+  const { feed: f } = v.session;
+  f.emit('camera', { target: { x: 1, y: 2 } });
+  assert.equal(out.length, 0, 'not asked yet');
+  v.steer({ stream: 9, on: true });
+  assert.equal(f.steersLead, false, 'another match');
+  v.steer({ stream: 1, on: true });
+  assert.deepEqual(out.pop(), { streamId: 1, turn: f.turn, fields: { target: { x: 1, y: 2 } } }, 'where the camera is now');
+  assert.equal(log.at(-1).lead, 'steer');
+
+  link.pending = 100; // a slow connection: no backlog
+  for (let x = 10; x < 30; x++) f.emit('camera', { target: { x, y: 5 } });
+  f.emit('camera', { distance: 25 });
+  await tick(70);
+  assert.equal(out.length, 0);
+  link.pending = 0;
+  await until(() => out.length, 'drained');
+  await tick(70);
+  assert.deepEqual(out.map((m) => m.fields), [{ target: { x: 29, y: 5 }, distance: 25 }]);
+
+  direct = null; // the lobby connection is a relay, and there is no direct path
+  f.emit('camera', { yaw: 5 });
+  v.path = { state: 'checking', send: () => assert.fail('not proven yet'), queued: () => 0, close() {}, handle() {} };
+  f.emit('camera', { yaw: 6 });
+  v.path = { ...v.path, state: 'ok', send: (b) => out.push(decodeCameraMessage(b)) };
+  f.emit('camera', { yaw: 7 });
+  assert.deepEqual([out.length, out[1].fields.yaw], [2, 7]);
+  v.path.send = () => { throw new Error('closing'); };
+  f.emit('camera', { yaw: 8 });
+  assert.equal(v.active, true, 'watching goes on');
+  v.steer({ stream: 1, on: false });
+  v.path = null;
+  direct = link;
+  f.emit('camera', { yaw: 9 });
+  assert.deepEqual([out.length, log.at(-1).lead], [2, 'follow']);
 });

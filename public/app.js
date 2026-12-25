@@ -719,6 +719,7 @@ function renderRoom() {
             const [cls, label, tip] = observerViewLabel(sp.view);
             badges.push(`<span class="mini-tag ${cls}" title="${escapeHtml(tip)}">${label}</span>`);
           }
+          if (sp.steersCamera) badges.push('<span class="mini-tag role-caster" title="Viewers can follow this camera: 3 in StarCraft II, C to stop or go on">CAMERA</span>');
           if (!sp.isHost) {
             badges.push(sp.mapSynced ? '<span class="mini-tag ready">MAP OK</span>' : '<span class="mini-tag syncing">SYNCING MAP</span>');
             if (lobby.observerInterface) {
@@ -1405,10 +1406,14 @@ function observerViewLabel({ mode, reason }) {
 }
 
 /** This PC's own live view: [pill style, pill, text]. */
-function liveViewLabel({ state: phase, behindMs }) {
+function liveViewLabel({ state: phase, behindMs, lead }) {
   if (phase === 'waiting') return ['syncing', 'WAITING', 'StarCraft II is opening or loading the match'];
   if (phase === 'ended') return ['sac-blocked', 'ENDED', 'The match is over. Close StarCraft II whenever you like'];
-  return ['ready', 'LIVE', `${((behindMs || 0) / 1000).toFixed(1)} s behind the players. You can close StarCraft II at any time`];
+  const camera = {
+    follow: '. Press 3 to follow the Caster\'s camera, C to stop or go on',
+    steer: '. The other viewers can follow your camera',
+  }[lead] || '';
+  return ['ready', 'LIVE', `${((behindMs || 0) / 1000).toFixed(1)} s behind the players${camera}. You can close StarCraft II at any time`];
 }
 
 function renderGotvBar() {

@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3 built. Open from Phase 3's exit list: two viewers at once and a 20-minute match on real SC2s. Next: Phase 3B.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3 and 3B built. Open from Phase 3's exit list: two viewers at once and a 20-minute match on real SC2s. Next: Phase 4.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -290,7 +290,7 @@ The viewer's Node imitates Host and Guest on `127.0.0.1`. The viewer SC2 starts 
 6. **A member leaves (`12`, reason 0):** the leaver still sends one more turn, `N + 1`, after its `12`. Pass on turn `N`, then the `12` with all its fields, then turn `N + 1`. Stop waiting for that member only from `N + 2`.
 7. **A member is dropped (`12`, reason 12):** close that member's link at the viewer once its stored turns are sent. When the survivor's `12` arrives, pass it on **from every member still there, `LeadObs` too**; without that, one viewer was still waiting 5 s later.
 
-After 6 or 7 the viewer shows SC2's own "VICTORY!" screen with the winner's name [proven for Host and Guest, leaving and crashing]. **Open for Phase 3B:** once both players are gone, `LeadObs` stops too, and in one crash test a "Waiting for players: LeadObs" box then covered that screen. `LeadObs` probably has to leave with its own `12`; its member values were not captured.
+After 6 or 7 the viewer shows SC2's own "VICTORY!" screen with the winner's name [proven for Host and Guest, leaving and crashing]. **`LeadObs` must leave too [proven]:** in one Phase 0 crash test a "Waiting for players: LeadObs" box covered that screen. Nobody records a goodbye for it, so the feed makes one up as soon as no player is still needed: `12` with member code 5, member 3, reason 0, the winner's last turn. The box is gone after a leave, a Guest crash and a Host crash.
 
 **A viewer's delay only grows [measured].** Each hitch adds to it for good: slow loading 0.2-0.85 s, the first camera jump about 0.1-0.2 s, and 1.4 s in a run where the viewer's window was in the background. Sending up to 30 turns ahead did not win any of it back.
 
@@ -302,13 +302,13 @@ A viewer with its own identity never matches Host's hash, and that is harmless. 
 |---|---|---|
 | **Pause / resume** | Pause is `0f11` and resume `1011`, in the turn of whoever pressed the key; the other player may resume. **Turns keep coming at the normal rate** with equal hashes, and only the game loop stands still. The VO needs no special case: it answers as always and never copies these. `0f06` / `1006` appear when a player opens and closes the F10 menu; ignore them too | VO [proven], 3 pauses. A viewer showed the pause and went on |
 | **Player leaves or surrenders** | F10 surrender and the app's Stop look the same: a `12` with reason 0, no surrender command. Answer `02`, keep answering the other player with their hash, copy the new `100d`. SC2 then ends the match, and the winner's app sends its own `12` within about 0.6 s | [proven] both ways, viewers included |
-| **Player crashes (no `12`)** | The link closes and the survivor freezes: **4.5-6 s when Guest crashes, about 14 s when Host does**, then it sends a `12` naming the lost player. **Decided 2026-12-25: SC2's own timeout handles this. The VO never announces a drop itself**, because a short network problem must not end a match. It waits, and goes on when the survivor does. (Announcing at once cut the freeze to about 0.3 s in one run each; not used.) | Native timeout [proven] |
+| **Player crashes (no `12`)** | The link closes and the survivor freezes, **about 6 to 16 s in the Phase 3B runs** (4.5-6 s and about 14 s in Phase 0), then it sends a `12` naming the lost player. **Decided 2026-12-25: SC2's own timeout handles this. The VO never announces a drop itself**, because a short network problem must not end a match. It waits, and goes on when the survivor does. The length seems to depend on the moment: SC2 sends a keepalive (`05`) every 20 s, and in all three traced runs the `12` came 1.2-1.6 s after the next one. So expect up to about 21 s (inferred). It was the same with and without `LeadObs`. (Announcing at once cut the freeze to about 0.3 s in one run each; not used.) | Native timeout [proven] |
 | **Survivor missed the lost player's last turn** | The VO may hold a turn that the survivor never got. Use the N from the survivor's `12` for viewers | **Open**, not seen on loopback |
 | **Match end** | Keep the VO running until both player connections close, not at "match completed" | [proven] |
 | **Viewer crashes, quits or lags** | Its feed only. Never touches the VO | Killed twice, no stall [proven] |
 | **Viewer's direct path drops** | Punch again and continue from the last turn held; the host keeps the match in memory. After 30 s without a path: `ENDED`. Never moves to a relay | To build |
 | **Signaling connection drops during a match** | **It must not end the match.** Today the relay client does not reconnect: the guest leaves the lobby, and the lobby host stops that peer's tunnel. With no pings, an idle connection is more likely to be dropped, so fix this in the same change (4d) | To build |
-| **Lead Observer lags, crashes or leaves** | `LeadObs` keeps answering with empty turns. Players and other viewers notice only that the camera stops | To build |
+| **Lead Observer lags, crashes or leaves** | `LeadObs` keeps answering with empty turns. Players and other viewers notice only that the camera stops | Caster's connection dropped and returned, no stall [proven] |
 | **Names** | Players' names are free: 1, 12, 31 and 32 characters, clan tag, German, Korean and a star symbol all worked. Never search a frame for a name | [proven] |
 | **Other maps, 100/150 ms turns** | No constant may depend on them | 4 maps, 62/100/150 ms [proven] |
 | **VO fails before the start** | No first turn within 6 s of dialling Host, or no blob turn within 60 s of `02`: cancel, then relaunch without spectators and say why. The start gate would otherwise wait 180 s | To build |
@@ -395,6 +395,20 @@ Phase 0 proved two slots and following, with the shipped helper unchanged.
 - **Safety:** these bytes enter the players' game, so parse them with the layout in 3.7, rebuild them, and accept only what comes out the same, with no reason field and follow 0, from the marked viewer, at most one per turn. Drop everything else. This keeps a modified client from injecting commands or chat.
 - **Limit:** the Main Observer watches slightly behind the match, so the shared camera trails the action by that delay plus the trip to the host.
 **Exit:** a viewer follows the Main Observer; killing or freezing the Main Observer's app causes no turn gap above the Phase 3 baseline.
+
+**Built 2026-12-25. Differences from the text above:**
+- **The Caster role marks the Main Observer.** Every observed match gets `LeadObs`, with or without a Caster, unless the player or a live viewer runs an app without it; the chat then says why. With several Casters the first one steers until they leave, then the next.
+- If an observed launch with `LeadObs` fails, the next one in that lobby goes without it but still with the Virtual Observer.
+- The Caster's PC sends its whole camera (position, zoom, pitch, rotation), newest only. The host passes on what changed, in at most one event per turn, and only after `100d`.
+- The Caster's own SC2 gets `LeadObs`' turns without the camera, so that it cannot follow itself.
+- A Caster more than 10 s behind keeps watching, but no longer steers in that match.
+- `LeadObs` listens on TCP 5683, `Observer` on 5685; the tunnel carries both as extra links.
+
+**Live, localhost, 3 SC2s, 62 ms turns** (`probes/phase3b/smoke.js`, git-ignored). Host and Guest hashes were equal in every turn. Longest turn gap Host / Guest in ms:
+- `crash`: at rest 66 / 81, while following a 16 Hz pan, zoom and rotation 76 / 86. `LeadObs` sent 47 of 50 pan moves; every frame filmed at 30 FPS during the pan showed motion. Zoom and rotation glide to the target in about 1.2 s. Guest killed: "VICTORY!" with nothing over it.
+- `leave`: `3` follows, `C` stops, `C` again resumes (each move seen after about 0.9 s, which is the viewer's delay). 67 / 92 before the scripted Caster dropped, 66 / 67 after, 67 / 65 when they returned; following went on. Guest left: "VICTORY!", clear.
+- `caster`: a real SC2 steers with minimap, wheel and rotation key; all 30 camera moves went out. 69 / 92. Host killed: "VICTORY!", clear.
+- **Not tested live:** a Caster's SC2 and a follower's SC2 at the same time (needs a 4th SC2), a Caster over UDP, real PCs, 100/150 ms turns.
 
 ### Phase 4: remove what is replaced, and stop Cloudflare use during matches
 Only after Phase 3 passes. One commit per step.

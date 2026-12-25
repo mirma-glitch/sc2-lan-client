@@ -20,7 +20,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 |---|---|---|
 | Guest 3D input | Localhost match, Smart App Control (SAC) on and off | One external Guest had no 3D input in an earlier build; the fix is not confirmed on that PC |
 | Turn scaling | Localhost with simulated ping up to 250 ms, SAC on and off | Two real PCs; ping above 250 ms |
-| Live view | Localhost with three SC2s: joining, killing the viewer, match end | Real PCs; two or more viewers at once; matches over a minute; a relay lobby |
+| Live view | Localhost with three SC2s: joining, killing the viewer, following the Caster's camera, match end | Real PCs; two or more viewers at once; matches over a minute; a relay lobby |
 | Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the live view | The current version between real PCs |
 
 ## Quick start

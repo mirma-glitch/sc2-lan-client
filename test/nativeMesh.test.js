@@ -349,7 +349,7 @@ function wsFor(port, hello) {
     ws.addEventListener('message', (e) => { if (typeof e.data === 'string') got.push(JSON.parse(e.data)); });
     ws.addEventListener('error', reject, { once: true });
     ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ type: 'hello', hasMap: true, guestHelperStatus: { helperState: 'ok' }, turnScaling: 1, nativeObserver: 2, viewerStream: 1, ...hello }));
+      ws.send(JSON.stringify({ type: 'hello', hasMap: true, guestHelperStatus: { helperState: 'ok' }, turnScaling: 1, nativeObserver: 2, viewerStream: 1, leadObserver: 1, ...hello }));
       resolve({ ws, got, send: (m) => ws.send(JSON.stringify(m)), last: (type) => got.filter((m) => m.type === type).at(-1) });
     }, { once: true });
   });
@@ -658,7 +658,7 @@ test('LobbyHost: players on two PCs, with either one as Match Host', async (t) =
     const { virtual } = host;
     assert.equal(virtual.relay, null);
     assert.deepEqual([native.role, native.samePc, native.extraTcp], swap ? ['host', false, null] : ['guest', false, { bind: base + 6 }]);
-    assert.deepEqual(tunnel.extraTcp, swap ? {} : { target: base + 6 });
+    assert.deepEqual(tunnel.extraTcp, swap ? [] : [{ target: base + 6 }]);
     assert.equal(virtual.observer.hostPort, base + 2, 'this PC\'s SC2, or the tunnel to the other one');
 
     // The offer comes from the Match Host's side only, and so does the direction of the join request.
@@ -780,4 +780,141 @@ test('SC2MatchRunner: a native Observer is never sent an API request to stop', a
   await runner.stop();
   assert.ok(!calls.includes('leave') && !calls.includes('quit'), calls.join());
   await assert.rejects(runner.launchMatch({}), /cancelled/);
+});
+
+test('LobbyHost: with a Caster there is a Lead Observer; losing the Caster disturbs nobody, coming back resumes', async (t) => {
+  const { encodeCameraMessage } = require('../src/net/observerStream');
+  const l = await lobby(t, { lobbyPort: 7920, base: 6620, observer: { name: 'Cast', preferRole: 'caster' } });
+  const { host, p, o } = l;
+  const fan = await wsFor(7920, { name: 'Fan', preferRole: 'observer' });
+  t.after(() => fan.ws.close());
+  await until(() => host.spectators.length === 2, 'fan');
+  const payload = await admit(l);
+  const { observer, lead } = host.virtual;
+  assert.deepEqual([lead.name, lead.ready, lead.listenPort, lead.hostPort], ['LeadObs', null, 6626, 6622]);
+  assert.deepEqual([observer.name, observer.ready.toString('hex'), observer.listenPort], ['Observer', '00230100', 6628]);
+
+  // LeadObs joins first; the other one once LeadObs is in.
+  const joins = [];
+  lead.join = () => joins.push('lead');
+  observer.join = () => joins.push('observer');
+  host.virtual.watcher._onReady(Buffer.alloc(0));
+  await tick(350);
+  assert.deepEqual(joins, ['lead']);
+  lead.emit('joined');
+  await until(() => joins.length === 2, 'observer follows');
+
+  // Its turns are part of the viewers' record.
+  observer._joinTurn = 1;
+  lead._onTurn(5, Buffer.from('x'));
+  assert.deepEqual(observer.history.records.at(-1), { type: 'turn', member: 'lead', turn: 5, frame: Buffer.from('x') });
+
+  // Verified needs both.
+  host.signalJoinGame(payload);
+  host.turn.report('host', { ok: true, turnMs: 62 });
+  lead.started = true;
+  lead.emit('started');
+  assert.equal(host.turn.view().phase, 'agreed');
+  observer.started = true;
+  observer.emit('started');
+  assert.equal(host.turn.view().phase, 'verified');
+
+  await until(() => o.last('observer_steer') && fan.last('observer_launch'), 'the Caster steers');
+  assert.equal(o.last('observer_launch').lead, true);
+  assert.deepEqual([o.last('observer_steer').on, o.last('observer_steer').stream], [true, o.last('observer_launch').stream]);
+  assert.equal(fan.last('observer_steer'), undefined);
+  assert.deepEqual(host.spectators.map((s) => s.steersCamera), [true, false]);
+
+  lead._next = 1000;
+  const move = (who, x, turn = 990, stream = who.last('observer_launch').stream) => who.ws.send(encodeCameraMessage(stream, turn, { target: { x, y: 1 } }));
+  move(fan, 1);
+  move(o, 2, 990, 999);
+  o.ws.send(Buffer.from('0300000001000003de100d', 'hex')); // not a camera
+  await tick(40);
+  assert.equal(lead._camera, null, 'only plain camera events of the Caster\'s own stream');
+  move(o, 3);
+  await until(() => lead._camera, 'camera');
+  assert.deepEqual(lead._camera, { target: { x: 3, y: 1 } });
+
+  // The Caster vanishes: the camera rests, both observers and the other viewer stay.
+  o.ws.close();
+  await until(() => host.spectators.length === 1, 'gone');
+  assert.deepEqual([lead._camera, lead.stopped, observer.stopped, host._viewers.size, host._steering], [null, false, false, 1, null]);
+  assert.match(host.chat.at(-1).text + host.chat.at(-2).text, /Nobody steers/);
+
+  // Another Caster, or the same one again.
+  const again = await wsFor(7920, { name: 'Cast', preferRole: 'caster' });
+  t.after(() => again.ws.close());
+  await until(() => again.last('observer_steer')?.on, 'steers again');
+  move(again, 4);
+  await until(() => lead._camera?.target.x === 4, 'camera again');
+  // 162 turns of 62 ms are over 10 s: too old to follow, but the view goes on, and the next Caster takes over.
+  host.assignPeerRole('host', host.spectators[0].peerId, 'caster');
+  assert.equal(fan.last('observer_steer'), undefined, 'one at a time');
+  move(again, 5, 1000 - 162);
+  await until(() => again.last('observer_steer').on === false && fan.last('observer_steer')?.on, 'handed over');
+  assert.deepEqual([host._viewers.size, lead._camera], [2, null]);
+  move(again, 6);
+  move(fan, 7);
+  await until(() => lead._camera?.target.x === 7, 'the new one');
+  // Losing the role is enough.
+  host.assignPeerRole('host', host.spectators[0].peerId, 'observer');
+  assert.equal(host._steering, null);
+
+  host.resetToWaiting('Match finished');
+  assert.deepEqual([lead.stopped, observer.stopped], [false, false], 'the other SC2 may still need both');
+  observer.emit('closed');
+  assert.deepEqual([lead.stopped, observer.stopped, await canListen(6626), await canListen(6628)], [true, true, true, true]);
+  assert.equal(p.last('launch_abort'), undefined);
+});
+
+test('LobbyHost: without support, or after a failure, the match goes on without a Lead Observer', async (t) => {
+  for (const [i, who] of [[0, 'player'], [1, 'observer']]) {
+    const l = await lobby(t, { lobbyPort: 7921 + i, base: 6640 + 20 * i, observer: { preferRole: 'caster' }, ...{ [who]: { ...(who === 'observer' ? { preferRole: 'caster' } : {}), leadObserver: undefined } } });
+    await admit(l);
+    assert.equal(l.host.virtual.lead, null);
+    assert.equal(l.host.virtual.observer.listenPort, 6640 + 20 * i + 6);
+    await until(() => l.o.last('observer_launch'), 'the live view itself works');
+    assert.equal(l.o.last('observer_launch').lead, false);
+    assert.ok(l.host.chat.some((c) => /camera cannot be shared.*older app version/.test(c.text)));
+  }
+  const l = await lobby(t, { lobbyPort: 7923, base: 6690, observer: { preferRole: 'caster' } });
+  const { host } = l;
+  await admit(l);
+  const aborted = new Promise((r) => { host.once('turn_abort', r); });
+  const { observer, lead } = host.virtual;
+  lead._fail('no slot');
+  assert.match((await aborted).reason, /no slot/);
+  host.resetToWaiting('stopped');
+  assert.deepEqual([observer.stopped, lead.stopped], [true, true]);
+  await readyAgain(l);
+  await admit(l);
+  assert.deepEqual([host.virtual.lead, host.virtual.observer.stopped, view(host).mode], [null, false, 'live']);
+});
+
+test('LobbyHost: a relayed Caster\'s camera is taken from the direct path only', async (t) => {
+  const { encodeCameraMessage } = require('../src/net/observerStream');
+  const l = await lobby(t, { lobbyPort: 7924, base: 6710, observer: { preferRole: 'caster' } });
+  const { host } = l;
+  const [spec] = host.spectators;
+  const peer = host.peers.get(spec.peerId);
+  const sent = [];
+  const real = peer.ws;
+  peer.ws = { isRelay: true, send: (m) => sent.push(m) };
+  host._syncViewers();
+  await admit(l);
+  const path = host._viewerPaths.get(spec.peerId);
+  path._set('ok');
+  const { lead } = host.virtual;
+  const stream = sent.find((m) => m.type === 'observer_launch').stream;
+  const bytes = encodeCameraMessage(stream, 0, { yaw: 700 });
+  assert.equal(sent.at(-1).type, 'observer_steer');
+  real.isRelay = true;
+  real.emit('message', bytes);
+  assert.equal(lead._camera, null);
+  path._tunnel.onStream(Buffer.from('junk'));
+  path._tunnel.onStream(bytes);
+  assert.deepEqual(lead._camera, { yaw: 700 });
+  path._set('blocked');
+  assert.deepEqual([host._steering, lead._camera, lead.stopped], [null, null, false]);
 });

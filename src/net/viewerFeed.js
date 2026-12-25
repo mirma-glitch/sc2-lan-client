@@ -16,7 +16,12 @@ const { OP, LEAVE_REASON } = wire;
 const LOCAL = '127.0.0.1';
 const NONE = Buffer.alloc(0);
 const NAME = 'Observer'; // must be the Virtual Observer's name, see rewriteRoster()
-const LEAVE_CODES = { host: { memberCode: 1, member: 1 }, guest: { memberCode: 3, member: 2 } };
+const LEAVE_CODES = {
+  host: { memberCode: 1, member: 1 },
+  guest: { memberCode: 3, member: 2 },
+  lead: { memberCode: 5, member: 3 }, // the Lead Observer, if the match has one
+};
+const PLAYERS = ['host', 'guest'];
 // Host's lobby announcement; the same bytes in every capture of this build.
 const ANNOUNCE = Buffer.from('01000533020105100100181b0900181b09000000010570', 'hex');
 const ANNOUNCE_MS = 200;
@@ -43,6 +48,7 @@ const listenTcp = (port) => new Promise((resolve, reject) => {
  * Events:
  *  - `finished` ({ cut }): everything has been played. `cut`: the history stopped before anyone
  *    had left, so this SC2 waits for players who will never answer and has to be closed.
+ *  - `camera` (fields): the person at this SC2 moved the camera.
  *  - `failed` (Error): the history does not fit together.
  */
 class ViewerFeed extends EventEmitter {
@@ -50,6 +56,11 @@ class ViewerFeed extends EventEmitter {
     super();
     this.turnMs = turnMs;
     this.name = NAME;
+    /**
+     * This viewer steers the Lead Observer. Its camera is then hidden from this SC2, which could
+     * otherwise follow it and send the same moves round and round.
+     */
+    this.steersLead = false;
     this.portConfig = null; // for this viewer's SC2, after open()
     this._firstPort = firstPort;
     this._members = Object.fromEntries(members.map((name) => [name, {
@@ -169,6 +180,9 @@ class ViewerFeed extends EventEmitter {
     return Math.max(0, newest - (this._viewerTurn ?? this._start.joinTurn)) * this.turnMs;
   }
 
+  /** The newest turn this viewer's SC2 has finished, or null. */
+  get turn() { return this._viewerTurn; }
+
   /** The viewer's SC2 has loaded the map and is playing the match. */
   get playing() { return this._beginTurn !== null && this._viewerTurn >= this._beginTurn; }
 
@@ -221,6 +235,8 @@ class ViewerFeed extends EventEmitter {
     const turn = wire.unwrap(wire.seqOf(frame), this._viewerTurn ?? this._start.joinTurn);
     if (this._viewerTurn !== null && turn <= this._viewerTurn) return; // the same turn on another link
     this._viewerTurn = turn;
+    const fields = this.playing && wire.lastCamera(wire.parseTurn(frame)?.payload ?? NONE);
+    if (fields) this.emit('camera', fields);
     this._pump();
   }
 
@@ -284,21 +300,32 @@ class ViewerFeed extends EventEmitter {
       const n = this._next;
       const needed = this._all().filter((m) => !(m.gone && n > m.gone.last));
       if (!needed.length) return this._finish(false);
-      if (n > first && !(this._viewerTurn >= n - 1)) return undefined; // the viewer's SC2 sets the pace
-      if (!needed.every((m) => m.turns.has(n) || m.early === n)) {
-        if (!this._ended) return undefined;
-        if (!this._all().some((m) => m.gone)) return this._finish(true);
+      // Nobody records a goodbye of the Lead Observer, and SC2 would wait for it on the result screen.
+      if (!needed.some((m) => PLAYERS.includes(m.name)) && needed.some((m) => !m.gone)) {
         this._leaveNow(needed, n);
         continue;
       }
-      for (const m of needed) if (m.early !== n) m.link.send(m.turns.get(n));
+      if (n > first && !(this._viewerTurn >= n - 1)) return undefined; // the viewer's SC2 sets the pace
+      if (!needed.every((m) => m.turns.has(n) || m.early === n)) {
+        if (!this._ended) return undefined;
+        if (!PLAYERS.some((name) => this._members[name]?.gone)) return this._finish(true);
+        this._leaveNow(needed, n);
+        continue;
+      }
+      for (const m of needed) if (m.early !== n) m.link.send(this._turnFor(m, n));
       for (const m of this._all()) m.turns.delete(n);
       this._next += 1;
     }
   }
 
+  _turnFor(m, n) {
+    const frame = m.turns.get(n);
+    const t = m.name === 'lead' && this.steersLead && wire.parseTurn(frame);
+    return t && wire.eventKind(t.payload) === 'camera' ? wire.buildTurn({ ...t, payload: NONE }) : frame;
+  }
+
   /**
-   * The match has a result, but its last member's own goodbye was not recorded. Without one, the
+   * The match has a result, but the goodbye of its last members was not recorded. Without one, the
    * viewer's SC2 would cover the result with "Waiting for players".
    */
   _leaveNow(members, n) {

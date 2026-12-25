@@ -1,6 +1,7 @@
 'use strict';
 
 const { SC2Tunnel } = require('./sc2Tunnel');
+const wire = require('./sc2Wire');
 
 /**
  * Carries the Virtual Observer's match history from the lobby host to each viewer's PC, over the
@@ -9,10 +10,13 @@ const { SC2Tunnel } = require('./sc2Tunnel');
  */
 const STREAM_PREFIX = 0x02; // first byte of a binary WebSocket message; 0x01 is a tunnel's TCP data
 const VIEWER_STREAM_PROTOCOL = 1; // announced in the lobby hello
+const LEAD_OBSERVER_PROTOCOL = 1; // the same, for matches with a Lead Observer
+const CAMERA_PREFIX = 0x03; // binary WebSocket message from the viewer who steers the Lead Observer
+const CAMERA_HEAD = 9; // the prefix, stream ID (4), turn (4)
 const TOKEN_BYTES = 16;
 
 const TYPES = ['start', 'turn', 'relayed', 'leave', 'closed', 'end'];
-const MEMBERS = [null, 'host', 'guest'];
+const MEMBERS = [null, 'host', 'guest', 'lead'];
 const NO_TURN = 0xffffffff;
 const RECORD_HEAD = 12; // type, member, via, reason, turn (4), body length (4)
 const CHUNK_HEAD = 8; // stream ID (4), length (4)
@@ -108,6 +112,24 @@ class StreamReader {
     }
     return out;
   }
+}
+
+// --- Camera, the only thing that goes from a viewer to the lobby host -----------------------------
+
+/** `turn`: the match turn in which the camera was moved. */
+function encodeCameraMessage(streamId, turn, fields) {
+  const head = Buffer.alloc(CAMERA_HEAD);
+  head[0] = CAMERA_PREFIX;
+  head.writeUInt32BE(streamId, 1);
+  head.writeUInt32BE(turn, 5);
+  return Buffer.concat([head, wire.encodeCamera(fields)]);
+}
+
+/** Null for everything except a plain camera event. */
+function decodeCameraMessage(message) {
+  if (!Buffer.isBuffer(message) || message[0] !== CAMERA_PREFIX || message.length <= CAMERA_HEAD) return null;
+  const fields = wire.plainCamera(message.subarray(CAMERA_HEAD));
+  return fields && { streamId: message.readUInt32BE(1), turn: message.readUInt32BE(5), fields };
 }
 
 // --- Links --------------------------------------------------------------------------------------
@@ -264,7 +286,8 @@ class ViewerStream {
 }
 
 module.exports = {
-  VIEWER_STREAM_PROTOCOL, TOKEN_BYTES, HIGH_WATER,
+  VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, TOKEN_BYTES, HIGH_WATER,
+  encodeCameraMessage, decodeCameraMessage,
   encodeRecord, encodeChunk, StreamReader,
   webSocketLink, streamBytes, DirectPath, ViewerStream,
 };

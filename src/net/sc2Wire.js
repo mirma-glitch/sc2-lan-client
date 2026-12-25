@@ -373,6 +373,27 @@ function decodeCamera(payload) {
   return get(total - pos) === 0 ? e : null;
 }
 
+/**
+ * The camera fields of `payload` if it is one harmless camera event, else null. For bytes from
+ * another PC: nothing passes that encodeCamera would not write itself, so no command or chat can.
+ */
+function plainCamera(payload) {
+  const e = decodeCamera(payload);
+  if (!e || e.reason !== undefined || e.follow) return null;
+  const { follow, ...fields } = e;
+  if (!Object.keys(fields).length || !encodeCamera(fields).equals(payload)) return null;
+  return fields;
+}
+
+/** The same for this PC's own SC2, whose turn can hold other events (byte-aligned) before the camera. */
+function lastCamera(payload) {
+  for (let i = 0; i < payload.length; i++) {
+    const fields = (payload[i] & 0x7f) === CAMERA_EVENT && plainCamera(payload.subarray(i));
+    if (fields) return fields;
+  }
+  return null;
+}
+
 // --- Framing ------------------------------------------------------------------------------------
 
 /** True if a frame header from `sender` starts at byte `i`: known opcode, not relayed, 12 zero bits. */
@@ -459,6 +480,6 @@ module.exports = {
   turnHeader, parseTurn, buildTurn, eventKind, sharedEnding,
   buildHello, parseHello, buildJoin, parseJoin, parseRoster, rewriteRoster,
   buildLoad, parseLoad, buildLeave, parseLeave,
-  encodeCamera, decodeCamera,
+  encodeCamera, decodeCamera, plainCamera, lastCamera,
   frameLength, FrameSplitter,
 };

@@ -10,7 +10,8 @@ Up to 6 spectators can join a lobby. They take no player slot and need no Ready,
 
 | Role | Watching | Lobby rights |
 |---|---|---|
-| Observer, Caster | Live view, or the delayed replay with the reason | None |
+| Observer | Live view, or the delayed replay with the reason | None |
+| Caster | Same, and shares their camera ([below](#following-the-casters-camera)) | None |
 | Referee | Same | Same role controls as the host: move peers between slots and roles, kick |
 
 - The lobby host can take a spectator role but cannot watch their own lobby.
@@ -34,6 +35,14 @@ The lobby shows `LIVE`, `WAITING`, `DELAYED REPLAY` or `ENDED` for each spectato
 - Viewers who are in the lobby before the launch are usually within about a second. The app shows the current number.
 - **It never shrinks.** SC2 plays the record at normal speed only, so every hitch adds to it.
 - **Joining during a match works, from the first turn.** That viewer stays behind by the time already played plus loading: 24 s when joining about 3 s into play.
+
+### Following the Caster's camera
+- In SC2, press **`3`** to select `LeadObs` and follow it. **`C`** stops following and starts it again. Do not press `C` right after `3`, because that turns it off.
+- Position, zoom and rotation are shared. The camera trails the match by the Caster's own delay plus the viewer's.
+- The lobby marks the person who steers with `CAMERA`. With several Casters it is the first; when they leave, the next one takes over.
+- If the Caster drops out, the camera rests where it was. The match and everyone's view go on.
+- A Caster more than 10 s behind the match does not share their camera. So a Caster should be in the lobby before the launch.
+- Everyone in the match needs an app version with this feature; otherwise the chat says why it is off.
 
 ### Leaving
 Viewers can close SC2, crash or lose the network at any time. Turn gaps at the players' side, 62 ms turns, everything on one PC:

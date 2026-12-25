@@ -12,7 +12,7 @@ const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
 const { LobbyAnnouncer } = require('./net/nativeMesh');
-const { VIEWER_STREAM_PROTOCOL, streamBytes } = require('./net/observerStream');
+const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
 const { ConfigStore } = require('./store/config');
 const { AppWindow, profileDirFor } = require('./appWindow');
@@ -905,6 +905,7 @@ class LocalAppDaemon {
           turnScaling: TURN_PROTOCOL,
           nativeObserver: NATIVE_OBSERVER_PROTOCOL,
           viewerStream: VIEWER_STREAM_PROTOCOL,
+          leadObserver: LEAD_OBSERVER_PROTOCOL,
           guestHelperStatus: this.guestHelperStatus,
           guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
         }));
@@ -1038,6 +1039,8 @@ class LocalAppDaemon {
           this.liveViewer.signal(msg.m);
         } else if (msg.type === 'observer_launch') {
           this._watchLive(msg);
+        } else if (msg.type === 'observer_steer') {
+          this.liveViewer.steer(msg);
         } else if (msg.type === 'observer_stop') {
           this.liveViewer.stopped(msg);
         } else if (msg.type === 'native_stop') {
@@ -1976,6 +1979,11 @@ class LocalAppDaemon {
       send: (msg) => {
         if (this.guestWs?.readyState !== 1) return;
         try { this.guestWs.send(JSON.stringify(msg)); } catch { /* the connection is closing */ }
+      },
+      directLink: () => {
+        const ws = this.guestWs;
+        if (ws?.readyState !== 1 || ws.isRelay) return null;
+        return { send: (bytes) => ws.send(bytes), queued: () => ws.bufferedAmount || 0 };
       },
       createRunner: () => {
         const config = this.configStore.get();

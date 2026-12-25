@@ -21,6 +21,8 @@ const TIMEOUTS = Object.freeze({
   lobbyMs: 2000, // from the start of the lobby frame (09) to its end
   stateBlobMs: 60000, // from Host's start command; the map loads in between
 });
+const CAMERA_FIELDS = ['target', 'distance', 'pitch', 'yaw'];
+const sameField = (a, b) => a === b || Boolean(a?.x !== undefined && a.x === b?.x && a.y === b.y); // a number, or a target
 
 /** Everything a viewer's feed needs, in order. Viewers read at their own pace; nobody waits for them. */
 class MatchHistory {
@@ -156,6 +158,7 @@ class PlayerLink {
 
 /**
  * Events:
+ *  - `joined`: its first turn is out, so the next member may join.
  *  - `started`: the match state has been passed on; from here only the players' SC2s decide.
  *  - `failed` (Error): could not get that far. Everything is closed already.
  *  - `warning` (Error): a player's bytes became unreadable during the match.
@@ -166,11 +169,15 @@ class VirtualObserver extends EventEmitter {
     hostPort, listenPort, name = 'Observer', slot = 2,
     ready = Buffer.from([0x00, 0x20 | slot, 0x01, 0x00]), // null: never says it is ready
     timeouts = {},
+    history = new MatchHistory(),
+    onTurn = null, // (turn, frame) for every turn it sends; must be quick
   }) {
     super();
-    Object.assign(this, { hostPort, listenPort, name, ready });
+    Object.assign(this, { hostPort, listenPort, name, ready, history });
     this.id = wire.randomId();
-    this.history = new MatchHistory();
+    this._onTurn = onTurn;
+    this._camera = null; // newest wanted camera fields, not sent yet
+    this._cameraSent = {};
     this.stopped = false;
     this.started = false; // the state blob is out
     this._timeouts = { ...TIMEOUTS, ...timeouts };
@@ -232,6 +239,35 @@ class VirtualObserver extends EventEmitter {
     for (const link of Object.values(this._links)) link?.socket.destroy();
     for (const waiting of Object.values(this._pending)) waiting.clear();
     this.history.append({ type: 'end' });
+  }
+
+  /** A turn of another observer in the same match, for the viewers. */
+  recordTurn(member, turn, frame) {
+    this._record({ type: 'turn', member, turn, frame });
+  }
+
+  /** How many turns ago `turn` was. */
+  turnsSince(turn) { return (this._next ?? turn) - turn; }
+
+  /**
+   * Lead Observer: moves its camera with the next turn. Only the newest value of each field counts,
+   * and no turn ever waits for one. `fields` must come from wire.plainCamera().
+   */
+  moveCamera(fields) { this._camera = { ...this._camera, ...fields }; }
+
+  /** Whoever steered it is gone: the camera rests where it is. */
+  releaseCamera() { this._camera = null; }
+
+  _cameraPayload() {
+    if (!this._camera || !this._begins.echoed) return null; // not before the match has begun
+    const changed = {};
+    for (const k of CAMERA_FIELDS) {
+      if (this._camera[k] !== undefined && !sameField(this._camera[k], this._cameraSent[k])) changed[k] = this._camera[k];
+    }
+    this._camera = null;
+    if (!Object.keys(changed).length) return null;
+    Object.assign(this._cameraSent, changed);
+    return wire.encodeCamera(changed);
   }
 
   _arm(key, ms, what) {
@@ -359,6 +395,7 @@ class VirtualObserver extends EventEmitter {
       for (const n of waiting.keys()) if (n <= this._next) waiting.delete(n);
     }
     this._send(0, NONE);
+    this.emit('joined');
     this._advance();
   }
 
@@ -424,15 +461,17 @@ class VirtualObserver extends EventEmitter {
         return blob;
       }
     }
-    return (this.started && this._echo.shift()) || NONE;
+    return (this.started && (this._echo.shift() || this._cameraPayload())) || NONE;
   }
 
   _send(hash, payload) {
-    const seq = this._next & 0xffff;
+    const turn = this._next;
+    const seq = turn & 0xffff;
     const frame = wire.buildTurn({ seq, ack: seq, sender: this.id, hash, payload });
     this._next += 1;
     this._links.host.send(frame);
     this._links.guest.send(frame);
+    this._onTurn?.(turn, frame);
   }
 }
 

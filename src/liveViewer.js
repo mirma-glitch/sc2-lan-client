@@ -1,9 +1,10 @@
 'use strict';
 
 const { ViewerFeed, NAME } = require('./net/viewerFeed');
-const { StreamReader, DirectPath } = require('./net/observerStream');
+const { StreamReader, DirectPath, encodeCameraMessage } = require('./net/observerStream');
 
 const STATE_MS = 1000;
+const CAMERA_RETRY_MS = 50;
 const CUT_CLOSE_MS = 5000; // SC2 shows only "Waiting for players" by then
 
 /**
@@ -16,12 +17,13 @@ class LiveViewer {
    * @param {(msg: object) => void} o.send  to the lobby host
    * @param {() => object} o.createRunner  a new SC2MatchRunner
    * @param {(launch: object) => Promise<string>} o.prepareFiles  resolves with the map's path
-   * @param {(view: object|null) => void} o.onView  { state: waiting|live|ended, behindMs } or null
+   * @param {(view: object|null) => void} o.onView  { state: waiting|live|ended, behindMs, lead: null|'follow'|'steer' } or null
    * @param {(runner: object|null, message: string, failed: boolean) => void} o.onRunner  a view opened (runner) or closed
+   * @param {() => { send: Function, queued: Function }|null} o.directLink  the lobby connection, if it is not a relay
    */
-  constructor({ send, createRunner, prepareFiles, onView, onRunner }) {
-    Object.assign(this, { send, createRunner, prepareFiles, onView, onRunner });
-    this.session = null; // { id, feed, runner }
+  constructor({ send, createRunner, prepareFiles, onView, onRunner, directLink = () => null }) {
+    Object.assign(this, { send, createRunner, prepareFiles, onView, onRunner, directLink });
+    this.session = null; // { id, feed, runner, lead, camera }
     this.path = null;
     this._socketReader = new StreamReader();
     this._timer = null;
@@ -74,8 +76,10 @@ class LiveViewer {
 
   async launch(msg) {
     this._close('A new match is starting');
-    const feed = new ViewerFeed({ turnMs: msg.turnMs });
-    const session = { id: msg.stream, feed, runner: this.createRunner(), ended: false };
+    const feed = new ViewerFeed({ turnMs: msg.turnMs, members: ['host', 'guest', ...(msg.lead ? ['lead'] : [])] });
+    const session = {
+      id: msg.stream, feed, runner: this.createRunner(), ended: false, lead: Boolean(msg.lead), camera: null,
+    };
     const { runner } = session;
     const current = () => this.session === session;
     this.session = session;
@@ -84,6 +88,10 @@ class LiveViewer {
     this._publish();
 
     feed.on('failed', (err) => this._failed(session, err));
+    feed.on('camera', (fields) => {
+      session.camera = { ...session.camera, ...fields };
+      this._sendCamera();
+    });
     feed.on('finished', ({ cut }) => {
       session.ended = true;
       this._publish();
@@ -120,6 +128,27 @@ class LiveViewer {
     }
   }
 
+  /** The lobby host says whether this viewer's camera is the one the others can follow. */
+  steer({ stream, on }) {
+    if (this.session?.id !== stream || !this.session.lead) return;
+    this.session.feed.steersLead = Boolean(on);
+    this._sendCamera();
+    this._publish();
+  }
+
+  /** Sends the whole camera, so a lost message does not matter. Never over a relay, and never a backlog. */
+  _sendCamera() {
+    const { session } = this;
+    clearTimeout(this._cameraTimer);
+    if (!session?.feed.steersLead || !session.camera || session.ended) return;
+    try {
+      const link = this.path ? this.path.state === 'ok' && this.path : this.directLink();
+      if (!link) return; // the next move tries again
+      if (!link.queued()) link.send(encodeCameraMessage(session.id, session.feed.turn, session.camera));
+      else this._cameraTimer = setTimeout(() => this._sendCamera(), CAMERA_RETRY_MS);
+    } catch { /* the connection is closing; watching goes on */ }
+  }
+
   /** The lobby host ended this view. */
   stopped({ stream, reason }) {
     if (this.session?.id === stream) this._close(String(reason || 'The live view ended').slice(0, 200));
@@ -150,6 +179,7 @@ class LiveViewer {
     if (!session) return;
     this.session = null;
     clearInterval(this._timer);
+    clearTimeout(this._cameraTimer);
     session.feed.stop();
     session.runner.abortLaunch().catch(() => {}); // it answers no API request, so end the process
     this.onRunner(null, message, failed);
@@ -160,7 +190,8 @@ class LiveViewer {
     const { session } = this;
     if (!session) return;
     const state = session.ended ? 'ended' : session.feed.playing ? 'live' : 'waiting';
-    this.onView({ state, behindMs: session.feed.behindMs });
+    const lead = session.lead ? (session.feed.steersLead ? 'steer' : 'follow') : null;
+    this.onView({ state, behindMs: session.feed.behindMs, lead });
   }
 }
 
