@@ -7,7 +7,7 @@ const { SimpleWSServer } = require('./net/wsServer');
 const { LanDiscovery } = require('./net/discovery');
 const { DirectoryClient } = require('./net/directoryClient');
 const { GlobalRelay } = require('./net/globalRelay');
-const { RelayLobbyClient } = require('./net/relayLobby');
+const { RelayLobbyClient, RELAY_RESUME_PROTOCOL } = require('./net/relayLobby');
 const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
@@ -87,6 +87,17 @@ function settleWithin(promise, ms) {
 const LOBBY_PING_MS = 2000;
 // Each relayed ping costs three Worker messages (ping, pong, report) from the free daily quota.
 const RELAY_LOBBY_PING_MS = 15000;
+// A relayed lobby whose host stays silent for this long after a match is left. Never during a match.
+const HOST_SILENCE_MS = 60000;
+
+function matchRunning(lobbyState) {
+  return Boolean(lobbyState?.status) && lobbyState.status !== 'waiting';
+}
+
+/** During a match a relayed guest sends no pings: the direct UDP connection measures them. */
+function relayIsQuiet(ws, lobbyState) {
+  return Boolean(ws?.isRelay) && matchRunning(lobbyState);
+}
 
 class LocalAppDaemon {
   constructor() {
@@ -116,6 +127,8 @@ class LocalAppDaemon {
     this.guestPendingTunnelMsgs = [];
     this.guestPingTimer = null;
     this.guestPingMs = null;
+    this._hostSilenceTimer = null;
+    this._globalListing = null; // the hosted lobby on the Global lists: { host, listed, list, removal }
 
     // Active SC2 match runner
     this.matchRunner = null;
@@ -161,6 +174,7 @@ class LocalAppDaemon {
       });
     });
     this.globalRelay.on('publish_status', (st) => {
+      if (this._globalListing?.listed === false) return; // the late answer of a beacon from before the match
       this.globalPublishStatus = st;
       this._broadcastUi({ type: 'global_publish_status', status: st });
     });
@@ -710,6 +724,7 @@ class LocalAppDaemon {
     this.lobbyHost = host;
 
     host.on('state', () => {
+      this._syncMatchTraffic();
       this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
     });
     host.on('tunnel_stats', (st) => {
@@ -750,19 +765,46 @@ class LocalAppDaemon {
   _advertiseLobby(host, { mode, localIp, region }) {
     this.discovery.advertise(() => ({ ...host.getSummary(), hostIp: localIp, hostMode: mode }));
     if (host.lanOnly) return;
-    this.directory.advertise(() => ({ ...host.getSummary(), region }));
-    this.globalRelay.advertise(() => ({
-      ...host.getSummary(),
-      hostMode: mode,
-      relayMode: host.upnpOk === false,
-      region,
-    }));
+    const list = () => {
+      this.directory.advertise(() => ({ ...host.getSummary(), region }));
+      this.globalRelay.advertise(() => ({
+        ...host.getSummary(),
+        hostMode: mode,
+        relayMode: host.upnpOk === false,
+        region,
+      }));
+    };
+    this._globalListing = { host, listed: true, list, removal: [] };
+    list();
+  }
+
+  /**
+   * No Global list traffic from launch until the lobby waits again: the hosted lobby is taken off
+   * the lists, and this PC stops reading them. LAN discovery goes on. Safe to call at any time.
+   */
+  _syncMatchTraffic() {
+    const running = matchRunning(this.role === 'host' ? this.lobbyHost : this.guestLobbyState);
+    this.globalRelay.setPaused(running);
+    this.directory.setPaused(running);
+    const listing = this._globalListing;
+    if (!listing || listing.host !== this.lobbyHost || listing.listed !== running) return;
+    listing.listed = !running;
+    if (running) {
+      listing.removal = [this.directory.stopAdvertising(listing.host.id), this.globalRelay.stopAdvertising(listing.host.id)];
+      this.globalPublishStatus = null;
+      this._broadcastUi({ type: 'global_publish_status', status: null });
+    } else {
+      listing.list();
+    }
   }
 
   /** @returns {Promise[]} the removals still under way */
   _stopAdvertisingLobby(host) {
     this.discovery.stopAdvertising(host.id);
     if (host.lanOnly) return []; // never listed, so do not send its id for removal either
+    const listing = this._globalListing;
+    this._globalListing = null;
+    if (listing?.host === host && !listing.listed) return listing.removal; // off the lists since the launch
     return [this.directory.stopAdvertising(host.id), this.globalRelay.stopAdvertising(host.id)];
   }
 
@@ -852,12 +894,14 @@ class LocalAppDaemon {
           nativeObserver: NATIVE_OBSERVER_PROTOCOL,
           viewerStream: VIEWER_STREAM_PROTOCOL,
           leadObserver: LEAD_OBSERVER_PROTOCOL,
+          relayResume: RELAY_RESUME_PROTOCOL,
           guestHelperStatus: this.guestHelperStatus,
           guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
         }));
       });
 
       ws.addEventListener('message', async (ev) => {
+        if (this.guestWs === ws) this._heardFromHost();
         if (ev.data instanceof ArrayBuffer || Buffer.isBuffer(ev.data)) {
           const bytes = Buffer.from(ev.data);
           const stream = streamBytes(bytes);
@@ -891,7 +935,7 @@ class LocalAppDaemon {
         if (msg.type === 'lobby_pong' && typeof msg.ts === 'number') {
           const rtt = Math.max(1, Date.now() - msg.ts);
           this.guestPingMs = this.guestPingMs === null ? rtt : Math.round(this.guestPingMs * 0.6 + rtt * 0.4);
-          if (ws.readyState === 1) {
+          if (ws.readyState === 1 && !relayIsQuiet(ws, this.guestLobbyState)) {
             ws.send(JSON.stringify({ type: 'ping_report', pingMs: this.guestPingMs }));
           }
           return;
@@ -906,7 +950,7 @@ class LocalAppDaemon {
           this.guestPeerId = msg.peerId;
           this.guestSlotIndex = msg.slotIndex ?? null;
           this.guestSpectatorRole = msg.spectatorRole || null;
-          this.guestLobbyState = msg.state;
+          this._setGuestLobbyState(ws, msg.state);
           this.guestPingMs = null;
           this._startGuestLobbyPing(ws);
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
@@ -915,7 +959,7 @@ class LocalAppDaemon {
         } else if (msg.type === 'state') {
           const prevSha = this.guestLobbyState?.map?.sha256;
           const prevModSha = this.guestLobbyState?.observerInterface?.sha256;
-          this.guestLobbyState = msg.state;
+          this._setGuestLobbyState(ws, msg.state);
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           this._syncGuestFiles({
             map: Boolean(msg.state.map && msg.state.map.sha256 !== prevSha),
@@ -988,6 +1032,8 @@ class LocalAppDaemon {
         }
       });
 
+      ws.addEventListener('uncertain', () => this._expectHost(ws)); // RelayLobbyClient only
+
       ws.addEventListener('close', () => {
         if (this.guestWs === ws) {
           this._leaveLobby({ keepWatching: true });
@@ -1001,6 +1047,42 @@ class LocalAppDaemon {
         reject(new Error(`Could not reach ${ip}:${port} — host's router/CGNAT or firewall is blocking port ${port}.`));
       });
     });
+  }
+
+  _setGuestLobbyState(ws, state) {
+    this.guestLobbyState = state;
+    // From the first launch on, a lost relay connection must not end anything by itself.
+    if (ws.isRelay && matchRunning(state)) ws.persistent = true;
+    this._syncMatchTraffic();
+  }
+
+  _heardFromHost() {
+    clearTimeout(this._hostSilenceTimer);
+    this._hostSilenceTimer = null;
+  }
+
+  /**
+   * Leaves the relayed lobby unless the host is heard from in time. A match on this PC goes on
+   * either way, over direct UDP; when it ends, _askHost() checks again.
+   */
+  _expectHost(ws) {
+    if (this.guestWs !== ws || !ws.persistent || this._hostSilenceTimer) return;
+    this._hostSilenceTimer = setTimeout(() => {
+      this._hostSilenceTimer = null;
+      if (this.guestWs !== ws || this._playingHere()) return;
+      this._broadcastUi({ type: 'toast', level: 'warn', message: 'Lost the connection to the lobby host.' });
+      this._leaveLobby({ keepWatching: true });
+    }, HOST_SILENCE_MS);
+    this._hostSilenceTimer.unref?.();
+  }
+
+  _playingHere() {
+    return Boolean(this.matchRunner?.running || this.liveViewer.active);
+  }
+
+  /** The match is over here but not in the lobby: finds out whether the relay connection still works. */
+  _askHost() {
+    if (relayIsQuiet(this.guestWs, this.guestLobbyState) && this.guestWs.persistent) this.guestWs.probe();
   }
 
   _sendToHost(msg) {
@@ -1123,11 +1205,13 @@ class LocalAppDaemon {
     }
     const sendPing = () => {
       if (this.guestWs !== ws || ws.readyState !== 1) return;
-      // Only pause lobby WS pings when Direct UDP tunnel is actively measuring live in-game RTT
+      if (relayIsQuiet(ws, this.guestLobbyState)) return;
+      // Over a direct connection, only pause lobby WS pings when Direct UDP tunnel is actively measuring live in-game RTT
       if (this.guestLobbyState?.status === 'in_game' && this.guestTunnel?.directUdpReady) return;
       try {
         ws.send(JSON.stringify({ type: 'lobby_ping', ts: Date.now() }));
       } catch { /* ignore */ }
+      if (ws.persistent) this._expectHost(ws);
     };
     sendPing();
     this.guestPingTimer = setInterval(sendPing, ws.isRelay ? RELAY_LOBBY_PING_MS : LOBBY_PING_MS);
@@ -1178,6 +1262,7 @@ class LocalAppDaemon {
       this._guestAbortLaunch({ launchId: this._guestTurn.launchId, reason: 'Lost the lobby connection during launch' });
     }
     this._guestTurn = null;
+    this._heardFromHost(); // stops waiting for it
     if (this.guestPingTimer) {
       clearInterval(this.guestPingTimer);
       this.guestPingTimer = null;
@@ -1202,6 +1287,7 @@ class LocalAppDaemon {
     this.guestSlotIndex = null;
     this.guestSpectatorRole = null;
     this.guestLobbyState = null;
+    this._syncMatchTraffic();
     this.guestRemoteBaseUrl = null;
     this.guestSyncedMapPath = null;
     this.guestSyncedModPath = null;
@@ -1525,7 +1611,9 @@ class LocalAppDaemon {
             }
           },
       onStats: (st) => {
-        if (typeof st.pingMs === 'number' && this.guestWs && this.guestWs.readyState === 1) {
+        if (isRelay) {
+          this._showOwnPing(st.pingMs);
+        } else if (typeof st.pingMs === 'number' && this.guestWs && this.guestWs.readyState === 1) {
           if (this.guestPingMs === null || Math.abs(this.guestPingMs - st.pingMs) >= 2) {
             this.guestPingMs = st.pingMs;
             try {
@@ -1548,6 +1636,17 @@ class LocalAppDaemon {
       }
     }
     return this.guestTunnel;
+  }
+
+  /** Relay lobby: this PC's RTT to the lobby host, measured over direct UDP, shown here and not sent. */
+  _showOwnPing(pingMs) {
+    if (typeof pingMs !== 'number' || !relayIsQuiet(this.guestWs, this.guestLobbyState)) return;
+    this.guestPingMs = pingMs;
+    const { slots, spectators = [] } = this.guestLobbyState;
+    const me = [...slots, ...spectators].find((s) => s.peerId === this.guestPeerId);
+    if (!me || (me.pingMs != null && Math.abs(me.pingMs - pingMs) < 2)) return;
+    me.pingMs = pingMs;
+    this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
   }
 
   async _guestLaunchAsSc2Host(launchMsg) {
@@ -1687,6 +1786,7 @@ class LocalAppDaemon {
         if (this.guestWs?.readyState !== 1) return;
         try { this.guestWs.send(JSON.stringify(msg)); } catch { /* the connection is closing */ }
       },
+      onPing: (pingMs) => this._showOwnPing(pingMs),
       directLink: () => {
         const ws = this.guestWs;
         if (ws?.readyState !== 1 || ws.isRelay) return null;
@@ -1709,6 +1809,7 @@ class LocalAppDaemon {
         this.matchRunner = runner;
         runner?.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
         this._setMatchStatus(runner ? 'preparing' : failed ? 'error' : 'idle', message);
+        if (!runner) this._askHost();
       },
     });
   }
@@ -1740,6 +1841,7 @@ class LocalAppDaemon {
     });
 
     this._setMatchStatus('idle', `Match ended (${outcome})`);
+    if (this.role === 'guest') this._askHost();
     this._broadcastUi(this._getFullSnapshot());
   }
 

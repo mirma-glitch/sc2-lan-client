@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3, 3B and 4a-4c built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4d.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3, 3B and 4a-4d built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4e.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -56,7 +56,7 @@ The Match Guest dials the VO, not the reverse. (Guide §4 said the opposite unti
 ### 2.2 Cloudflare budget
 Free plan, per day, from Cloudflare's pricing page (read 2026-12-25): **100,000 Durable Object requests** (20 incoming WebSocket messages count as 1, outgoing ones are free), **100,000 SQLite rows written** (each `setAlarm()` is one row, deletes count) and 13,000 GB-s of active time (idle rooms that can hibernate cost none).
 
-**What a running match still sends today** (from the code, not measured):
+**What a running match sent before Phase 4d** (from the code, not measured):
 
 | Source | Cost |
 |---|---|
@@ -64,7 +64,7 @@ Free plan, per day, from Cloudflare's pricing page (read 2026-12-25): **100,000 
 | Tunnel `ping_report`, whenever RTT moves by 2 ms, plus the state broadcast it triggers | Messages through the relay room |
 | `lobby_ping` from relayed viewers, every 15 s (relayed players already stop) | 3 messages each time |
 
-**Pausing pings alone does not reach zero: the directory refresh is the biggest cost.** Phase 4d stops all three.
+**Pausing pings alone does not reach zero: the directory refresh is the biggest cost.** Phase 4d stopped all three.
 
 Estimate after Phase 4, for a relayed Global lobby with 2 players and 2 viewers that waits 5 minutes: about 30 requests and 25 rows, all before launch. That allows **about 3,000 games a day**. Waiting time then sets the limit, not match length.
 
@@ -307,7 +307,7 @@ A viewer with its own identity never matches Host's hash, and that is harmless. 
 | **Match end** | Keep the VO running until both player connections close, not at "match completed" | [proven] |
 | **Viewer crashes, quits or lags** | Its feed only. Never touches the VO | Killed twice, no stall [proven] |
 | **Viewer's direct path drops** | Punch again and continue from the last turn held; the host keeps the match in memory. After 30 s without a path: `ENDED`. Never moves to a relay | To build |
-| **Signaling connection drops during a match** | **It must not end the match.** Today the relay client does not reconnect: the guest leaves the lobby, and the lobby host stops that peer's tunnel. With no pings, an idle connection is more likely to be dropped, so fix this in the same change (4d) | To build |
+| **Signaling connection drops during a match** | **It does not end the match.** The relay client reconnects with the same ID; the lobby host keeps slot, tunnel and viewer path until the match ends (4d) | Built, unit tests only |
 | **Lead Observer lags, crashes or leaves** | `LeadObs` keeps answering with empty turns. Players and other viewers notice only that the camera stops | Caster's connection dropped and returned, no stall [proven] |
 | **Names** | Players' names are free: 1, 12, 31 and 32 characters, clan tag, German, Korean and a star symbol all worked. Never search a frame for a name | [proven] |
 | **Other maps, 100/150 ms turns** | No constant may depend on them | 4 maps, 62/100/150 ms [proven] |
@@ -479,6 +479,15 @@ Only after Phase 3 passes. One commit per step.
 - **Take the lobby off the global list at launch and list it again afterwards.** Visible change: running matches no longer appear in the global browser. LAN discovery is not affected.
 - A lost signaling connection must not end a running match (section 4). The relay client reconnects with the same ID; the lobby host keeps the slot and tunnel until the match ends.
 - Test with fake timers: 20 minutes in a match send no relay message and no directory request.
+
+**Built 2026-12-25** (unit tests against a fake Worker; no SC2 launched, not tried with the real Worker). Everything listed is done. Rules: [architecture](ARCHITECTURE_AND_SAFETY.md#relay-use-during-a-match). What the list does not say:
+- The deployed Worker reports a lost connection and a real goodbye with the same `bye`. The app now marks the real one (`left: true`), which the Worker passes on unchanged. **4e must keep passing unknown fields on.**
+- When the host's own connection drops, the Worker says `bye` to every guest. They now ask first instead of leaving.
+- "Nothing" means nothing regular. Events still send: chat, a viewer joining or stopping, a lost connection coming back, and one question when a guest's match is over before the lobby's.
+- Guests and viewers in a match also stop polling a directory server and do not reopen a lost list connection.
+- `lobby_closed` never reached relayed guests, because the host closed the connection first. Fixed, since they no longer leave on a bare `bye`.
+- A spectator who watches nothing leaves if the host's relay connection is away for over 60 s. Players and watching viewers stay.
+- Mixed versions: an older guest who drops still leaves at once, and an older host still removes a guest who drops.
 
 **4e. Worker cleanup** (needs an authorized `npx wrangler deploy`, after 4a and 4c have shipped)
 - Remove the blob routes, both blob tables and the cleanup alarm in `RelayRoomDO`. The constructor must create no tables, so a new room writes no rows. Keep an `alarm()` that calls `deleteAll()`, for alarms that are still pending in old rooms. Keep the class and its migration.

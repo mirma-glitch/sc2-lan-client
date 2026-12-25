@@ -29,6 +29,10 @@ const LEAD_SETTLE_MS = 300; // between its first turn and the next member's join
 // A Caster further behind the match than this would show the others an old place on the map. The
 // delay never shrinks, so this is final for their current view.
 const MAX_CAMERA_DELAY_MS = 10000;
+// A relayed guest who has to be heard from: after a match (they ping every 15 s then, and reconnect
+// at least every 30 s), and while a launch still needs their answers.
+const PEER_SILENCE_MS = 60000;
+const LAUNCH_RESUME_MS = 10000;
 const FILE_CHECKS = new Set(['ok', 'missing', 'different']);
 
 function isSamePc(ws) {
@@ -258,6 +262,7 @@ class LobbyHost extends EventEmitter {
 
     this.wsServer.on('connection', (ws) => this._handleWsConnection(ws));
     this.relayHost.on('connection', (ws) => this._handleWsConnection(ws));
+    this.relayHost.on('reconnected', () => this.relayHost.broadcast({ type: 'state', state: this.getState() }));
     if (!this.lanOnly) this.relayHost.start();
 
     await new Promise((resolve, reject) => {
@@ -430,6 +435,12 @@ class LobbyHost extends EventEmitter {
 
       const peer = this.peers.get(peerId);
       if (!peer) return;
+      clearTimeout(peer.silenceTimer);
+
+      if (msg.type === 'resume') {
+        ws.send({ type: 'state', state: this.getState() });
+        return;
+      }
 
       if (typeof msg.type === 'string' && msg.type.startsWith('turn_')) {
         if (this.turn?.peerId === peerId) this.turn.handlePeer(msg);
@@ -459,7 +470,7 @@ class LobbyHost extends EventEmitter {
         const found = this._findPeerEntry(peerId);
         if (found && (found.entry.pingMs === null || Math.abs(found.entry.pingMs - rounded) >= 2)) {
           found.entry.pingMs = rounded;
-          this._broadcastState();
+          this._broadcastQuietly();
         }
         return;
       }
@@ -546,9 +557,20 @@ class LobbyHost extends EventEmitter {
       }
     });
 
+    // Relayed guests only. The match runs over direct UDP, so it does not need this connection.
+    ws.on('drop', () => {
+      const peer = this.peers.get(peerId);
+      if (!peer) return;
+      console.log(`[SC2 LAN Client] ${peer.name} lost the relay connection (lobby is ${this.status})`);
+      if (this.status !== 'in_game') this._expectPeer(peerId, this.status === 'launching' ? LAUNCH_RESUME_MS : PEER_SILENCE_MS);
+      this._broadcastQuietly();
+    });
+    ws.on('resume', () => this._broadcastQuietly());
+
     ws.on('close', () => {
       const peer = this.peers.get(peerId);
       if (!peer) return;
+      clearTimeout(peer.silenceTimer);
       this.peers.delete(peerId);
 
       // Tear down ONLY this peer's tunnel (so a spectator disconnecting mid-game never disrupts P1 <-> P2!)
@@ -586,6 +608,16 @@ class LobbyHost extends EventEmitter {
         this._broadcastState();
       }
     });
+  }
+
+  /** Removes a relayed guest who sends nothing for `ms`. A match that has begun is never touched. */
+  _expectPeer(peerId, ms) {
+    const peer = this.peers.get(peerId);
+    clearTimeout(peer.silenceTimer);
+    peer.silenceTimer = setTimeout(() => {
+      if (this.status !== 'in_game' && this.peers.get(peerId) === peer) peer.ws.close();
+    }, ms);
+    peer.silenceTimer.unref?.();
   }
 
   /** `map` and `mod`: ok, missing or different. The hashes say which files were meant. */
@@ -696,6 +728,9 @@ class LobbyHost extends EventEmitter {
       return { canLaunch: false, blocker: '1v1 max (2 human players) — move extra peers to Spectators.' };
     }
     for (const s of humanPlayerSlots) {
+      if (this.peers.get(s.peerId)?.ws.dropped) {
+        return { canLaunch: false, blocker: `Waiting for ${s.name} to reconnect` };
+      }
       if (!s.isHost && !s.mapSynced) {
         return { canLaunch: false, blocker: this._fileBlocker(s, 'map') };
       }
@@ -1196,7 +1231,8 @@ class LobbyHost extends EventEmitter {
 
     const reasons = new Map();
     for (const spec of this.spectators) {
-      const reason = blocker || this._viewerBlocker(spec);
+      const lost = this.peers.get(spec.peerId)?.ws.dropped ? 'lost the connection to the lobby' : null;
+      const reason = blocker || lost || this._viewerBlocker(spec);
       if (reason) reasons.set(spec.peerId, reason);
     }
     return { needed: this.spectators.some((s) => !reasons.has(s.peerId)), reasons };
@@ -1462,6 +1498,10 @@ class LobbyHost extends EventEmitter {
         this._syncViewers();
         this._broadcastState();
       },
+      onPing: (pingMs) => { // while the lobby waits, the guest's own pings are enough
+        const spec = this.spectators.find((s) => s.peerId === peerId);
+        if (spec && this.status !== 'waiting') this._updatePing(spec, pingMs);
+      },
     }));
   }
 
@@ -1567,7 +1607,13 @@ class LobbyHost extends EventEmitter {
   _updatePing(entry, pingMs) {
     if (typeof pingMs !== 'number' || (entry.pingMs !== null && Math.abs(entry.pingMs - pingMs) < 2)) return;
     entry.pingMs = pingMs;
-    this._broadcastState();
+    this._broadcastQuietly();
+  }
+
+  /** For pings and lost connections: during a match, nothing about them goes through the relay. */
+  _broadcastQuietly() {
+    if (this.status === 'waiting') this._broadcastState();
+    else this._broadcastDirect();
   }
 
   prepareLaunch() {
@@ -1584,6 +1630,8 @@ class LobbyHost extends EventEmitter {
     const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
 
     this.status = 'launching';
+    this.relayHost.keepPeers = true;
+    for (const peer of this.peers.values()) if (!peer.ws.dropped) clearTimeout(peer.silenceTimer);
     this._addSystemChat(`Launching match on ${this.map.name}...`);
     this._broadcastState();
 
@@ -1786,6 +1834,8 @@ class LobbyHost extends EventEmitter {
     }
     if (reason) this._addSystemChat(reason);
     this._broadcastState();
+    // A connection that was silent for a whole match may be gone without anybody having noticed.
+    for (const [peerId, peer] of this.peers) if (peer.ws.isRelay) this._expectPeer(peerId, PEER_SILENCE_MS);
   }
 
   getSummary() {
@@ -1870,14 +1920,20 @@ class LobbyHost extends EventEmitter {
   }
 
   _broadcastState() {
+    this.relayHost.broadcast({ type: 'state', state: this.getState() });
+    this._broadcastDirect();
+  }
+
+  /** To everyone except the guests behind a relay. */
+  _broadcastDirect() {
     const state = this.getState();
     this.wsServer.broadcast({ type: 'state', state });
-    this.relayHost.broadcast({ type: 'state', state });
     this.emit('state', state);
   }
 
   close() {
     this.turn?.cancel('Host closed the lobby');
+    for (const peer of this.peers.values()) clearTimeout(peer.silenceTimer);
     this._stopAllViewers();
     for (const path of this._viewerPaths.values()) path.close();
     this._viewerPaths.clear();

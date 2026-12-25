@@ -127,6 +127,9 @@ class GlobalRelay extends EventEmitter {
     this.ws = null;
     this.connected = false;
     this.stopped = false;
+    this.paused = false;
+    this._publishing = null; // the beacon under way
+    this._removal = null; // the unlisting under way
     this.lobbies = new Map();
     this.getLobbySummaryFn = null;
     this.lastAnnouncedId = null;
@@ -189,6 +192,13 @@ class GlobalRelay extends EventEmitter {
     }
   }
 
+  /** While paused (during a match) a lost connection to the list is not opened again. */
+  setPaused(paused) {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (!paused && !this.stopped && !this.ws && this.pruneTimer) this._connect();
+  }
+
   start() {
     this.stopped = false;
     this._connect();
@@ -211,7 +221,8 @@ class GlobalRelay extends EventEmitter {
   }
 
   _connect() {
-    if (this.stopped) return;
+    clearTimeout(this.reconnectTimer);
+    if (this.stopped || this.paused) return;
     if (this.ws) {
       try { this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
@@ -588,10 +599,12 @@ class GlobalRelay extends EventEmitter {
     }
 
     this.lastAnnouncedId = summary.id;
-    if (this.relayUrl) {
-      return this._publishCloudflareLobby(summary);
-    }
-    return this._publish({ type: 'lobby_beacon', ...summary }, { isBeacon: true });
+    const publishing = this.relayUrl
+      ? this._publishCloudflareLobby(summary)
+      : this._publish({ type: 'lobby_beacon', ...summary }, { isBeacon: true });
+    this._publishing = publishing;
+    publishing.finally(() => { if (this._publishing === publishing) this._publishing = null; });
+    return publishing;
   }
 
   advertise(getLobbySummaryFn) {
@@ -599,11 +612,14 @@ class GlobalRelay extends EventEmitter {
     this.getLobbySummaryFn = getLobbySummaryFn;
     this._consecutiveFailures = 0;
     this._backoffUntil = 0;
-    this._publishBeacon();
+    const first = () => { if (this.getLobbySummaryFn === getLobbySummaryFn) this._publishBeacon(); };
+    if (this._removal) this._removal.then(first); // else the removal could take the new entry away
+    else first();
     const interval = this.relayUrl ? CF_HEARTBEAT_INTERVAL_MS : HEARTBEAT_INTERVAL_MS;
     this.heartbeatTimer = setInterval(() => this._publishBeacon(), interval);
   }
 
+  /** Resolves when the lobby is off the list, also if an earlier call is still taking it off. */
   async stopAdvertising(lobbyId) {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -618,12 +634,24 @@ class GlobalRelay extends EventEmitter {
     this.lastPublishStatus = null;
 
     if (idToClose) {
-      if (this.relayUrl) {
-        await this._deleteCloudflareLobby(idToClose, tokenToUse);
-      } else {
-        await this._publish({ type: 'lobby_closed', id: idToClose }, { isBeacon: false });
-      }
+      const removal = this._unlist(idToClose, tokenToUse, this._publishing).finally(() => {
+        if (this._removal === removal) this._removal = null;
+      });
+      this._removal = removal;
     }
+    await this._removal;
+  }
+
+  /** A beacon still under way must arrive first, and only its answer has the token of a new entry. */
+  async _unlist(lobbyId, token, publishing) {
+    if (publishing) {
+      await publishing;
+      if (!token && this._hostTokenLobbyId === lobbyId) token = this._hostToken;
+      this._hostToken = null;
+      this._hostTokenLobbyId = null;
+    }
+    if (this.relayUrl) await this._deleteCloudflareLobby(lobbyId, token);
+    else await this._publish({ type: 'lobby_closed', id: lobbyId }, { isBeacon: false });
   }
 
   getLobbies() {

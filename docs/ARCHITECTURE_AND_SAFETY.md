@@ -27,7 +27,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 |---|---|
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
 | [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info` and, in LAN lobbies only, `/map` and `/interface` |
-| [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay |
+| [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay; reconnects with the same ID |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
 | [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC |
@@ -96,12 +96,28 @@ If either PC cannot confirm a scaled turn length or an observed start, `launch_a
 
 **The cloud relay never carries match traffic, maps or observer mods.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator's view is `UNAVAILABLE`.
 
+### Relay use during a match
+
+From launch until the lobby waits again (`status` is not `waiting`):
+
+| What | Rule |
+|---|---|
+| Pings | Relayed guests send no `lobby_ping` and no `ping_report`. Both ends read the RTT from the UDP tunnel, or from the viewer's direct path. The host shows changes in its own UI and to direct guests, never through the relay |
+| Global lists | The host's lobby is taken off and listed again afterwards (`_syncMatchTraffic` in `server.js`). Every PC in the lobby also stops polling a directory server and does not reopen a lost list connection. LAN discovery goes on |
+| Lost relay connection | Ends nothing. The guest reconnects with the same ID (after 1 s, then up to every 30 s) and sends `resume`; the host answers with the lobby state. Slot, tunnel and viewer path stay. Other messages wait on both sides |
+
+- The Worker sends the same `bye` for a lost connection and for someone who leaves. So the app marks a real goodbye with `left: true`, and answers an unmarked one with a question (`resume_check` or `resume`), because it may be about an old connection.
+- After the match, a relayed guest who is silent for 60 s is removed, and a relayed guest leaves after 60 s without the host. A guest lost during the launch itself stops it after 10 s.
+- This starts with a lobby's first launch. Before it, a lost connection still means leaving at once. Guests with an older app version (no `relayResume` in `hello`) are always treated that way.
+
 ### Lobby list timing
 
 | Provider | Refresh | Expires |
 |---|---|---|
 | Cloudflare Worker (default) | 45 s | 120 s |
 | `ntfy.sh` (no relay URL set) | 30 s | 90 s |
+
+Only while the lobby is waiting.
 
 A private IP is not published in Global mode unless the lobby uses the relay. A LAN-mode lobby (`lanOnly`) is announced only by UDP broadcast: it is not sent to the relay list or a directory server, and it opens no relay room.
 

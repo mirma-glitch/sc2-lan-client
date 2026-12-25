@@ -85,6 +85,13 @@ The relay carries **lobby messages only**. It never carries maps, observer mods 
 | Directly (LAN, VPN, forwarded port) | Direct UDP for SC2's UDP, with the lobby WebSocket as fallback; SC2's TCP goes over the lobby WebSocket |
 | Through the relay | Direct UDP only. **If hole punching fails, the match cannot connect** |
 
+**A running match sends nothing through the relay.** From launch until the lobby is waiting again:
+- The lobby is off the Global list. It returns after the match. LAN discovery is not affected.
+- Pings are measured over direct UDP on each PC. Someone who joined through the relay sees their own ping live; the other pings may be old.
+- If the relay connection is lost, the match goes on and the app reconnects by itself. Someone who does not return is removed from the lobby about a minute after the match.
+
+Only events cause a message, such as a chat line, a spectator joining, or a lost connection coming back. Everyone needs a current app version for this.
+
 If hole punching fails, for example with a strict or symmetric NAT on both sides, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier. In a relay lobby, the live view needs direct UDP between the spectator and the lobby host.
 
 ## Ports and Windows Firewall
@@ -130,7 +137,7 @@ There is no analytics or telemetry. The app does contact these services:
 | Google and Cloudflare STUN servers | Match launch | Hole punching |
 | Your router (UPnP) | Hosting in Global mode | Open ports automatically |
 
-Hosting in Global mode **publishes your lobby to the relay, including your public IP address**. A lobby hosted in **LAN mode is never sent to the relay** or a directory server: it is announced only by UDP broadcast (port 41234) and can be joined only by direct connection. The app still reads the global lobby list in both modes. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
+Hosting in Global mode **publishes your lobby to the relay, including your public IP address**. A lobby hosted in **LAN mode is never sent to the relay** or a directory server: it is announced only by UDP broadcast (port 41234) and can be joined only by direct connection. The app still reads the global lobby list in both modes, except while your lobby is in a match. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
 
 ## Testing and troubleshooting
 

@@ -16,6 +16,14 @@ class DirectoryClient extends EventEmitter {
     this.announceTimer = null;
     this.getLobbySummaryFn = null;
     this.lastAnnouncedId = null;
+    this.paused = false;
+  }
+
+  /** While paused (during a match) the list is not polled. */
+  setPaused(paused) {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (!paused && this.pollTimer) this.pollNow();
   }
 
   _normalizeUrl(url) {
@@ -41,7 +49,7 @@ class DirectoryClient extends EventEmitter {
       this.pollNow();
     }
     this.pollTimer = setInterval(() => {
-      if (this.directoryUrl) this.pollNow();
+      if (this.directoryUrl && !this.paused) this.pollNow();
     }, 3000);
   }
 

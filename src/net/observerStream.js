@@ -154,7 +154,7 @@ function streamBytes(message) {
  * State: checking -> ok | blocked. `onChange` is called on each change.
  */
 class DirectPath {
-  constructor({ role, token, signal, onBytes = () => {}, onChange = () => {}, timeoutMs = PATH_TIMEOUT_MS, silenceMs = STALL_MS }) {
+  constructor({ role, token, signal, onBytes = () => {}, onChange = () => {}, onPing = () => {}, timeoutMs = PATH_TIMEOUT_MS, silenceMs = STALL_MS }) {
     this.state = 'checking';
     this._onChange = onChange;
     this._tunnel = new SC2Tunnel({
@@ -165,7 +165,11 @@ class DirectPath {
       silenceMs,
       sendControl: signal,
       onStream: onBytes,
-      onStats: ({ pingMs }) => { if (pingMs !== null) this._set('ok'); }, // proven in both directions
+      onStats: ({ pingMs }) => {
+        if (pingMs === null) return;
+        this._set('ok'); // proven in both directions
+        onPing(pingMs);
+      },
       onSilent: () => this._set('blocked'),
     });
     this._timer = setTimeout(() => this._set('blocked'), timeoutMs);
