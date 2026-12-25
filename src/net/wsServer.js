@@ -163,6 +163,7 @@ class SimpleWSServer extends EventEmitter {
       const conn = new WSConnection(socket, req);
       this.clients.add(conn);
       conn.on('close', () => this.clients.delete(conn));
+      conn.on('error', () => {}); // a peer may reset the connection; unhandled, that would end the process. 'close' follows
       this.emit('connection', conn, req);
     });
   }

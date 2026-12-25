@@ -13,6 +13,7 @@ const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
 const { LobbyAnnouncer } = require('./net/nativeMesh');
 const { ConfigStore } = require('./store/config');
+const { AppWindow, profileDirFor } = require('./appWindow');
 const {
   detectSC2Root,
   detectSC2Installation,
@@ -47,6 +48,11 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const UI_PORT = parseInt(process.env.SC2LAN_PORT || '7777', 10);
 
+const RUNNER_STOP_LIMIT_MS = 6000; // on quitting: then SC2 is ended by force
+const WINDOW_CLOSED_GRACE_MS = 1500; // the launcher may be opening the next window already
+const NETWORK_CLEANUP_LIMIT_MS = 4000;
+const GOODBYE_MS = 250; // lets 'lobby_closed' and the UDP goodbye leave this PC before the process ends
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -56,8 +62,33 @@ const MIME = {
   '.png': 'image/png',
 };
 
+/**
+ * True only for a request made on this PC, by the app's own page or by a local tool that sends no
+ * Origin. Checking Host too stops a website whose name was re-pointed at 127.0.0.1.
+ */
+function isLocalUiRequest(req) {
+  const address = (req.socket?.remoteAddress || '').replace(/^::ffff:/i, '');
+  if (address !== '::1' && !/^127(\.\d{1,3}){3}$/.test(address)) return false;
+  const { host, origin } = req.headers;
+  const port = req.socket.localPort;
+  if (![`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(host)) return false;
+  return origin === undefined || origin === `http://${host}`;
+}
+
+/** Waits for `promise`, whether it succeeds or not, but never longer than `ms`. Resolves to false on timeout. */
+function settleWithin(promise, ms) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(resolve, ms, false); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 class LocalAppDaemon {
   constructor() {
+    this._exitProcess = (code) => process.exit(code); // replaced in tests
+    this._shutdownPromise = null;
+    this.appWindow = new AppWindow({ profileDir: profileDirFor(UI_PORT), onClosed: () => this._onAppWindowClosed() });
     this.configStore = new ConfigStore(PROJECT_ROOT);
     this.discovery = new LanDiscovery();
     this.directory = new DirectoryClient(this.configStore.get().directoryUrl);
@@ -309,6 +340,10 @@ class LocalAppDaemon {
     const urlObj = new URL(req.url, `http://127.0.0.1:${UI_PORT}`);
     const pathname = urlObj.pathname;
 
+    if (this._shutdownPromise && pathname !== '/api/shutdown') {
+      return this._sendJson(res, 503, { error: 'SC2 LAN Client is shutting down.' });
+    }
+
     if (pathname.startsWith('/api/')) {
       return this._handleApi(req, res, pathname);
     }
@@ -351,6 +386,21 @@ class LocalAppDaemon {
     try {
       if (req.method === 'GET' && pathname === '/api/state') {
         return this._sendJson(res, 200, this._getFullSnapshot());
+      }
+
+      if (pathname === '/api/shutdown') {
+        if (!isLocalUiRequest(req)) return this._sendJson(res, 403, { error: 'Only the app on this PC can stop the server.' });
+        if (req.method !== 'POST') return this._sendJson(res, 405, { error: 'Use POST.' });
+        await this.shutdown();
+        this._exitAfter(res);
+        return this._sendJson(res, 200, { ok: true });
+      }
+
+      // From scripts/launch.js, just before it opens the window. The server finds the PID itself.
+      if (req.method === 'POST' && pathname === '/api/app-window') {
+        if (!isLocalUiRequest(req)) return this._sendJson(res, 403, { error: 'Only the launcher on this PC can do this.' });
+        this.appWindow.expect().catch(() => {});
+        return this._sendJson(res, 200, { ok: true });
       }
 
       if (req.method === 'POST' && pathname === '/api/config') {
@@ -753,11 +803,11 @@ class LocalAppDaemon {
     }));
   }
 
+  /** @returns {Promise[]} the removals still under way */
   _stopAdvertisingLobby(host) {
     this.discovery.stopAdvertising(host.id);
-    if (host.lanOnly) return; // never listed, so do not send its id for removal either
-    this.directory.stopAdvertising(host.id);
-    this.globalRelay.stopAdvertising(host.id);
+    if (host.lanOnly) return []; // never listed, so do not send its id for removal either
+    return [this.directory.stopAdvertising(host.id), this.globalRelay.stopAdvertising(host.id)];
   }
 
   // --- Lobby Guest Flow ---
@@ -1198,7 +1248,9 @@ class LocalAppDaemon {
     return destPath;
   }
 
+  /** Leaves at once. The returned promise never rejects; it settles when lists and router are cleaned up too. */
   _leaveLobby() {
+    const cleanup = [];
     // Without the lobby host nobody can confirm that both PCs use the same turn length.
     if (isScaledTurn(this._guestTurn?.turnMs) && this.guestLobbyState?.turnInterval?.phase !== 'verified') {
       this._guestAbortLaunch({ launchId: this._guestTurn.launchId, reason: 'Lost the lobby connection during launch' });
@@ -1212,14 +1264,14 @@ class LocalAppDaemon {
       this.guestPingTimer = null;
     }
     if (this.role === 'host' && this.lobbyHost) {
-      this._stopAdvertisingLobby(this.lobbyHost);
+      cleanup.push(...this._stopAdvertisingLobby(this.lobbyHost));
       this.lobbyHost.close();
       this.lobbyHost = null;
     }
     if (this.upnpState) {
       const { service, mapped } = this.upnpState;
       this.upnpState = null;
-      removeForwardedPorts(service, mapped).catch(() => {});
+      cleanup.push(removeForwardedPorts(service, mapped));
     }
     this._stopGuestTunnels();
     if (this.guestWs) {
@@ -1250,6 +1302,7 @@ class LocalAppDaemon {
     this._broadcastUi({ type: 'observer_buffer_status', observerBufferStatus: null });
     this._broadcastUi({ type: 'observer_progress', observerProgress: null });
     this._broadcastUi({ type: 'room_update', room: null });
+    return Promise.allSettled(cleanup);
   }
 
   async _handleLobbyAction(body) {
@@ -2037,6 +2090,70 @@ class LocalAppDaemon {
     this._broadcastUi(this._getFullSnapshot());
   }
 
+  /** Ends the match, the lobby and the tunnels before the process exits. Runs once; later calls share it. */
+  shutdown() {
+    this._shutdownPromise ??= this._shutdown();
+    return this._shutdownPromise;
+  }
+
+  async _shutdown() {
+    console.log('[SC2 LAN Client] Shutting down...');
+    try {
+      this._stopHostLiveReplayProducer();
+      const runner = this.matchRunner;
+      if (runner) {
+        // SC2 goes first: the tunnels must still be up for it to leave the match properly.
+        if (!await settleWithin(runner.stop(), RUNNER_STOP_LIMIT_MS)) await settleWithin(runner.abortLaunch(), 1000);
+        this.matchRunner = null;
+        if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
+      }
+      const inLobby = Boolean(this.role);
+      const left = this._leaveLobby();
+      if (inLobby) {
+        await Promise.all([
+          settleWithin(left, NETWORK_CLEANUP_LIMIT_MS),
+          new Promise((resolve) => setTimeout(resolve, GOODBYE_MS)),
+        ]);
+      }
+    } catch (err) {
+      console.error('[SC2 LAN Client] Shutdown cleanup failed:', err); // the app must still quit
+    }
+    this._broadcastUi({ type: 'server_stopped' }); // also lifts the page's own "leave?" question
+    await this.appWindow.close();
+  }
+
+  /** The user closed the app window. When idle the server goes too; a lobby or match keeps it alive. */
+  async _onAppWindowClosed(graceMs = WINDOW_CLOSED_GRACE_MS) {
+    const active = () => Boolean(this.role || this.matchRunner);
+    await new Promise((resolve) => setTimeout(resolve, graceMs));
+    if (this._shutdownPromise || this.appWindow.open) return;
+    if (active()) {
+      console.log('[SC2 LAN Client] App window closed during a lobby or match: the server keeps running.');
+      return;
+    }
+    if (await this.appWindow.refresh() || active() || this._shutdownPromise) return;
+    console.log('[SC2 LAN Client] App window closed while idle.');
+    await this.shutdown();
+    this.stop();
+    this._exitProcess(0);
+  }
+
+  /** Stops the server and ends the process once `res` has been sent, or the browser is gone. */
+  _exitAfter(res) {
+    let done = false;
+    const exit = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      this.stop();
+      this._exitProcess(0);
+    };
+    const timer = setTimeout(exit, 1000);
+    res.once('finish', exit);
+    res.once('close', exit);
+    if (res.destroyed) exit(); // the app window has closed already
+  }
+
   stop() {
     this._leaveLobby();
     this.discovery.stop();
@@ -2065,4 +2182,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { LocalAppDaemon };
+module.exports = { LocalAppDaemon, isLocalUiRequest };

@@ -29,9 +29,12 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
    - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and native Observer work only on build `Base98745` (`5.0.17.98745`).
    - **Node.js 22 or later** (`node -v`).
    - At least one `.SC2Map` in StarCraft II's `Maps\` folder. Blizzard's [map packs](https://github.com/Blizzard/s2client-proto#map-packs) are free.
-2. **Start the app:** double-click `Launch-SC2-LAN.bat`, or run the line below and open `http://127.0.0.1:7777`.
+2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it. If you close the window during a lobby or match, the server keeps running; start the `.bat` again to get the window back.
+   - The window is Edge (or Chrome) with its own profile in `data/browser-profile/`, separate from your normal browser. In a normal browser tab only **Quit App** stops the server.
+   - The server log is `data/server.log`; the previous run's is `data/server.prev.log`.
+   - To see the log live in a terminal, run the line below. `npm start` also works; then open `http://127.0.0.1:7777` yourself.
    ```powershell
-   node src/server.js
+   .\Launch-SC2-LAN.bat --console
    ```
 3. **Both players:** in **Settings**, check the SC2 folder, pick the same SC2 version, and select your network adapter.
 4. **Host:** open **Host Game**, choose a map and create the lobby.

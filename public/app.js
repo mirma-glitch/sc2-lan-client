@@ -13,6 +13,8 @@ const state = {
   observerBufferSeconds: 35,
   observerProgress: null,
   activeView: 'lobbies',
+  serverStopped: false,
+  quitting: false,
   mapFilter: '',
 };
 
@@ -84,6 +86,7 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
 function connectWs() {
   const ws = new WebSocket(`ws://${location.host}/ws`);
   ws.addEventListener('message', (ev) => {
+    if (state.serverStopped) return; // the page it would update is gone
     let msg;
     try {
       msg = JSON.parse(ev.data);
@@ -140,13 +143,15 @@ function connectWs() {
     } else if (msg.type === 'observer_progress') {
       state.observerProgress = msg.observerProgress || null;
       renderGotvBar();
+    } else if (msg.type === 'server_stopped') {
+      showServerStopped();
     } else if (msg.type === 'toast') {
       toast(msg.message, msg.level || 'info');
     }
   });
 
   ws.addEventListener('close', () => {
-    setTimeout(connectWs, 2000);
+    if (!state.serverStopped) setTimeout(connectWs, 2000);
   });
 }
 
@@ -1190,6 +1195,57 @@ document.getElementById('btn-launch-match').addEventListener('click', async () =
   } catch (err) {
     toast(err.message, 'error');
   }
+});
+
+/** Closes the app window. A tab the user opened by hand cannot be closed by a script and says so instead. */
+function showServerStopped() {
+  if (state.serverStopped) return;
+  state.serverStopped = true;
+  window.close();
+  setTimeout(renderServerStopped, 1000); // not seen when the window closes
+}
+
+/** Replaces the whole page: nothing on it works without the server. */
+function renderServerStopped() {
+  document.title = 'SC2 LAN Client (stopped)';
+  document.body.innerHTML = `
+    <div class="stopped-screen">
+      <h1>Server stopped</h1>
+      <p>You can close this tab.</p>
+      <p class="muted">To play again, start <strong>Launch-SC2-LAN.bat</strong>.</p>
+    </div>`;
+}
+
+function quitWarning() {
+  const inMatch = !['idle', 'error'].includes(state.matchStatus?.phase || 'idle');
+  if (inMatch) return 'A match is active. Quitting closes StarCraft II on this PC and can interrupt the other players. Quit anyway?';
+  if (state.room?.role === 'host') return 'Your lobby is open. Quitting closes it for everyone. Quit anyway?';
+  if (state.room) return 'You are in a lobby. Quitting leaves it. Quit anyway?';
+  return '';
+}
+
+document.getElementById('btn-quit-app').addEventListener('click', async () => {
+  const warning = quitWarning();
+  if (warning && !window.confirm(warning)) return;
+  const btn = document.getElementById('btn-quit-app');
+  state.quitting = true;
+  btn.disabled = true;
+  btn.textContent = 'Stopping...';
+  try {
+    await api('/api/shutdown', {});
+    showServerStopped();
+  } catch (err) {
+    if (state.serverStopped) return; // the WebSocket told us first
+    state.quitting = false;
+    btn.disabled = false;
+    btn.textContent = 'Quit App';
+    toast(`Could not stop the server: ${err.message}`, 'error');
+  }
+});
+
+// The browser words the question itself. Leaving anyway keeps the server, the lobby and the match running.
+window.addEventListener('beforeunload', (e) => {
+  if (!state.quitting && !state.serverStopped && quitWarning()) e.preventDefault();
 });
 
 document.getElementById('btn-stop-sc2').addEventListener('click', async () => {

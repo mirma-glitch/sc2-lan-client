@@ -59,7 +59,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 
 ## 3. Match lifecycle
 
-1. **Startup.** The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
+1. **Startup.** `Launch-SC2-LAN.bat` starts the server hidden through the inbox `powershell.exe` (no wrapper executable or script host, for Smart App Control); `scripts/launch.js` checks the port, rotates `data/server.log` and opens the UI as an Edge or Chrome `--app` window with its own profile. `src/appWindow.js` finds that browser process by its profile path, closes it on quitting (never by force) and, if the user closes it while no lobby or match is active, stops the server. The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
 2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Missing maps sync to `<SC2>\Maps\SC2LAN\`. Launch stays blocked until every human player is Ready and everyone, spectators included, has the map and any observer mod; changing map, race or slot clears Ready.
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
 4. **Agreement.** `launch_prepare` opens the tunnels. The PCs measure their connections and agree on the turn length and on whether a native Observer is admitted. SC2 starts only after that.
@@ -122,6 +122,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 
 ### Network exposure
 - The UI (7777), SC2's API and SC2's match ports are bound to `127.0.0.1`.
+- `POST /api/shutdown` (**Quit App**) accepts only loopback callers with a local `Host` and, if sent, the app's own `Origin`. It ends SC2, then the lobby, listings, port mappings and tunnels, each with a time limit, and exits.
 - The lobby server (TCP 7780) and the tunnel UDP ports accept connections from other PCs.
 - File names from other PCs are reduced to their base name before saving.
 - The app never signs in to Battle.net or reads its credentials. SC2 itself was seen opening outside connections on ports 80 and 443 during tests; these were not investigated.

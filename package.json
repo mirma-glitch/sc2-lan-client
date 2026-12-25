@@ -5,7 +5,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/sc2proto.test.js test/sc2Tunnel.test.js test/guestInputUnlock.test.js test/pythonHelper.test.js test/turnInterval.test.js test/nativeMesh.test.js test/milestone1.test.js test/liveObserver.test.js test/globalRelay.test.js test/cloudflareRelay.test.js"
+    "test": "node --test test/sc2proto.test.js test/sc2Tunnel.test.js test/guestInputUnlock.test.js test/pythonHelper.test.js test/turnInterval.test.js test/nativeMesh.test.js test/milestone1.test.js test/liveObserver.test.js test/globalRelay.test.js test/cloudflareRelay.test.js test/shutdown.test.js test/launch.test.js test/appWindow.test.js"
   },
   "engines": {
     "node": ">=22.0.0"

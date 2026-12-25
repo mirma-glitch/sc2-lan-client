@@ -2,6 +2,11 @@
 data/config.json
 data/history.json
 data/guest-unlock.log
+data/server.log
+data/server.prev.log
+
+# Profile of the app's own browser window (one per port)
+data/browser-profile*/
 replays/*.SC2Replay
 
 # Large Blizzard map files & release archives
