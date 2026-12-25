@@ -15,7 +15,7 @@ The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data
 
 ### 3. PR 4: clean-up
 The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
-- **Phase 3 exit list:** two viewers at once and a 20-minute match on real SC2s.
+- **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
 - **Phase 4:** remove the delayed replay and the native Observer's code, and stop Cloudflare use during matches.
 
 ## Later

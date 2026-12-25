@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3 and 3B built. Open from Phase 3's exit list: two viewers at once and a 20-minute match on real SC2s. Next: Phase 4.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3 and 3B built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -383,7 +383,7 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 - `kill`: a viewer joins mid-match and is force-killed. Longest turn gap Host / Guest: 93 / 65 ms before, 104 / 100 while its SC2 starts and loads, 94 / 68 while watching, 93 / 65 after the kill.
 - `end`: Guest leaves; the viewer shows "VICTORY!" with Host's name, with no box over it, and stays open.
 - The shipped path uses the viewer's own identity, so its hashes differ by design and cannot be compared.
-- **Not tested live:** two viewers, the UDP path with a real SC2 or a real NAT, 100/150 ms turns, long matches, two PCs.
+- **Not tested live here** (two viewers: see the end of Phase 3B): the UDP path with a real SC2 or a real NAT, 100/150 ms turns, long matches, two PCs.
 
 ### Phase 3B: Lead Observer
 Phase 0 proved two slots and following, with the shipped helper unchanged.
@@ -408,7 +408,23 @@ Phase 0 proved two slots and following, with the shipped helper unchanged.
 - `crash`: at rest 66 / 81, while following a 16 Hz pan, zoom and rotation 76 / 86. `LeadObs` sent 47 of 50 pan moves; every frame filmed at 30 FPS during the pan showed motion. Zoom and rotation glide to the target in about 1.2 s. Guest killed: "VICTORY!" with nothing over it.
 - `leave`: `3` follows, `C` stops, `C` again resumes (each move seen after about 0.9 s, which is the viewer's delay). 67 / 92 before the scripted Caster dropped, 66 / 67 after, 67 / 65 when they returned; following went on. Guest left: "VICTORY!", clear.
 - `caster`: a real SC2 steers with minimap, wheel and rotation key; all 30 camera moves went out. 69 / 92. Host killed: "VICTORY!", clear.
-- **Not tested live:** a Caster's SC2 and a follower's SC2 at the same time (needs a 4th SC2), a Caster over UDP, real PCs, 100/150 ms turns.
+- **Not tested live:** a Caster over UDP, real PCs, 100/150 ms turns.
+
+**Exit check with 4 SC2s (2026-12-25, localhost, 62 ms turns):** Host, Guest, a real Caster and a real Follower, all through `LobbyHost` and `LiveViewer` (`probes/phase3_exit/smoke4.js sync|kill`, git-ignored). Three runs (`sync` twice, `kill` once), all passed; no bug found, no source changed. Matches lasted about 20 s. Free RAM fell to 0.3-0.5 GB.
+- **Players:** Host and Guest hashes equal in every turn compared (318, 321, 315). Longest turn gap Host / Guest in ms:
+
+| Run | Before the pan | While steering | After the Caster was killed |
+|---|---|---|---|
+| `sync` 1 | 90 / 78 | 74 / 81 | - |
+| `sync` 2 | 79 / 69 | 67 / 70 | - |
+| `kill` | 76 / 66 | 71 / 66 | 75 / 66 (7 s) |
+
+- **Caster to Follower:** real minimap drag, arrow key, wheel and rotate key on the Caster's SC2. The Follower repeated the path about 1.4 s later (its own delay plus the Caster's), within 0.4 map units (median), 1.0 (p95) and 1.8 (worst after its first event). In the 5 s film of the Follower 94-95% of frames showed motion, longest still time 69 ms. Final position and zoom were the same on both; yaw differed by 3-4 of 65,536 units.
+- **The Caster stays free:** key `3` was pressed there too. Its SC2 got 0 of the `LeadObs` camera events (the Follower's got 94 and 97), and a minimap click still moved its camera. The only events after the input stopped were about 1.2 s of yaw, SC2 turning the view back after the rotate key.
+- **Caster force-killed:** steering ended when its SC2 had exited (0.6 s). The Follower's SC2 took 114 turns in the next 7 s, longest gap 66 ms, and its delay did not grow. Its hashes differ from Host's by design, so "no desync" rests on this and on the correct result, not on a hash comparison.
+- **Guest left:** Host had the result after 1.2 s; the Follower showed "VICTORY!" with Host's name, nothing over it, and stayed open.
+- One hitch: the Follower had a single 226 ms turn before the kill, with no effect on the players.
+- **Left for real PCs (Phase 5):** the 20-minute match past turn 16384 (user decision), a Caster over UDP, 100/150 ms turns.
 
 ### Phase 4: remove what is replaced, and stop Cloudflare use during matches
 Only after Phase 3 passes. One commit per step.
@@ -450,7 +466,7 @@ Only after Phase 3 passes. One commit per step.
 - The lobby list still writes rows while a lobby is waiting (2.2).
 
 ### Phase 5: real PCs and docs
-Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match over 17 minutes, 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide. Correct the "dials" direction there.
+Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide. Correct the "dials" direction there.
 
 ## 6. Not in this plan
 More than one Lead Observer, catch-up for late viewers, and a voluntary stream delay.
