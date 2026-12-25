@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3, 3B and 4a built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4b.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3, 3B, 4a and 4b built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4c.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -38,7 +38,7 @@ Lobby host PC                                  Other player's PC
 | VO -> Match Host TCP 5679 | Local | Local tunnel port 5679, which already accepts more than one connection |
 | Match Guest -> VO TCP 5683 | **New:** the other PC listens on 5683 and forwards through the tunnel | Local |
 
-The Match Guest dials the VO, not the reverse. (`OBSERVER_AND_REFEREE_GUIDE.md` §4 says the opposite; correct it in Phase 4.)
+The Match Guest dials the VO, not the reverse. (Guide §4 said the opposite until Phase 4b.)
 
 ### 2.1 Viewer link
 | Viewer's lobby connection | Turn stream | Signaling |
@@ -195,7 +195,7 @@ Counters are separate per link and per class.
 - `03`: lobby closed.
 
 The VO needs no UDP to join [proven], but it needs one `04`, for the session value and for the viewers. Where it gets it:
-- Match Host on the same PC: send `02` from a free port to `127.0.0.1:5678`; Host answers the sender's port [captured through `LocalMeshRelay`].
+- Match Host on the same PC: send `02` from a free port to `127.0.0.1:5678`; Host answers the sender's port [captured through the one-PC relay of that time].
 - Match Host behind the tunnel: copy the `04` that the tunnel delivers to the local SC2.
 
 ### 3.5 Join
@@ -353,7 +353,7 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 - **Unreadable bytes from one player during a match:** that link is no longer read but still served, because closing it would freeze both players.
 - **Match end:** the VO and the players' tunnel stay up to 20 s, until both links close. A new launch, an abort or closing the lobby ends them at once.
 - **VO failure before the start:** the launch stops on both PCs with the reason. The host has to press Launch again; that launch goes without a VO.
-- The three-SC2 code in `lobbyHost.js` is no longer reached. It goes in 4b.
+- The three-SC2 code in `lobbyHost.js` was no longer reached; removed in 4b.
 
 **Exit:** a live match with 2 SC2s and the VO, no turn gap above the no-VO baseline by more than 10 ms, Observer slot cleanly released at the end.
 
@@ -444,7 +444,12 @@ Only after Phase 3 passes. One commit per step.
 - A spectator's own bar shows `UNAVAILABLE` before the launch too.
 - The Worker still has its file storage (4e); its README names `/live-replay` until then.
 
-**4b. Three-SC2 mesh:** `LocalMeshRelay`, the Observer's tunnels, `mesh_signal`, `_startMeshTunnel` and the Observer part of the RTT negotiation. Keep the Observer launch in `launcher.js` and all of `src/sc2/helper/`.
+**4b. Three-SC2 mesh:** the one-PC relay for three SC2s, the Observer's tunnels and their signaling, and the Observer part of the RTT negotiation. Keep the Observer launch in `launcher.js` and all of `src/sc2/helper/`.
+
+**Built 2026-12-25** (unit tests only, no SC2 launched). Everything listed is gone, and with it what only the mesh used:
+- `LobbyAnnouncer` and `edgePorts` (`nativeMesh.js`), the `ports` option of `SC2Tunnel`, the messages `native_left` and `native_stop`, the `meshRtt` field, and the `NATIVE` label in the UI.
+- `TurnCoordinator` talks to one peer. The Virtual Observer still reports as side `observer`, from the lobby host's own process. Turn tiers and the 150 ms smoothing are unchanged.
+- Kept: `LocalPlayerRelay`, `extraTcp`, `lanCandidates` and `silenceMs` (the viewers' direct path uses both), and the protocol numbers in `hello`, so app versions still recognize each other.
 
 **4c. Maps and observer mods**
 
@@ -472,7 +477,7 @@ Only after Phase 3 passes. One commit per step.
 - The lobby list still writes rows while a lobby is waiting (2.2).
 
 ### Phase 5: real PCs and docs
-Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide. Correct the "dials" direction there.
+Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide.
 
 ## 6. Not in this plan
 More than one Lead Observer, catch-up for late viewers, and a voluntary stream delay.

@@ -10,7 +10,7 @@ const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { describeHelperFailure } = require('../sc2/guestInputUnlock');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
-const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay, LocalPlayerRelay } = require('./nativeMesh');
+const { meshPortSets, playerPortConfig, LocalPlayerRelay } = require('./nativeMesh');
 const { VirtualObserver, LobbyWatcher } = require('./virtualObserver');
 const {
   VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, TOKEN_BYTES, webSocketLink, DirectPath, ViewerStream, decodeCameraMessage,
@@ -21,10 +21,6 @@ const {
 
 const MAX_SPECTATORS = 6;
 const NO_DELAY = { medianMs: 0, p90Ms: 0 };
-// SC2 starts its own ~15 s countdown for a vanished Observer only once the connection is closed
-// (measured). So closing late makes the players' freeze longer, and closing early turns a short
-// network gap into a full one.
-const EDGE_SILENCE_MS = 5000;
 // After the match, the other player still needs the Virtual Observer's turns until their SC2 is
 // done: under a second if we left properly, about 14 s if our SC2 crashed. A new launch cuts it short.
 const LINGER_MS = 20000;
@@ -150,8 +146,7 @@ class LobbyHost extends EventEmitter {
     this._nextStreamId = 1;
     this._lingerTimer = null;
     this._lingering = null; // the one of the last match, until the other player is done
-    this.native = null; // always null since the Virtual Observer; its code goes in plan Phase 4b
-    this._nativeFallbackReason = null; // set when a launch with an Observer failed; same lifetime
+    this._nativeFallbackReason = null; // set when a launch with a Virtual Observer failed; same lifetime
   }
 
   setPassword(rawPassword) {
@@ -444,17 +439,6 @@ class LobbyHost extends EventEmitter {
 
       if (typeof msg.type === 'string' && msg.type.startsWith('turn_')) {
         if (this.turn?.peerId === peerId) this.turn.handlePeer(msg);
-        else if (this.turn?.observerId === peerId) this.turn.handlePeer(msg, 'observer');
-        return;
-      }
-
-      if (msg.type === 'mesh_signal') {
-        this._routeMeshSignal(peerId, msg);
-        return;
-      }
-
-      if (msg.type === 'native_left') {
-        this._handleNativeLeft(peerId, msg);
         return;
       }
 
@@ -592,8 +576,7 @@ class LobbyHost extends EventEmitter {
 
       this._forgetViewer(peerId);
 
-      if ([this.turn?.peerId, this.turn?.observerId].includes(peerId)) this.turn.abort(`${peer.name} disconnected during launch`);
-      if (this.native?.peerId === peerId) this.dropNativeObserver(`${peer.name} disconnected`);
+      if (this.turn?.peerId === peerId) this.turn.abort(`${peer.name} disconnected during launch`);
 
       const slot = this.slots.find((s) => s.peerId === peerId);
       if (slot) {
@@ -1261,7 +1244,7 @@ class LobbyHost extends EventEmitter {
   }
 
   _setView(spec, mode, reason = null) {
-    spec.view = { mode, reason }; // live | native | checking | unavailable | closed
+    spec.view = { mode, reason }; // live | checking | unavailable | closed
   }
 
   _createTurnCoordinator(humanSlots, remotePlayers, { launchId, virtual, swapSc2Host }) {
@@ -1350,7 +1333,7 @@ class LobbyHost extends EventEmitter {
         onGuestTcp: (connId, chunk) => watcher.guestTcp(connId, chunk),
       })
       : null;
-    const configFor = (role) => (relay ? relay.portConfigFor(role) : portConfigFor(portConfig, role));
+    const configFor = (role) => (relay ? relay.portConfigFor(role) : playerPortConfig(portConfig));
     const virtual = {
       observer, lead, watcher, relay,
       myNative: { role: myRole, portConfig: configFor(myRole) },
@@ -1581,135 +1564,9 @@ class LobbyHost extends EventEmitter {
     this._addSystemChat(`${spec.name} cannot watch this match live: ${reason}.`);
   }
 
-  // --- Native Observer: a third SC2 in the match (see src/net/nativeMesh.js) ---
-  // Not used any more: the Virtual Observer replaced it. To be removed in Phase 4b of
-  // docs/VIRTUAL_OBSERVER_PLAN.md, which comes only after Phase 3 has passed.
-
-  /** Opens this PC's side of the Observer's connections and describes the other two sides. */
-  _prepareNativeObserver({ spec, peer, samePc }, { launchId, portConfig, swapSc2Host, playerPeerId, wanUdpBase }) {
-    const myRole = swapSc2Host ? 'guest' : 'host';
-    const playerRole = swapSc2Host ? 'host' : 'guest';
-    const sets = meshPortSets(portConfig);
-    const native = {
-      launchId, peerId: spec.peerId, name: spec.name, peer, playerPeerId, samePc, myRole, relay: null, relayReady: null, announcer: null,
-    };
-    let config = (role) => portConfigFor(portConfig, role);
-    if (samePc) {
-      native.relay = new LocalMeshRelay(portConfig);
-      native.relayReady = native.relay.start();
-      native.relayReady.catch(() => {});
-      config = (role) => native.relay.portConfigFor(role);
-    } else {
-      const tunnel = new SC2Tunnel({
-        role: 'host',
-        ports: edgePorts(sets, myRole, 'observer'),
-        wanUdpPort: wanUdpBase + 1,
-        relayMode: true, // SC2 traffic goes over direct UDP only; without it there is no native view
-        lanCandidates: true,
-        silenceMs: EDGE_SILENCE_MS,
-        onSilent: () => this._endNativeObserver(`Lost the connection to ${spec.name}`, { failed: true }),
-        sendControl: (m) => peer.ws.send(m),
-        onStats: ({ pingMs }) => this._updatePing(spec, pingMs),
-        onRemoteUdp: () => native.announcer?.answered(),
-      });
-      if (myRole === 'host') native.announcer = new LobbyAnnouncer((msg) => tunnel.sendLocalUdp(msg));
-      this.tunnels.set(spec.peerId, tunnel);
-      tunnel.start().catch(() => {});
-    }
-    native.portConfig = config(myRole);
-    const edge = { wanUdpPort: wanUdpBase + 2, silenceMs: EDGE_SILENCE_MS };
-    native.forPlayer = {
-      role: playerRole,
-      portConfig: config(playerRole),
-      mesh: samePc ? null : { ...edge, role: 'host', ports: edgePorts(sets, playerRole, 'observer') },
-    };
-    native.forObserver = {
-      role: 'observer',
-      portConfig: config('observer'),
-      silenceMs: EDGE_SILENCE_MS,
-      ports: edgePorts(sets, 'observer', myRole),
-      mesh: samePc ? null : { ...edge, role: 'guest', ports: edgePorts(sets, 'observer', playerRole) },
-    };
-    return native;
-  }
-
-  _settleNativeObserver(launchPayload) {
-    const { turn, native } = this;
-    const spec = this.spectators.find((s) => s.peerId === native.peerId);
-    if (turn.observer) {
-      launchPayload.native = { role: native.myRole, portConfig: native.portConfig };
-      if (spec) this._setView(spec, 'native');
-      this._addSystemChat(`${native.name} will observe natively: live, with sound and full frame rate.`);
-    } else {
-      this._closeNativeEdges();
-      this.native = null;
-      if (spec) this._setView(spec, 'unavailable', turn.observerReason);
-      this._announceUnavailable();
-    }
-    this._broadcastState();
-  }
-
   _announceUnavailable() {
     for (const spec of this.spectators) {
       if (!spec.isHost && spec.view?.mode === 'unavailable') this._makeUnavailable(spec, spec.view.reason);
-    }
-  }
-
-  /** The two peers have no direct channel yet, so the lobby host passes on their addresses. */
-  _routeMeshSignal(fromPeerId, { launchId, m }) {
-    const { native } = this;
-    if (!native || native.launchId !== launchId || !['tunnel_stun', 'tunnel_candidates'].includes(m?.type)) return;
-    const pair = [native.playerPeerId, native.peerId];
-    if (!pair.includes(fromPeerId)) return;
-    const target = this.peers.get(pair.find((id) => id !== fromPeerId));
-    target?.ws.send({ type: 'mesh_signal', launchId, from: fromPeerId, m });
-  }
-
-  /** From the Observer (SC2 closed or failed) or the other player (their edge went silent). */
-  _handleNativeLeft(fromPeerId, { launchId, failed, reason }) {
-    const { native } = this;
-    if (!native || native.launchId !== launchId || ![native.peerId, native.playerPeerId].includes(fromPeerId)) return;
-    this._endNativeObserver(String(reason || `${native.name} stopped observing`).slice(0, 200), { failed: Boolean(failed) });
-  }
-
-  _endNativeObserver(reason, { failed }) {
-    // Before every PC has confirmed the start, the match cannot go on without the Observer.
-    if (this.turn && !this.turn.done) this.turn.abort(reason, { fallback: failed });
-    else this.dropNativeObserver(reason);
-  }
-
-  /** The match goes on without the Observer: both players close their connections to them. */
-  dropNativeObserver(reason) {
-    const { native } = this;
-    if (!native) return;
-    this._closeNativeEdges({ keepRelay: true });
-    this.native = null;
-    this._idleRelay = native.relay; // the players still use it
-    for (const id of [native.playerPeerId, native.peerId]) {
-      try { this.peers.get(id)?.ws.send({ type: 'native_stop', launchId: native.launchId, reason }); } catch { /* gone */ }
-    }
-    const spec = this.spectators.find((s) => s.peerId === native.peerId);
-    if (spec) this._setView(spec, 'closed', reason);
-    if (this.status === 'in_game') this._addSystemChat(`Native observing ended: ${reason}.`);
-    this._broadcastState();
-  }
-
-  _closeNativeEdges({ keepRelay = false } = {}) {
-    const { native } = this;
-    if (!native) return;
-    native.announcer?.stop();
-    if (!keepRelay) native.relay?.stop();
-    const tunnel = this.tunnels.get(native.peerId);
-    if (tunnel) {
-      try { tunnel.stop(); } catch { /* ignore */ }
-      this.tunnels.delete(native.peerId);
-    }
-  }
-
-  /** The game exists: the native Observer joins it now. */
-  _signalSpectators() {
-    if (this.native) {
-      this.native.peer.ws.send({ ...this.native.launchMsg, type: 'launch_join', turnMs: this.turn.turnMs });
     }
   }
 
@@ -1902,8 +1759,6 @@ class LobbyHost extends EventEmitter {
         relayMode: isRelay,
       });
     });
-
-    this._signalSpectators();
   }
 
   _stopAllViewers(reason) {
@@ -1920,10 +1775,6 @@ class LobbyHost extends EventEmitter {
       try { tunnel.stop(); } catch { /* ignore */ }
     }
     this.tunnels.clear();
-    this.native?.announcer?.stop();
-    this.native?.relay?.stop();
-    this._idleRelay?.stop();
-    this._idleRelay = null;
   }
 
   resetToWaiting(reason) {
@@ -1931,7 +1782,6 @@ class LobbyHost extends EventEmitter {
     this.turn?.cancel(reason || 'Launch stopped');
     if (this.turn?.phase !== 'aborted') this.turn = null; // keep showing why a launch was aborted
     this.status = 'waiting';
-    this.dropNativeObserver(reason || 'Match ended');
     for (const spec of this.spectators) spec.view = null;
     this._liveLaunch = null; // viewers who are behind still get the rest
     if (!launched) this._stopAllViewers(reason || 'Launch stopped');

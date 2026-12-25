@@ -23,7 +23,6 @@ const ARM_TIMEOUT_MS = 15000;
 const RTT_WAIT_MS = 11000; // tunnel punch (6 s) + ping burst (4 s) + delivery
 const ACCEPT_WAIT_MS = 5000;
 const PEER_VERIFY_WAIT_MS = 15000;
-const OBSERVER_VERIFY_WAIT_MS = 60000; // the start gate and the Observer report at different times
 const VIRTUAL_OBSERVER_VERIFY_WAIT_MS = 75000; // it reports once the map has loaded, and gives up by itself after 60 s
 
 function isScaledTurn(turnMs) {
@@ -50,16 +49,6 @@ function selectTurnInterval({ medianMs, p90Ms }) {
   let i = TURN_TIERS.findIndex((t) => medianMs <= t.maxRttMs);
   if (p90Ms > 2 * TURN_TIERS[i].turnMs && i < TURN_TIERS.length - 1) i++;
   return TURN_TIERS[i].turnMs;
-}
-
-function turnLimitMs(turnMs) {
-  const tier = TURN_TIERS.find((t) => t.turnMs === turnMs);
-  return Math.min(tier.maxRttMs, VERIFIED_RTT_LIMIT_MS);
-}
-
-/** Can a connection this slow join a match that already has its turn length? */
-function fitsTurn({ medianMs, p90Ms }, turnMs) {
-  return medianMs <= turnLimitMs(turnMs) && p90Ms <= 2 * turnMs;
 }
 
 /** Can this PC apply a scaled turn length right now? */
@@ -152,13 +141,13 @@ function startObserverAttach(opts) {
 }
 
 /**
- * Lobby-host side of one launch: agrees on a turn length, then makes sure every PC really uses
- * it. Any doubt before SC2 starts means the default turn length and no native Observer; any
- * doubt after it starts stops the match on every PC.
+ * Lobby-host side of one launch: agrees on a turn length, then makes sure both PCs really use
+ * it. Any doubt before SC2 starts means the default turn length and no Virtual Observer; any
+ * doubt after it starts stops the match on both PCs.
  *
- * The players' connection alone picks the turn length. An Observer is admitted only if both of
- * their connections fit it. A Virtual Observer has no connection of its own to check: it only
- * needs the start gate, and reports as side 'observer' from the lobby host's own process.
+ * The players' connection alone picks the turn length. A Virtual Observer has no connection to
+ * check: it only needs the start gate, and reports as side 'observer' from the lobby host's own
+ * process.
  *
  * Peer messages: turn_rtt, turn_accept, turn_result. Sent: turn_propose, turn_commit, launch_abort.
  */
@@ -168,23 +157,20 @@ class TurnCoordinator {
     peerId = null,
     negotiable = false,
     reason = null,
-    observerId = null, // candidate for native observing
-    virtualObserver = false, // the lobby host runs a Virtual Observer; excludes observerId
+    virtualObserver = false, // the lobby host runs a Virtual Observer
     gateSide = 'host', // who runs the SC2 Match Host: 'host' or 'peer'
     send = () => {},
-    sendObserver = () => {},
     onChange = () => {},
     onAbort = () => {},
     rttWaitMs = RTT_WAIT_MS,
     acceptWaitMs = ACCEPT_WAIT_MS,
-    peerVerifyWaitMs = (virtualObserver && VIRTUAL_OBSERVER_VERIFY_WAIT_MS) || (observerId ? OBSERVER_VERIFY_WAIT_MS : PEER_VERIFY_WAIT_MS),
+    peerVerifyWaitMs = virtualObserver ? VIRTUAL_OBSERVER_VERIFY_WAIT_MS : PEER_VERIFY_WAIT_MS,
   }) {
     Object.assign(this, {
-      launchId, peerId, negotiable, reason, observerId, virtualObserver, gateSide, onChange, onAbort, rttWaitMs, acceptWaitMs, peerVerifyWaitMs,
+      launchId, peerId, negotiable, reason, virtualObserver, gateSide, onChange, onAbort, rttWaitMs, acceptWaitMs, peerVerifyWaitMs,
     });
-    this._sendTo = { peer: send, observer: sendObserver };
-    this._sides = observerId ? ['peer', 'observer'] : ['peer'];
-    this.active = Boolean(negotiable || observerId || virtualObserver); // peers must wait for turn_commit
+    this._send = send;
+    this.active = Boolean(negotiable || virtualObserver); // the peer must wait for turn_commit
     this.observer = false; // admitted
     this.observerReason = null; // why not
     this.phase = this.active ? 'measuring' : 'default';
@@ -203,25 +189,21 @@ class TurnCoordinator {
     return { phase, turnMs, rttMs, reason, warning };
   }
 
-  send(type, fields = {}, sides = this._sides) {
-    for (const side of sides) {
-      try { this._sendTo[side]({ type, launchId: this.launchId, ...fields }); } catch { /* peer is gone */ }
-    }
+  send(type, fields = {}) {
+    try { this._send({ type, launchId: this.launchId, ...fields }); } catch { /* peer is gone */ }
   }
 
   /** Resolves with the turn length every SC2 must use. Rejects only if the launch was cancelled. */
-  async negotiate({ measureLocal, localCheck, measureObserver = async () => null, prepareObserver = async () => {} }) {
+  async negotiate({ measureLocal, localCheck, prepareObserver = async () => {} }) {
     if (!this.active) return DEFAULT_TURN_MS;
     const quiet = (fn) => Promise.resolve().then(fn).catch(() => null);
-    const [local, peer, localObserver, observer, observerError] = await Promise.all([
+    const [local, peer, observerError] = await Promise.all([
       quiet(measureLocal),
-      this._wait('peer', 'turn_rtt', this.rttWaitMs),
-      this.observerId ? quiet(measureObserver) : null,
-      this.observerId ? this._wait('observer', 'turn_rtt', this.rttWaitMs) : null,
+      this._wait('turn_rtt', this.rttWaitMs),
       this.virtualObserver ? Promise.resolve().then(prepareObserver).then(() => null, (err) => err) : null,
     ]);
     this._assertActive();
-    this.observer = Boolean(this.observerId || this.virtualObserver);
+    this.observer = Boolean(this.virtualObserver);
     if (observerError) this._refuseObserver(observerError.message);
 
     const rtt = combineRtt(local, peer?.rtt);
@@ -231,19 +213,6 @@ class TurnCoordinator {
     if (this.negotiable && rtt) turnMs = selectTurnInterval(rtt);
     else if (this.negotiable) reason = 'RTT could not be measured';
 
-    const checkObserver = () => {
-      if (!this.observer || !this.observerId) return;
-      const edges = [combineRtt(localObserver, observer?.rtt), combineRtt(peer?.meshRtt, observer?.meshRtt)];
-      if (!rtt) this._refuseObserver('the connection between the players could not be measured');
-      else if (edges.includes(null)) this._refuseObserver('no direct connection to both players');
-      else {
-        const worst = combineRtt(...edges);
-        if (!fitsTurn(worst, turnMs)) {
-          this._refuseObserver(`their connection is too slow for this match (${worst.medianMs} ms, limit ${turnLimitMs(turnMs)} ms)`);
-        }
-      }
-    };
-    checkObserver();
     const scaled = () => turnMs !== DEFAULT_TURN_MS;
     if (!scaled() && !this.observer) return this._commit(turnMs, reason);
 
@@ -252,7 +221,7 @@ class TurnCoordinator {
       turnMs = DEFAULT_TURN_MS;
       this._refuseObserver(`${who}: ${why}`);
     };
-    // At the default turn length, only the start gate and the Observer need the helper.
+    // At the default turn length, only the start gate needs the helper.
     const mine = scaled() || this.gateSide === 'host' ? await localCheck() : { ok: true };
     this._assertActive();
     if (!mine.ok) {
@@ -260,16 +229,13 @@ class TurnCoordinator {
       return this._commit(turnMs, reason);
     }
 
-    const sides = this.observer ? this._sides : ['peer'];
-    this.send('turn_propose', { turnMs, ...(this.observer ? { nativeObserver: true } : {}) }, sides);
-    const [reply, observerReply] = await Promise.all(sides.map((side) => this._wait(side, 'turn_accept', this.acceptWaitMs)));
+    this.send('turn_propose', { turnMs, ...(this.observer ? { nativeObserver: true } : {}) });
+    const reply = await this._wait('turn_accept', this.acceptWaitMs);
     this._assertActive();
     const refusal = (r) => {
       if (!r) return 'did not answer';
       return r.ok === true && r.turnMs === turnMs ? null : String(r.reason || 'refused').slice(0, 120);
     };
-    const observerWhy = this.observer && this.observerId && refusal(observerReply);
-    if (observerWhy) this._refuseObserver(`their PC: ${observerWhy}`);
     const why = refusal(reply);
     if (why === 'did not answer') {
       reason = scaled() ? 'the other player did not answer' : reason;
@@ -298,9 +264,8 @@ class TurnCoordinator {
     this.phase = this.done ? 'default' : 'agreed';
     this.send('turn_commit', {
       turnMs,
-      ...(this.observerId || this.virtualObserver ? { nativeObserver: this.observer, observerReason: this.observerReason } : {}),
+      ...(this.virtualObserver ? { nativeObserver: this.observer, observerReason: this.observerReason } : {}),
     });
-    if (!this.observer) this._sides = ['peer']; // the Observer PC has nothing more to do here
     this.onChange();
     return turnMs;
   }
@@ -309,29 +274,27 @@ class TurnCoordinator {
     if (this.done) throw new Error('Launch was cancelled');
   }
 
-  _wait(side, type, ms) {
-    const key = `${side}:${type}`;
+  _wait(type, ms) {
     if (this.done) return Promise.resolve(null);
-    if (this._inbox.has(key)) return Promise.resolve(this._inbox.get(key));
+    if (this._inbox.has(type)) return Promise.resolve(this._inbox.get(type));
     return new Promise((resolve) => {
       const timer = setTimeout(() => finish(null), ms);
       const finish = (msg) => {
         clearTimeout(timer);
-        this._waiters.delete(key);
+        this._waiters.delete(type);
         resolve(msg);
       };
-      this._waiters.set(key, finish);
+      this._waiters.set(type, finish);
     });
   }
 
-  handlePeer(msg, side = 'peer') {
-    if (this.done || msg.launchId !== this.launchId || !this._sides.includes(side)) return;
-    const key = `${side}:${msg.type}`;
+  handlePeer(msg) {
+    if (this.done || msg.launchId !== this.launchId) return;
     if (msg.type === 'turn_result') {
-      this.report(side, msg);
-    } else if (!this._inbox.has(key)) {
-      this._inbox.set(key, msg);
-      this._waiters.get(key)?.(msg);
+      this.report('peer', msg);
+    } else if (!this._inbox.has(msg.type)) {
+      this._inbox.set(msg.type, msg);
+      this._waiters.get(msg.type)?.(msg);
     }
   }
 
@@ -391,7 +354,6 @@ module.exports = {
   summarizeRtt,
   combineRtt,
   selectTurnInterval,
-  fitsTurn,
   checkTurnCapability,
   startTurnInterval,
   startObserverGate,

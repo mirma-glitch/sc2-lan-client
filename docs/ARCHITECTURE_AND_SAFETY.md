@@ -26,11 +26,11 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | File | Responsibility |
 |---|---|
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
-| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Observer admission; serves `/info`, `/map`, `/interface` |
+| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info`, `/map`, `/interface` |
 | [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages and file uploads over the relay |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
-| [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC; the native Observer's mesh code is unused |
+| [src/net/nativeMesh.js](../src/net/nativeMesh.js) | Port sets for a match with an observer, and the relay for two players on one PC |
 | [src/net/sc2Wire.js](../src/net/sc2Wire.js) | Codec for SC2's own LAN frames |
 | [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers. A second one, `LeadObs`, carries the Caster's camera ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
 | [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, direct UDP path for relay lobbies |
@@ -39,7 +39,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
 | [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native observing, saves replays |
-| [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | Turn tiers, `TurnCoordinator` (launch agreement between two or three PCs), start of the long-running helpers |
+| [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | Turn tiers, `TurnCoordinator` (launch agreement between the two players' PCs), start of the long-running helpers |
 | [src/sc2/guestInputUnlock.js](../src/sc2/guestInputUnlock.js) | Guest unlock, its watchdog and log, startup helper probe |
 | [src/sc2/pythonRuntime.js](../src/sc2/pythonRuntime.js) | Installs and verifies portable Python |
 | [src/sc2/helperRunner.js](../src/sc2/helperRunner.js) | Runs one helper subcommand: JSON lines, timeout, abort |
@@ -67,12 +67,12 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 1. **Startup.** `Launch-SC2-LAN.bat` starts the server hidden through the inbox `powershell.exe` (no wrapper executable or script host, for Smart App Control); `scripts/launch.js` checks the port, rotates `data/server.log` and opens the UI as an Edge or Chrome `--app` window with its own profile. `src/appWindow.js` finds that browser process by its profile path, closes it on quitting (never by force) and, if the user closes it while no lobby or match is active, stops the server. The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
 2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Missing maps sync to `<SC2>\Maps\SC2LAN\`. Launch stays blocked until every human player is Ready and everyone, spectators included, has the map and any observer mod; changing map, race or slot clears Ready.
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
-4. **Agreement.** `launch_prepare` opens the tunnels. The PCs measure their connections and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
+4. **Agreement.** `launch_prepare` opens the tunnels. The players' PCs measure their connection and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
 6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms.
 7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
 
-If any PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on every PC. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
+If either PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on both. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
 
 ### Match traffic
 

@@ -74,7 +74,6 @@ class SC2Tunnel {
     sendControl,
     sendBinary,
     onStats,
-    ports = null, // { bind, target } port sets; default: Host <-> Guest from portConfig
     lanCandidates = false, // also offer this PC's LAN addresses for the hole punch
     silenceMs = 0, // report a path that was up and then carried nothing for this long
     onSilent = () => {},
@@ -114,11 +113,6 @@ class SC2Tunnel {
 
     if (onStream) {
       this.relayMode = true; // the reliable link over direct UDP is all there is
-    } else if (ports) {
-      this.bindUdpPort = ports.bind.gamePort;     // Impersonate the remote SC2 locally
-      this.bindTcpPort = ports.bind.basePort;
-      this.targetUdpPort = ports.target.gamePort; // Deliver to the local SC2
-      this.targetTcpPort = ports.target.basePort;
     } else if (this.sc2Role === 'host') {
       this.bindUdpPort = cli.gamePort;     // Impersonate SC2 Guest UDP locally (5680)
       this.targetUdpPort = srv.gamePort;   // Deliver to local SC2 Host UDP (5678)

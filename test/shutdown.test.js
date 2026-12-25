@@ -79,7 +79,6 @@ test('POST /api/shutdown ends SC2, then lobby and tunnels, waits for unlisting, 
   daemon.role = 'host';
   daemon.lobbyHost = { id: 'L1', lanOnly: false, close: () => log.push('lobby.close') };
   daemon.guestTunnel = { stop: () => log.push('tunnel.stop') };
-  daemon.meshTunnel = { stop: () => log.push('mesh.stop') };
   daemon.matchRunner = {
     stop: async () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -100,7 +99,6 @@ test('POST /api/shutdown ends SC2, then lobby and tunnels, waits for unlisting, 
   assert.equal(daemon.lobbyHost, null);
   assert.equal(daemon.matchRunner, null);
   assert.equal(daemon.guestTunnel, null);
-  assert.equal(daemon.meshTunnel, null);
   assert.equal(daemon.httpServer.listening, false);
   const at = (entry) => {
     assert.ok(log.includes(entry), `${entry} missing in ${log.join(', ')}`);
@@ -108,7 +106,6 @@ test('POST /api/shutdown ends SC2, then lobby and tunnels, waits for unlisting, 
   };
   assert.ok(at('sc2.stop') < at('lobby.close'));
   assert.ok(at('sc2.stop') < at('tunnel.stop'));
-  assert.ok(at('sc2.stop') < at('mesh.stop'));
   for (const name of ['directory', 'globalRelay']) assert.ok(at(`${name}.unlisted L1`) < at('ui server_stopped'));
   assert.ok(at('ui server_stopped') < at('window.close'), 'the page must drop its leave question first');
   assert.ok(at('window.close') < at('exit 0'));

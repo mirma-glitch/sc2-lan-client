@@ -1378,7 +1378,6 @@ document.getElementById('btn-autodetect-sc2')?.addEventListener('click', async (
 function observerViewLabel({ mode, reason }) {
   const why = reason ? `: ${reason}` : '';
   return {
-    native: ['ready', 'NATIVE', 'Watches live in their own SC2, with sound and full frame rate'],
     live: ['ready', 'LIVE', 'Watches the match in their own SC2, a little behind the players'],
     checking: ['syncing', 'WAITING', `The live view is getting ready${why}`],
     closed: ['sac-blocked', 'ENDED', `The live view ended${why}`],

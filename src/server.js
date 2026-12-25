@@ -11,7 +11,6 @@ const { RelayLobbyClient } = require('./net/relayLobby');
 const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { LobbyHost } = require('./net/lobbyHost');
-const { LobbyAnnouncer } = require('./net/nativeMesh');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
 const { ConfigStore } = require('./store/config');
@@ -112,8 +111,6 @@ class LocalAppDaemon {
     this.guestSyncedMapPath = null;
     this.guestTunnel = null;
     this.guestPendingTunnelMsgs = [];
-    this.meshTunnel = null; // between the two peers of the lobby host, if one of them observes natively
-    this._pendingMeshMsgs = [];
     this.guestPingTimer = null;
     this.guestPingMs = null;
     this._pendingRelayMapResolver = null;
@@ -602,7 +599,6 @@ class LocalAppDaemon {
           await runner.stop();
           this.matchRunner = null;
           if (this.liveViewer.active) this.liveViewer.leave();
-          else if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
         }
         this._guestTurn = null;
         this.lastUnlockResult = null;
@@ -890,13 +886,6 @@ class LocalAppDaemon {
           return;
         }
 
-        if (msg.type === 'mesh_signal') {
-          if (msg.launchId !== this._guestTurn?.launchId || !msg.m) return;
-          if (this.meshTunnel) this.meshTunnel.handleMessage(msg.m);
-          else if (this._pendingMeshMsgs.length < 16) this._pendingMeshMsgs.push(msg.m);
-          return;
-        }
-
         if (msg.type === 'map_relay_url') {
           if (this._pendingRelayMapResolver) {
             const fn = this._pendingRelayMapResolver;
@@ -982,8 +971,6 @@ class LocalAppDaemon {
           this.liveViewer.steer(msg);
         } else if (msg.type === 'observer_stop') {
           this.liveViewer.stopped(msg);
-        } else if (msg.type === 'native_stop') {
-          this._guestNativeStop(msg);
         } else if (msg.type === 'launch_prepare') {
           this.liveViewer.leave('A new match is starting');
           this._stopGuestTunnels();
@@ -993,7 +980,6 @@ class LocalAppDaemon {
           if (msg.useTunnel && msg.portConfig) {
             this._ensureGuestTunnel(msg).catch(() => {});
           }
-          if (msg.native?.mesh) this._startMeshTunnel(msg);
           if (msg.negotiateTurn) {
             // SC2 starts on this PC only after the lobby host has sent the final turn length.
             this._guestTurn.prepareMsg = msg;
@@ -1193,14 +1179,12 @@ class LocalAppDaemon {
   /** `keepWatching`: the lobby is gone, but a live view here still plays what it has received. */
   _leaveLobby({ keepWatching = false } = {}) {
     const cleanup = [];
-    const watching = this.liveViewer.active;
     if (keepWatching) this.liveViewer.disconnected();
     else this.liveViewer.close();
     // Without the lobby host nobody can confirm that both PCs use the same turn length.
     if (isScaledTurn(this._guestTurn?.turnMs) && this.guestLobbyState?.turnInterval?.phase !== 'verified') {
       this._guestAbortLaunch({ launchId: this._guestTurn.launchId, reason: 'Lost the lobby connection during launch' });
     }
-    if (this.role === 'guest' && !watching && this.matchRunner?.nativeObserver) this._leaveNativeMatch('The observer left the lobby');
     this._guestTurn = null;
     if (this.guestPingTimer) {
       clearInterval(this.guestPingTimer);
@@ -1445,17 +1429,16 @@ class LocalAppDaemon {
   }
 
   async _guestReportRtt({ launchId, native }) {
-    const measure = async (tunnel) => summarizeRtt((await tunnel?.measureRtt()) || []);
-    const [rtt, meshRtt] = await Promise.all([measure(this.guestTunnel), measure(this.meshTunnel)]);
+    const rtt = summarizeRtt((await this.guestTunnel?.measureRtt()) || []);
     const samePc = native?.samePc ? { medianMs: 0, p90Ms: 0 } : null;
-    this._sendTurn('turn_rtt', launchId, { rtt: rtt || samePc, ...(native ? { meshRtt: meshRtt || samePc } : {}) });
+    this._sendTurn('turn_rtt', launchId, { rtt: rtt || samePc });
   }
 
   _guestAnswerTurnProposal({ launchId, turnMs, nativeObserver }) {
     const turn = this._guestTurn;
     if (!turn || turn.aborted || turn.launchId !== launchId) return;
     const known = isScaledTurn(turnMs) || (nativeObserver === true && turnMs === DEFAULT_TURN_MS);
-    // At the default turn length, only the start gate and the Observer need the helper.
+    // At the default turn length, only the start gate needs the helper.
     const needsHelper = isScaledTurn(turnMs) || turn.prepareMsg?.sc2Role !== 'guest';
     let check = { ok: true };
     if (!known) check = { ok: false, reason: 'unknown turn length' };
@@ -1463,21 +1446,13 @@ class LocalAppDaemon {
     this._sendTurn('turn_accept', launchId, { turnMs, ok: check.ok, reason: check.reason || null });
   }
 
-  _guestCommitTurn({ launchId, turnMs, nativeObserver, observerReason }) {
+  _guestCommitTurn({ launchId, turnMs, nativeObserver }) {
     const turn = this._guestTurn;
     if (!turn?.prepareMsg || turn.aborted || turn.launchId !== launchId) return;
     const msg = { ...turn.prepareMsg, turnMs };
     turn.turnMs = turnMs;
     turn.prepareMsg = null;
     turn.native = nativeObserver ? msg.native : null;
-    if (msg.native && !nativeObserver) this._stopMeshTunnel();
-    if (msg.sc2Role === 'observer') {
-      if (nativeObserver) return; // launch_join follows once the game exists
-      this._stopGuestTunnels();
-      this._guestTurn = null;
-      this._setMatchStatus('idle', `Live watching is not possible: ${observerReason || 'not available'}`);
-      return;
-    }
     if (msg.sc2Role !== 'host') return; // launch_join follows once the game exists
     this._guestLaunchAsSc2Host(msg).catch((err) => this._guestLaunchFailed(msg, err, 'Failed to launch SC2 as match host'));
   }
@@ -1520,79 +1495,10 @@ class LocalAppDaemon {
     this._setMatchStatus('error', `Launch stopped: ${String(reason || 'cancelled').slice(0, 300)}`);
   }
 
-  // --- Native Observer: this PC observes, or plays while another peer of the lobby host does ---
-
-  /** The direct edge between the two peers. The lobby host passes on both sides' addresses. */
-  _startMeshTunnel({ launchId, native }) {
-    this._stopMeshTunnel({ keepPending: true });
-    const { mesh } = native;
-    const tunnel = new SC2Tunnel({
-      role: mesh.role,
-      ports: mesh.ports,
-      wanUdpPort: mesh.wanUdpPort,
-      relayMode: true,
-      lanCandidates: true,
-      silenceMs: mesh.silenceMs,
-      onSilent: () => this._sendTurn('native_left', launchId, { failed: true, reason: 'The observer and the other player lost their connection' }),
-      onRemoteUdp: () => this._announcer?.answered(),
-      sendControl: (m) => this._sendTurn('mesh_signal', launchId, { m }),
-    });
-    this.meshTunnel = tunnel;
-    this._announcer = native.role === 'host' ? new LobbyAnnouncer((msg) => tunnel.sendLocalUdp(msg)) : null;
-    for (const m of this._pendingMeshMsgs.splice(0)) tunnel.handleMessage(m);
-    tunnel.start().catch(() => {});
-  }
-
-  _stopMeshTunnel({ keepPending = false } = {}) {
-    this._announcer?.stop();
-    this._announcer = null;
-    if (!keepPending) this._pendingMeshMsgs = [];
-    try { this.meshTunnel?.stop(); } catch { /* ignore */ }
-    this.meshTunnel = null;
-  }
-
   _stopGuestTunnels() {
-    this._stopMeshTunnel();
     try { this.guestTunnel?.stop(); } catch { /* ignore */ }
     this.guestTunnel = null;
     this.guestPendingTunnelMsgs = [];
-  }
-
-  _guestObserverLostHost() {
-    if (!this.matchRunner?.nativeObserver) return;
-    this._leaveNativeMatch('The observer lost the connection to the lobby host', { failed: true });
-    this._setMatchStatus('error', 'Observing ended: lost the connection to the lobby host');
-  }
-
-  /** The lobby host ended the native view; for the other player only the extra edge closes. */
-  _guestNativeStop({ launchId, reason }) {
-    if (this._guestTurn?.launchId !== launchId) return;
-    if (!this.guestSpectatorRole) {
-      this._stopMeshTunnel();
-      return;
-    }
-    const wasRunning = this._closeNativeObserver();
-    if (wasRunning) this._setMatchStatus('idle', `Observing ended: ${String(reason || 'match over').slice(0, 200)}`);
-  }
-
-  _closeNativeObserver() {
-    const runner = this.matchRunner?.nativeObserver ? this.matchRunner : null;
-    if (runner) {
-      this.matchRunner = null;
-      runner.abortLaunch().catch(() => {}); // it answers no API request, so end the process
-    }
-    this._stopGuestTunnels();
-    this._guestTurn = null;
-    this.lastUnlockResult = null;
-    this.activeIsSc2Guest = false;
-    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
-    return Boolean(runner);
-  }
-
-  /** This PC stops observing; the players must close their edges, or the match would stall. */
-  _leaveNativeMatch(reason, { failed = false } = {}) {
-    if (this._guestTurn) this._sendTurn('native_left', this._guestTurn.launchId, { failed, reason });
-    this._closeNativeObserver();
   }
 
   async _ensureGuestTunnel(launchMsg) {
@@ -1610,10 +1516,6 @@ class LocalAppDaemon {
       remoteHostIp: launchMsg.hostIp,
       wanUdpPort: launchMsg.wanUdpPort || 5685,
       relayMode: isRelay,
-      ...(launchMsg.sc2Role === 'observer'
-        ? { ports: launchMsg.native.ports, lanCandidates: true, silenceMs: launchMsg.native.silenceMs, onSilent: () => this._guestObserverLostHost() }
-        : {}),
-      onLocalUdp: (msg) => this._announcer?.handle(msg),
       extraTcp: launchMsg.native?.extraTcp, // our SC2's link to the lobby host's Virtual Observer
       sendControl: (m) => {
         if (this.guestWs && this.guestWs.readyState === 1) {
@@ -1757,12 +1659,6 @@ class LocalAppDaemon {
     });
     runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
     runner.on('ended', (info) => {
-      if (runner.nativeObserver) {
-        const failed = info.reason === 'observer_failed';
-        this._leaveNativeMatch(failed ? `The observer's view failed: ${info.error}` : 'The observer closed SC2', { failed });
-        this._setMatchStatus(failed ? 'error' : 'idle', failed ? `Observing ended: ${info.error}` : 'Observing ended');
-        return;
-      }
       this._stopGuestTunnels();
       this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info);
     });
@@ -1867,7 +1763,6 @@ class LocalAppDaemon {
         if (!await settleWithin(runner.stop(), RUNNER_STOP_LIMIT_MS)) await settleWithin(runner.abortLaunch(), 1000);
         this.matchRunner = null;
         if (this.liveViewer.active) this.liveViewer.leave();
-        else if (runner.nativeObserver) this._leaveNativeMatch('The observer left');
       }
       const inLobby = Boolean(this.role);
       const left = this._leaveLobby();

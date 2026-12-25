@@ -8,8 +8,8 @@ const os = require('os');
 const path = require('path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { TurnCoordinator, startObserverGate, startObserverAttach, fitsTurn } = require('../src/sc2/turnInterval');
-const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay } = require('../src/net/nativeMesh');
+const { TurnCoordinator, startObserverGate, startObserverAttach } = require('../src/sc2/turnInterval');
+const { meshPortSets, playerPortConfig } = require('../src/net/nativeMesh');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { StreamReader, streamBytes } = require('../src/net/observerStream');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
@@ -26,113 +26,7 @@ async function until(check, what, ms = 8000) {
   }
 }
 
-// --- Agreement between three PCs ---
-
-function trio({ gateSide = 'host', negotiable = true, peer = {}, observer = {}, edges = {}, ...extra } = {}) {
-  const sent = [];
-  const aborts = [];
-  const e = { players: rtt(150), lo: rtt(120), po: rtt(140), ...edges };
-  const answer = (side, over) => (m) => {
-    sent.push([side, m]);
-    if (m.type === 'turn_propose' && over) {
-      setImmediate(() => c.handlePeer({ type: 'turn_accept', launchId: 'L', turnMs: m.turnMs, ok: true, ...over }, side));
-    }
-  };
-  const c = new TurnCoordinator({
-    launchId: 'L', peerId: 'p', observerId: 'o', negotiable, gateSide, rttWaitMs: 40, acceptWaitMs: 40, peerVerifyWaitMs: 40,
-    send: answer('peer', peer), sendObserver: answer('observer', observer), onAbort: (a) => aborts.push(a), ...extra,
-  });
-  c.handlePeer({ type: 'turn_rtt', launchId: 'L', rtt: e.players, meshRtt: e.po }, 'peer');
-  c.handlePeer({ type: 'turn_rtt', launchId: 'L', rtt: e.lo, meshRtt: e.po }, 'observer');
-  const negotiate = (check = { ok: true }) => c.negotiate({
-    measureLocal: async () => e.players, measureObserver: async () => e.lo, localCheck: async () => check,
-  });
-  const to = (side) => sent.filter(([s]) => s === side).map(([, m]) => m);
-  return { c, aborts, negotiate, to };
-}
-
-test('three PCs: the players pick the turn length, the Observer has to fit it', async () => {
-  let k = trio();
-  assert.equal(await k.negotiate(), 100);
-  assert.equal(k.c.observer, true);
-  for (const side of ['peer', 'observer']) {
-    assert.deepEqual(k.to(side).map((m) => m.type), ['turn_propose', 'turn_commit']);
-    assert.deepEqual([k.to(side)[1].turnMs, k.to(side)[1].nativeObserver], [100, true]);
-  }
-
-  k = trio({ negotiable: false, edges: { players: rtt(0), lo: rtt(0), po: rtt(0) } });
-  assert.equal(await k.negotiate(), 62);
-  assert.equal(k.c.observer, true, 'the default turn length is fine too');
-
-  assert.deepEqual([fitsTurn(rtt(100), 62), fitsTurn(rtt(101), 62), fitsTurn(rtt(275), 150), fitsTurn(rtt(276), 150)], [true, false, true, false]);
-  const no = { ok: false, reason: 'blocked' };
-  for (const [opts, check, turnMs, why] of [
-    [{ edges: { lo: rtt(200) } }, undefined, 100, /too slow.*200 ms, limit 165 ms/],
-    [{ edges: { po: rtt(200) } }, undefined, 100, /too slow/],
-    [{ edges: { players: rtt(40) } }, undefined, 62, /limit 100 ms/],
-    [{ edges: { po: null } }, undefined, 100, /no direct connection to both/],
-    [{ edges: { players: null } }, undefined, 62, /between the players/],
-    [{ observer: no }, undefined, 100, /their PC: blocked/],
-    [{ observer: null }, undefined, 100, /their PC: did not answer/],
-    [{ peer: no }, undefined, 62, /other player: blocked/],
-    [{ peer: null }, undefined, 62, /other player did not answer/],
-    [{}, no, 62, /lobby host: blocked/],
-  ]) {
-    k = trio(opts);
-    assert.equal(await k.negotiate(check), turnMs, String(why));
-    assert.equal(k.c.observer, false);
-    assert.match(k.c.observerReason, why);
-    const last = k.to('observer').at(-1);
-    assert.deepEqual([last.type, last.nativeObserver], ['turn_commit', false]);
-    assert.match(last.observerReason, why);
-    k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: false }, 'observer');
-    assert.equal(k.aborts.length, 0, 'a refused Observer cannot stop the match');
-  }
-
-  // At 62 ms a lobby host who plays as SC2 Guest needs no helper.
-  k = trio({ negotiable: false, gateSide: 'peer', edges: { players: rtt(20), lo: rtt(20), po: rtt(20) } });
-  assert.equal(await k.negotiate(no), 62);
-  assert.equal(k.c.observer, true);
-});
-
-test('three PCs: every one confirms the same value, or all three stop once', async () => {
-  const good = { ok: true, turnMs: 100 };
-  const result = (k, side, r) => k.c.handlePeer({ type: 'turn_result', launchId: 'L', ...r }, side);
-
-  let k = trio();
-  await k.negotiate();
-  k.c.report('host', good);
-  result(k, 'peer', good);
-  assert.equal(k.c.view().phase, 'agreed', 'still waiting for the Observer');
-  result(k, 'observer', good);
-  assert.equal(k.c.view().phase, 'verified');
-  result(k, 'observer', { ok: false, error: 'closed later' });
-  assert.equal(k.aborts.length, 0);
-
-  // 62 ms: the start gate and the Observer report, the other player runs no helper.
-  k = trio({ negotiable: false, gateSide: 'peer', edges: { players: rtt(9), lo: rtt(9), po: rtt(9) } });
-  await k.negotiate();
-  result(k, 'peer', { ok: true, turnMs: 62 });
-  result(k, 'observer', { ok: true, turnMs: 62 });
-  assert.equal(k.c.view().phase, 'verified');
-
-  for (const [act, why] of [
-    [(x) => result(x, 'observer', { ok: true, turnMs: 150 }), /observer's PC: value mismatch/],
-    [(x) => result(x, 'peer', { ok: false, error: 'hold_missed' }), /other player's PC: hold_missed/],
-    [(x) => { x.c.report('host', good); result(x, 'peer', good); }, /Not every PC/],
-  ]) {
-    k = trio();
-    await k.negotiate();
-    act(k);
-    await tick(70);
-    assert.equal(k.aborts.length, 1);
-    assert.match(k.aborts[0].reason, why);
-    assert.deepEqual([k.aborts[0].fallback, k.aborts[0].observer], [true, true]);
-    for (const side of ['peer', 'observer']) {
-      assert.equal(k.to(side).filter((m) => m.type === 'launch_abort').length, 1);
-    }
-  }
-});
+// --- Launch agreement with a Virtual Observer ---
 
 /** Two PCs plus the lobby host's own Virtual Observer. */
 function virtualPair({ negotiable = true, players = rtt(150), gateSide = 'host', answer = {}, ...extra } = {}) {
@@ -160,8 +54,6 @@ test('Virtual Observer: the players alone pick the turn length, and it must have
     k.c.report('host', { ok: true, turnMs });
     if (turnMs !== 62) k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: true, turnMs });
     assert.equal(k.c.view().phase, 'agreed', 'the match state is not out yet');
-    k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: true, turnMs }, 'observer');
-    assert.equal(k.c.view().phase, 'agreed', 'no peer can speak for it');
     k.c.report('observer', { ok: true, turnMs });
     assert.equal(k.c.view().phase, 'verified');
   }
@@ -181,8 +73,24 @@ test('Virtual Observer: the players alone pick the turn length, and it must have
     assert.match(k.c.observerReason, why);
     assert.equal(k.sent.at(-1).nativeObserver, false);
   }
+  // At 62 ms a lobby host who plays as SC2 Guest needs no helper; the other PC holds the start.
+  let k = virtualPair({ players: rtt(20), gateSide: 'peer' });
+  assert.equal(await k.negotiate({ localCheck: async () => ({ ok: false, reason: 'no helper' }) }), 62);
+  assert.equal(k.c.observer, true);
+  k.c.report('observer', { ok: true, turnMs: 62 });
+  assert.equal(k.c.view().phase, 'agreed');
+  k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: true, turnMs: 62 });
+  assert.equal(k.c.view().phase, 'verified');
+
+  k = virtualPair({ players: rtt(20), gateSide: 'peer' });
+  await k.negotiate();
+  k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: false, error: 'hold_missed' });
+  assert.deepEqual(k.aborts.map((a) => [a.fallback, a.observer]), [[true, true]]);
+  assert.match(k.aborts[0].reason, /other player's PC: hold_missed/);
+  assert.equal(k.sent.filter((m) => m.type === 'launch_abort').length, 1);
+
   // The observer never reports: both PCs stop once.
-  const k = virtualPair({ players: rtt(20) });
+  k = virtualPair({ players: rtt(20) });
   await k.negotiate();
   k.c.report('host', { ok: true, turnMs: 62 });
   await tick(70);
@@ -207,32 +115,12 @@ test('the helper starters pass the turn length and check the final status', asyn
 
 // --- Network ---
 
-test('port sets: each SC2 gets only its own client set', () => {
+test('port sets: the observer has its own, and the players\' SC2s do not get it', () => {
   const cfg = buildPortConfig(6100, 2);
   const sets = meshPortSets(cfg);
   const all = Object.values(sets).flatMap((s) => [s.gamePort, s.basePort]);
   assert.equal(new Set(all).size, 6);
-  assert.deepEqual(portConfigFor(cfg, 'host').clientPorts, [sets.guest]);
-  assert.deepEqual(portConfigFor(cfg, 'observer').clientPorts, [sets.observer]);
-  assert.deepEqual(edgePorts(sets, 'guest', 'observer'), { bind: sets.observer, target: sets.guest });
-});
-
-test('announcement copies repeat until the Observer answers, and stop when the lobby closes', async () => {
-  const sent = [];
-  const a = new LobbyAnnouncer((m) => sent.push(m[0]));
-  a.handle(Buffer.from([0x05, 1]));
-  a.handle(Buffer.from([0x01, 1]));
-  await tick(900);
-  assert.ok(sent.length >= 2 && sent.every((t) => t === 1), String(sent));
-  a.answered();
-  const n = sent.length;
-  await tick(450);
-  assert.equal(sent.length, n);
-  const b = new LobbyAnnouncer((m) => sent.push(m[0]));
-  b.handle(Buffer.from([0x01]));
-  b.handle(Buffer.from([0x03]));
-  await tick(450);
-  assert.equal(sent.length, n + 1);
+  assert.deepEqual(playerPortConfig(cfg), { ...cfg, clientPorts: [sets.guest] });
 });
 
 function udp(port) {
@@ -245,99 +133,53 @@ function udp(port) {
   });
 }
 
-test('one-PC relay: both joiners reach Host, and the Observer hears the announcement', async (t) => {
-  const cfg = buildPortConfig(6120, 2);
-  const relay = new LocalMeshRelay(cfg);
-  await relay.start();
-  const sets = meshPortSets(cfg);
-  const ends = { host: await udp(sets.host.gamePort), guest: await udp(sets.guest.gamePort), observer: await udp(sets.observer.gamePort) };
-  t.after(() => { relay.stop(); Object.values(ends).forEach((e) => e.socket.close()); });
-  const { host, guest, observer } = ends;
-
-  host.send('\x01hello', relay.portConfigFor('host').clientPorts[0].gamePort);
-  await until(() => guest.got.length && observer.got.length, 'announcement');
-  assert.equal(guest.got[0].text, '\x01hello');
-  assert.equal(guest.got[0].port, relay.portConfigFor('guest').serverPorts.gamePort);
-  assert.equal(observer.got[0].port, relay.portConfigFor('observer').serverPorts.gamePort);
-  observer.send('join', observer.got[0].port);
-  await until(() => host.got.length, 'answer');
-  host.send('welcome', host.got[0].port);
-  await until(() => observer.got.some((m) => m.text === 'welcome'), 'reply');
-  assert.equal(guest.got.length, 1, 'only for the Observer');
-});
-
-/** Three PCs on one: each has its own copy of the port sets, tunnels only meet over "WAN" UDP. */
-async function meshOfThree(t, { base, loss = 0, silenceMs = 0 }) {
-  const roles = ['host', 'guest', 'observer'];
-  const pcs = Object.fromEntries(roles.map((r, i) => [r, { sets: meshPortSets(buildPortConfig(base + 20 * i, 2)), tunnels: {}, silent: [] }]));
-  let wan = base + 70;
+test('player tunnel: TCP and UDP survive 5% loss; a failed bind gives no RTT', async (t) => {
+  // Two PCs on one: each has its own copy of the ports, the tunnels only meet over "WAN" UDP.
+  const pcs = { host: { cfg: buildPortConfig(6320, 2) }, guest: { cfg: buildPortConfig(6340, 2) } };
   let seed = 1;
   const random = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; };
-  for (const [a, b] of [['host', 'guest'], ['host', 'observer'], ['guest', 'observer']]) {
-    const make = (mine, other, role) => {
-      const tun = new SC2Tunnel({
-        role, ports: edgePorts(pcs[mine].sets, mine, other), wanUdpPort: wan++, relayMode: true, lanCandidates: true, silenceMs,
-        onSilent: () => pcs[mine].silent.push(other),
-        // As mesh_signal does; "LAN" is loopback here, so that no firewall is involved.
-        sendControl: (m) => {
-          if (m.type === 'tunnel_candidates') pcs[other].tunnels[mine].handleMessage({ ...m, list: [{ ip: '127.0.0.1', port: tun.wanUdp.address().port }, { ip: 'bad', port: 1 }] });
-        },
-      });
-      pcs[mine].tunnels[other] = tun;
-      t.after(() => tun.stop());
-      return tun;
-    };
-    const pair = [make(a, b, 'host'), make(b, a, 'guest')];
-    for (const tun of pair) {
-      await tun.start();
-      const send = tun.wanUdp.send.bind(tun.wanUdp);
-      tun.wanUdp.send = (...args) => { if (random() >= loss) send(...args); };
-    }
+  for (const [mine, other, wanUdpPort] of [['host', 'guest', 6370], ['guest', 'host', 6371]]) {
+    const tun = new SC2Tunnel({
+      role: mine, portConfig: pcs[mine].cfg, wanUdpPort, relayMode: true, lanCandidates: true,
+      // "LAN" is loopback here, so that no firewall is involved.
+      sendControl: (m) => {
+        if (m.type === 'tunnel_candidates') pcs[other].tunnel.handleMessage({ ...m, list: [{ ip: '127.0.0.1', port: tun.wanUdp.address().port }, { ip: 'bad', port: 1 }] });
+      },
+    });
+    pcs[mine].tunnel = tun;
+    t.after(() => tun.stop());
   }
-  const edges = roles.flatMap((r) => Object.values(pcs[r].tunnels));
-  await until(() => edges.every((e) => e.directUdpReady), 'hole punch');
-  return pcs;
-}
+  for (const { tunnel } of Object.values(pcs)) {
+    await tunnel.start();
+    const send = tunnel.wanUdp.send.bind(tunnel.wanUdp);
+    tunnel.wanUdp.send = (...args) => { if (random() >= 0.05) send(...args); };
+  }
+  await until(() => pcs.host.tunnel.directUdpReady && pcs.guest.tunnel.directUdpReady, 'hole punch');
+  const at = { host: meshPortSets(pcs.host.cfg), guest: meshPortSets(pcs.guest.cfg) };
 
-test('mesh of three: TCP and UDP on every edge survive 5% loss; a failed bind gives no RTT', async (t) => {
-  const pcs = await meshOfThree(t, { base: 6200, loss: 0.05 });
   const payload = Buffer.alloc(60000, 'sc2');
-  for (const [from, to] of [['guest', 'host'], ['observer', 'host'], ['observer', 'guest']]) {
-    const server = net.createServer((s) => s.pipe(s));
-    await new Promise((r) => { server.listen(pcs[to].sets[to].basePort, '127.0.0.1', r); });
-    const client = net.connect(pcs[from].sets[to].basePort, '127.0.0.1');
-    let got = 0;
-    client.on('data', (d) => { got += d.length; });
-    client.write(payload);
-    await until(() => got === payload.length, `${from} -> ${to} TCP, got ${got}`, 20000);
-    client.destroy();
-    server.close();
+  const server = net.createServer((s) => s.pipe(s));
+  await new Promise((r) => { server.listen(at.host.host.basePort, '127.0.0.1', r); });
+  const client = net.connect(at.guest.host.basePort, '127.0.0.1');
+  let got = 0;
+  client.on('data', (d) => { got += d.length; });
+  client.write(payload);
+  await until(() => got === payload.length, 'TCP echo', 20000);
+  client.destroy();
+  server.close();
 
-    const a = await udp(pcs[from].sets[from].gamePort);
-    const b = await udp(pcs[to].sets[to].gamePort);
-    for (let i = 0; i < 60; i++) { a.send(`p${i}`, pcs[from].sets[to].gamePort); await tick(4); }
-    await until(() => b.got.length >= 57, `${from} -> ${to} UDP, got ${b.got.length}`);
-    assert.equal(b.got[0].port, pcs[to].sets[from].gamePort, 'looks like it came from the other SC2');
-    a.socket.close();
-    b.socket.close();
-    assert.ok((await pcs[from].tunnels[to].measureRtt()).length >= 6);
-  }
+  const a = await udp(at.guest.guest.gamePort);
+  const b = await udp(at.host.host.gamePort);
+  t.after(() => { a.socket.close(); b.socket.close(); });
+  for (let i = 0; i < 60; i++) { a.send(`p${i}`, at.guest.host.gamePort); await tick(4); }
+  await until(() => b.got.length >= 57, 'UDP');
+  assert.equal(b.got[0].port, at.host.guest.gamePort, 'looks like it came from the other SC2');
+  assert.ok((await pcs.guest.tunnel.measureRtt()).length >= 6);
 
-  const taken = new SC2Tunnel({
-    role: 'host', ports: edgePorts(pcs.host.sets, 'host', 'guest'), wanUdpPort: 6299, relayMode: true, sendControl: () => {},
-  });
+  const taken = new SC2Tunnel({ role: 'host', portConfig: pcs.host.cfg, wanUdpPort: 6372, relayMode: true, sendControl: () => {} });
   await assert.rejects(taken.start());
   assert.equal((await taken.measureRtt())?.length || 0, 0);
   taken.stop();
-});
-
-test('an Observer who vanishes is noticed by both players within seconds, once', async (t) => {
-  const pcs = await meshOfThree(t, { base: 6320, silenceMs: 1200 });
-  await tick(1500);
-  assert.deepEqual([pcs.host.silent, pcs.guest.silent, pcs.observer.silent], [[], [], []], 'pings keep a quiet path alive');
-  Object.values(pcs.observer.tunnels).forEach((e) => { e.wanUdp.send = () => {}; });
-  await tick(3000);
-  assert.deepEqual([pcs.host.silent, pcs.guest.silent], [['observer'], ['observer']]);
 });
 
 // --- Lobby and daemon ---
@@ -754,15 +596,12 @@ test('app as spectator: opens the live view, keeps it when the lobby closes, and
   assert.deepEqual([runners[1].killed, daemon.liveViewer.active], [undefined, true], 'plays what it has');
 });
 
-test('peer PC: answers, commits and closes the native view', async () => {
+test('peer PC: answers and commits an observed match', async () => {
   const daemon = Object.create(LocalAppDaemon.prototype);
   const sent = [];
   const ran = [];
   Object.assign(daemon, {
-    _pendingMeshMsgs: [], guestPendingTunnelMsgs: [], matchStatus: {}, guestSpectatorRole: 'observer',
     _sendTurn: (type, launchId, f) => sent.push({ type, launchId, ...f }),
-    _setMatchStatus: (phase, text) => { daemon.matchStatus = { phase, text }; },
-    _broadcastUi: () => {},
     _checkTurnCapability: () => ({ ok: false, reason: 'no helper' }),
     _guestLaunchAsSc2Host: async (m) => ran.push(m),
   });
@@ -772,32 +611,24 @@ test('peer PC: answers, commits and closes the native view', async () => {
     daemon._guestAnswerTurnProposal({ launchId: 'L', turnMs, nativeObserver });
     return sent.pop().ok;
   };
-  assert.deepEqual([ask('guest', 62, true), ask('host', 62, true), ask('observer', 62, true), ask('guest', 100, true), ask('guest', 62)],
-    [true, false, false, false, false]);
+  assert.deepEqual([ask('guest', 62, true), ask('host', 62, true), ask('guest', 100, true), ask('guest', 62)],
+    [true, false, false, false]);
 
   prepare('host');
   daemon._guestCommitTurn({ launchId: 'L', turnMs: 62, nativeObserver: true });
   assert.equal(ran.length, 1);
   assert.deepEqual(daemon._guestTurn.native, { role: 'host' });
 
-  prepare('observer');
-  daemon._guestCommitTurn({ launchId: 'L', turnMs: 62, nativeObserver: false, observerReason: 'too slow' });
-  assert.equal(daemon._guestTurn, null);
-  assert.match(daemon.matchStatus.text, /too slow/);
+  prepare('guest');
+  daemon._guestCommitTurn({ launchId: 'L', turnMs: 62, nativeObserver: false });
+  assert.deepEqual([ran.length, daemon._guestTurn.native], [1, null], 'no observer; launch_join starts SC2');
 
-  let killed = 0;
-  prepare('observer');
-  daemon.matchRunner = { nativeObserver: true, abortLaunch: async () => { killed += 1; } };
-  daemon._guestNativeStop({ launchId: 'old' });
-  assert.equal(killed, 0);
-  daemon._guestNativeStop({ launchId: 'L', reason: 'Match ended' });
-  assert.deepEqual([killed, daemon.matchRunner, daemon.matchStatus.phase], [1, null, 'idle']);
-
-  prepare('observer');
-  daemon.matchRunner = { nativeObserver: true, abortLaunch: async () => { killed += 1; } };
-  daemon._leaveNativeMatch('left');
-  assert.equal(killed, 2);
-  assert.deepEqual(sent.pop(), { type: 'native_left', launchId: 'L', failed: false, reason: 'left' });
+  daemon.guestTunnel = { measureRtt: async () => [10, 10] };
+  await daemon._guestReportRtt({ launchId: 'L' });
+  assert.deepEqual(sent.pop(), { type: 'turn_rtt', launchId: 'L', rtt: { ...rtt(10), count: 2 } });
+  daemon.guestTunnel = null;
+  await daemon._guestReportRtt({ launchId: 'L', native: { samePc: true } });
+  assert.deepEqual(sent.pop().rtt, rtt(0));
 });
 
 test('SC2MatchRunner: a native Observer is never sent an API request to stop', async () => {

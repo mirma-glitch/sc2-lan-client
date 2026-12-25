@@ -67,7 +67,7 @@ A viewer whose connection takes no data for 30 s is dropped and shown as `ENDED`
 The viewer sees the end as SC2 shows it, up to the "VICTORY!" screen with the winner's name, and closes SC2 whenever they like. Viewers who are behind still get the rest after the players have finished. If the lobby host's app disappears before anyone has won, the view plays what it has and then closes.
 
 ### The earlier native Observer
-Until the Virtual Observer, one spectator's SC2 joined the match itself. It was part of the lockstep: a crash or lost network on that PC stopped both players for 15-17 s. Leaving through F10 cost nothing. Its code is unused and goes in Phase 4b of the plan.
+Until the Virtual Observer, one spectator's SC2 joined the match itself. It was part of the lockstep: a crash or lost network on that PC stopped both players for 15-17 s. Leaving through F10 cost nothing. Its network code was removed 2026-12-25 in Phase 4b of the plan and is in git at `d6e3ead`. The launch path and the helper stay, because a viewer's SC2 starts the same way (section 4).
 
 ### Observer orders
 Measured with the earlier native Observer; a viewer's input reaches no player. The input unlock shows command cards on the Observer, but **no order landed** in 4 runs. Tried on both players' units: move, attack, stop, train, rally, cancel and build, by hotkey, right-click and button. The same inputs on the match host worked. Only Terran workers and a Command Center were tested, and no modified client.
@@ -78,9 +78,9 @@ Both flag bits are needed: with Bit 10 alone, SC2 froze about 2 s into the match
 
 Removed 2026-12-25 in Phase 4a of the plan: replay snapshots of the running match, played in SC2 some seconds behind. The code is in git at `273f1ce`; an older version with two SC2 windows and a browser caster HUD is at `16033cb`. Finished matches are still saved to `replays/`.
 
-## 4. How the native Observer works
+## 4. How an SC2 observes natively
 
-SC2's API refuses a third agent, but the LAN lobby underneath has 14 observer slots. The game is created for two players; the third SC2 joins like a player, and its helper marks it as an observer before the join is sent.
+SC2's API refuses a third agent, but the LAN lobby underneath has 14 observer slots. The game is created for two players; an observing SC2 joins like a player, and its helper marks it as an observer before the join is sent. Today that is a viewer's SC2, which joins the lobby that `viewerFeed.js` imitates on its own PC. In the players' match the observer is the Virtual Observer, which needs only writes 1, 3 and 4.
 
 All addresses are in `src/sc2/helper/profiles.json`. Order matters, and each old value is checked first.
 
@@ -108,18 +108,17 @@ All addresses are in `src/sc2/helper/profiles.json`. Order matters, and each old
 - The helper stays resident and repeats writes 5-7 if the engine undoes them.
 
 ### Network layout
-The three SC2s form a mesh: Guest -> Host, Observer -> Host and **Observer -> Guest**, all TCP plus UDP.
+The three members form a mesh over TCP: Guest -> Host, Observer -> Host and **Guest -> Observer**. UDP carries only discovery.
 
 | Role | UDP `gamePort` | TCP `basePort` |
 |---|---|---|
 | SC2 match host | 5678 | 5679 |
 | Guest | 5680 | 5681 |
-| Observer | 5682 | 5683 |
+| Virtual Observer | not used | 5683 (with a Caster: `LeadObs` 5683, `Observer` 5685) |
 
-- Each PC's tunnels impersonate the other two SC2s on `127.0.0.1` with the same port numbers, so no packet needs rewriting.
-- The SC2 host announces its lobby only to the Guest's port. `LobbyAnnouncer` copies that packet to the Observer until it answers.
-- The Observer and the other player exchange addresses through the lobby host, then connect directly.
-- If all three run on one PC, `LocalMeshRelay` copies the announcement on separate local ports.
+- Each player's tunnel impersonates the other player's SC2 on `127.0.0.1` with the same port numbers, so no packet needs rewriting.
+- The Virtual Observer runs on the lobby host's PC. If the Guest is on another PC, its link to the observer is one more link in the players' tunnel (`extraTcp`), one per observer.
+- If both players are on one PC there is no tunnel, so `LocalPlayerRelay` passes their traffic through local ports of its own.
 
 ## 5. Engine findings
 
@@ -144,7 +143,7 @@ From localhost captures; relevant to the planned wire-side virtual observer.
 - **UDP discovery:** Host `0x01` -> joiner `0x02` -> Host `0x04`. The last one holds Host's TCP port (offset 42, big-endian in the PR 3 captures), host name, map path and game description.
 - **TCP handshake:** joiner `0x00` -> Host `0x01` -> joiner `0x07` (join) -> Host `0x09` (lobby, slots, seed) -> initial state blobs in both directions -> about 16 `0x0b` turn frames per second.
 - **Role on the wire:** one byte differs in the join frame of an observer: `0x00` -> `0x04`, 8th from the end. Only one name length was captured. Setting it in the tunnel was not tested.
-- **Join ports:** joiners encode their port in the `0x07` frame as `port >> 7, port & 0x7f`. The Observer dials the port the Guest names there.
+- **Join ports:** joiners encode their port in the `0x07` frame as `port >> 7, port & 0x7f`. The Guest dials the port the Observer names there.
 - **`0x09` nonce echo** (offset 26, u32 LE): `(guestNonce & ~7) | hostToken`. `guestNonce` is at offset 30 of the joiner's `0x00`; `hostToken` is the low 3 bits of byte 10 of Host's `0x01`. Held in 8 of 8 captures.
 - **`0x0b` field** (offset 10): `(value16 << 3) | senderToken`. Both sides carry the same `value16` for a sequence number (751 of 751 frames). **How it is derived is unknown**, and is the main suspect for the failed raw replay.
 - **Ready message:** a 19-byte `0x0B` frame ending `00 00 2S 01 00`, S = slot, about 125 ms after the join. Most likely meaning, not proven.
