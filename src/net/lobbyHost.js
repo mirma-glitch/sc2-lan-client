@@ -10,7 +10,8 @@ const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { describeHelperFailure } = require('../sc2/guestInputUnlock');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
-const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay } = require('./nativeMesh');
+const { meshPortSets, edgePorts, portConfigFor, LobbyAnnouncer, LocalMeshRelay, LocalPlayerRelay } = require('./nativeMesh');
+const { VirtualObserver, LobbyWatcher } = require('./virtualObserver');
 const {
   DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator,
 } = require('../sc2/turnInterval');
@@ -21,6 +22,10 @@ const NO_DELAY = { medianMs: 0, p90Ms: 0 };
 // (measured). So closing late makes the players' freeze longer, and closing early turns a short
 // network gap into a full one.
 const EDGE_SILENCE_MS = 5000;
+// After the match, the other player still needs the Virtual Observer's turns until their SC2 is
+// done: under a second if we left properly, about 14 s if our SC2 crashed. A new launch cuts it short.
+const LINGER_MS = 20000;
+const NO_FEED_YET = 'the live view for spectators is not finished in this version';
 // The Worker deletes an uploaded file after 15 min. Counted from the start of the upload, so a
 // peer that gets the URL at the last moment still has about 3 min to download.
 const RELAY_URL_REUSE_MS = 12 * 60 * 1000;
@@ -133,8 +138,11 @@ class LobbyHost extends EventEmitter {
     this._relayLiveReplayUrlCache = new Map(); // seq -> { promise, expiresAt }
     this.turn = null; // TurnCoordinator of the current launch
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
-    this.native = null; // the native Observer of the current launch, see _prepareNativeObserver()
-    this._nativeFallbackReason = null; // same, for a launch with a native Observer
+    this.virtual = null; // the Virtual Observer of the current launch, see _prepareVirtualObserver()
+    this._lingerTimer = null;
+    this._lingering = null; // the one of the last match, until the other player is done
+    this.native = null; // always null since the Virtual Observer; its code goes in plan Phase 4b
+    this._nativeFallbackReason = null; // set when a launch with an Observer failed; same lifetime
   }
 
   setPassword(rawPassword) {
@@ -1235,12 +1243,10 @@ class LobbyHost extends EventEmitter {
   }
 
   /**
-   * The spectator who can watch this match natively, and why the others cannot. One is the limit:
-   * a second port set would collide with the tunnels' UDP ports.
-   * @returns {{ candidate: object|null, reasons: Map<string, string> }}  reasons by peerId
+   * Why this match cannot have a Virtual Observer, or null, and the same for each spectator by
+   * peerId. One observer serves any number of viewers, so they do not compete for a place.
    */
-  _pickNativeObserver() {
-    const reasons = new Map();
+  _checkLiveViewing() {
     const humans = this.slots.filter((s) => s.type === 'human' && s.peerId);
     const player = humans.find((s) => s.peerId !== 'host');
     const playerPeer = this.peers.get(player?.peerId);
@@ -1256,19 +1262,16 @@ class LobbyHost extends EventEmitter {
       blocker = `the memory helper is not available on ${matchHost?.name}'s PC`;
     }
 
-    let candidate = null;
+    const reasons = new Map();
     for (const spec of this.spectators) {
       const peer = this.peers.get(spec.peerId);
       let reason = blocker;
       if (!reason && !peer) reason = 'the lobby host cannot observe their own lobby';
       else if (!reason && peer.nativeObserver !== NATIVE_OBSERVER_PROTOCOL) reason = 'older app version';
       else if (!reason && spec.helperState !== 'ok') reason = 'the memory helper is not available on their PC';
-      else if (!reason && isSamePc(peer.ws) !== isSamePc(playerPeer.ws)) reason = 'one PC runs two of the three games';
-      else if (!reason && candidate) reason = 'only one native observer per match';
       if (reason) reasons.set(spec.peerId, reason);
-      else candidate = { spec, peer, samePc: isSamePc(peer.ws) };
     }
-    return { candidate, reasons };
+    return { needed: this.spectators.some((s) => !reasons.has(s.peerId)), reasons };
   }
 
   _setView(spec, mode, reason = null) {
@@ -1280,7 +1283,7 @@ class LobbyHost extends EventEmitter {
     return this.spectators.filter((s) => !s.isHost && !['native', 'checking', 'closed'].includes(s.view?.mode));
   }
 
-  _createTurnCoordinator(humanSlots, remotePlayers, { launchId, native, swapSc2Host }) {
+  _createTurnCoordinator(humanSlots, remotePlayers, { launchId, virtual, swapSc2Host }) {
     const [peerId, peer] = remotePlayers[0] || [];
     if (humanSlots.length !== 2 || !peer) return new TurnCoordinator({ launchId });
 
@@ -1296,10 +1299,9 @@ class LobbyHost extends EventEmitter {
       peerId,
       reason,
       negotiable: !samePc && !reason,
-      observerId: native?.peerId || null,
+      virtualObserver: Boolean(virtual),
       gateSide: swapSc2Host ? 'peer' : 'host',
       send: (m) => peer.ws.send(m),
-      sendObserver: (m) => native.peer.ws.send(m),
       onChange: () => this._broadcastState(),
       onAbort: ({ reason: why, fallback, observer }) => {
         if (fallback && observer) this._nativeFallbackReason = why;
@@ -1311,24 +1313,21 @@ class LobbyHost extends EventEmitter {
 
   /**
    * Call after prepareLaunch() and before any SC2 starts. Sets launchPayload.turnMs, and
-   * launchPayload.native if a native Observer was admitted. Rejects if the launch was
+   * launchPayload.native if the match has a Virtual Observer. Rejects if the launch was
    * cancelled meanwhile.
    */
   async negotiateTurnInterval(launchPayload, { localCheck }) {
-    const { turn, native } = this;
+    const { turn, virtual } = this;
     const measure = async (peerId) => {
       if (isSamePc(this.peers.get(peerId).ws)) return NO_DELAY;
       return summarizeRtt((await this.tunnels.get(peerId)?.measureRtt()) || []);
     };
     launchPayload.turnMs = await turn.negotiate({
       measureLocal: () => measure(turn.peerId),
-      measureObserver: async () => {
-        await native.relayReady;
-        return measure(turn.observerId);
-      },
+      prepareObserver: () => virtual.ready,
       localCheck,
     });
-    if (native) this._settleNativeObserver(launchPayload);
+    if (virtual) this._settleVirtualObserver(launchPayload);
 
     const rtt = turn.rttMs === null ? 'RTT unknown' : `RTT ${turn.rttMs} ms`;
     if (isScaledTurn(turn.turnMs)) {
@@ -1339,7 +1338,97 @@ class LobbyHost extends EventEmitter {
     return launchPayload.turnMs;
   }
 
+  // --- Virtual Observer: a third lobby member without an SC2 (see src/net/virtualObserver.js) ---
+
+  /** Opens its ports. It always runs on this PC, also when the other player creates the game. */
+  _prepareVirtualObserver({ portConfig, swapSc2Host, samePc }) {
+    const myRole = swapSc2Host ? 'guest' : 'host';
+    const playerRole = swapSc2Host ? 'host' : 'guest';
+    const sets = meshPortSets(portConfig);
+    const listenPort = sets.observer.basePort;
+    const observer = new VirtualObserver({ hostPort: sets.host.basePort, listenPort });
+    const watcher = new LobbyWatcher((offer) => observer.join(offer));
+    const relay = samePc
+      ? new LocalPlayerRelay(portConfig, {
+        onHostUdp: (msg) => watcher.hostUdp(msg),
+        onGuestTcp: (connId, chunk) => watcher.guestTcp(connId, chunk),
+      })
+      : null;
+    const configFor = (role) => (relay ? relay.portConfigFor(role) : portConfigFor(portConfig, role));
+    const virtual = {
+      observer, watcher, relay,
+      myNative: { role: myRole, portConfig: configFor(myRole) },
+      forPlayer: {
+        role: playerRole,
+        portConfig: configFor(playerRole),
+        samePc,
+        // The Match Guest dials the observer; from another PC that takes a second link in the tunnel.
+        extraTcp: !samePc && playerRole === 'guest' ? { bind: listenPort } : null,
+      },
+      tunnelOptions: {
+        extraTcp: myRole === 'host' ? { target: listenPort } : null,
+        onHostUdp: (msg) => watcher.hostUdp(msg),
+        // Guest to Host is inbound if the Match Host is here
+        onTcpData: (connId, chunk, inbound) => { if (inbound === (myRole === 'host')) watcher.guestTcp(connId, chunk); },
+      },
+      ready: Promise.all([observer.listen(), relay?.start()]),
+    };
+    virtual.ready.catch(() => {}); // negotiateTurnInterval() reports it
+    observer.on('started', () => {
+      if (this.virtual === virtual) this.turn?.report('observer', { ok: true, turnMs: this.turn.turnMs });
+    });
+    observer.on('failed', (err) => {
+      if (this.virtual === virtual) this._virtualObserverFailed(err.message);
+    });
+    observer.on('warning', (err) => console.warn(`[SC2 LAN Client] Virtual Observer: ${err.message}`));
+    return virtual;
+  }
+
+  _settleVirtualObserver(launchPayload) {
+    const { turn, virtual } = this;
+    if (turn.observer) {
+      launchPayload.native = virtual.myNative;
+    } else {
+      this._stopVirtualObserver();
+      this._addSystemChat(`This match has no Virtual Observer: ${turn.observerReason}.`);
+      for (const spec of this.spectators) this._setView(spec, 'replay', turn.observerReason);
+    }
+    this._announceReplayViewers();
+    this._broadcastState();
+  }
+
+  /** The players cannot load without it, so the launch stops. The next one here goes without. */
+  _virtualObserverFailed(reason) {
+    this.turn?.abort(`The Virtual Observer could not join: ${reason}`, { fallback: true });
+  }
+
+  _stopVirtualObserver(virtual = this.virtual) {
+    virtual?.watcher.stop();
+    virtual?.observer.stop();
+    virtual?.relay?.stop();
+    if (virtual === this.virtual) this.virtual = null;
+  }
+
+  /**
+   * Keeps the observer and the players' connection for a moment after a match, because the other
+   * player's SC2 stops without the observer's turns. False: nothing needs that.
+   */
+  _lingerAfterMatch() {
+    if (this._lingering) return true;
+    const { virtual } = this;
+    if (!virtual?.observer.started || virtual.observer.stopped) return false;
+    this.virtual = null;
+    this._lingering = virtual;
+    const done = () => { if (this._lingering === virtual) this.stopTunnels(); };
+    this._lingerTimer = setTimeout(done, LINGER_MS);
+    this._lingerTimer.unref();
+    virtual.observer.once('closed', done);
+    return true;
+  }
+
   // --- Native Observer: a third SC2 in the match (see src/net/nativeMesh.js) ---
+  // Not used any more: the Virtual Observer replaced it. To be removed in Phase 4b of
+  // docs/VIRTUAL_OBSERVER_PLAN.md, which comes only after Phase 3 has passed.
 
   /** Opens this PC's side of the Observer's connections and describes the other two sides. */
   _prepareNativeObserver({ spec, peer, samePc }, { launchId, portConfig, swapSc2Host, playerPeerId, wanUdpBase }) {
@@ -1500,8 +1589,8 @@ class LobbyHost extends EventEmitter {
     const humanPlayerSlots = this.slots.filter((s) => s.type === 'human');
 
     // SC2's API caps CreateGame at 2 agents ("Only 1v1 is supported when using multiple agents").
-    // So the game is always created for the two players; a native Observer takes one of the
-    // lobby's own observer slots (src/sc2/helper/observer_attach.py), the others get replays.
+    // So the game is always created for the two players; the Virtual Observer takes one
+    // of the lobby's own observer slots.
     const basePort = this.baseGamePort || 5677;
     const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
 
@@ -1546,14 +1635,17 @@ class LobbyHost extends EventEmitter {
     const sc2HostSlot = this.slots.find((s) => s.peerId === assignment.sc2MatchHostPeerId);
 
     const launchId = crypto.randomBytes(6).toString('hex');
-    const wanUdpBase = basePort + 8; // 5685: the players' tunnel, then the Observer's two
-    const { candidate, reasons } = this._pickNativeObserver();
-    for (const spec of this.spectators) this._setView(spec, spec === candidate?.spec ? 'checking' : 'replay', reasons.get(spec.peerId));
-    this.native = candidate && this._prepareNativeObserver(candidate, {
-      launchId, portConfig, swapSc2Host, wanUdpBase, playerPeerId: guestPlayerPeers[0][0],
-    });
-    if (!candidate) this._announceReplayViewers();
-    this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, native: this.native, swapSc2Host });
+    const wanUdpBase = basePort + 8; // 5685
+    const { needed, reasons } = this._checkLiveViewing();
+    for (const spec of this.spectators) this._setView(spec, 'replay', reasons.get(spec.peerId) || NO_FEED_YET);
+    this.virtual = needed
+      ? this._prepareVirtualObserver({
+        portConfig, swapSc2Host, samePc: isSamePc(guestPlayerPeers[0][1].ws),
+      })
+      : null;
+    if (!needed) this._announceReplayViewers();
+    const { virtual } = this;
+    this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, virtual, swapSc2Host });
 
     const launchPayload = {
       type: 'launch_prepare',
@@ -1612,7 +1704,9 @@ class LobbyHost extends EventEmitter {
           relayMode: isRelay,
           sendControl: (m) => peer.ws.send(m),
           sendBinary: isRelay ? null : (buf) => peer.ws.send(buf),
-          onLocalUdp: (msg) => this.native?.announcer?.handle(msg),
+          extraTcp: virtual?.tunnelOptions.extraTcp,
+          onTcpData: virtual?.tunnelOptions.onTcpData,
+          [lobbyHostSc2Role === 'host' ? 'onLocalUdp' : 'onRemoteUdp']: virtual?.tunnelOptions.onHostUdp,
           onStats: (stats) => {
             if (stats.mode === 'direct_udp_fec' && !announcedDirect) {
               announcedDirect = true;
@@ -1633,23 +1727,9 @@ class LobbyHost extends EventEmitter {
         wanUdpPort,
         useTunnel: !samePc,
         relayMode: isRelay,
-        ...(this.native ? { native: this.native.forPlayer } : {}),
+        ...(virtual ? { native: virtual.forPlayer } : {}),
       });
     });
-
-    if (this.native) {
-      this.native.launchMsg = {
-        ...launchPayload,
-        sc2Role: 'observer',
-        swapSc2Host: false,
-        clientIndex: 0,
-        wanUdpPort: wanUdpBase + 1,
-        useTunnel: !this.native.samePc,
-        relayMode: true,
-        native: this.native.forObserver,
-      };
-      this.native.peer.ws.send(this.native.launchMsg);
-    }
 
     return launchPayload;
   }
@@ -1687,6 +1767,10 @@ class LobbyHost extends EventEmitter {
   }
 
   stopTunnels() {
+    clearTimeout(this._lingerTimer);
+    if (this._lingering) this._stopVirtualObserver(this._lingering);
+    this._lingering = null;
+    this._stopVirtualObserver();
     for (const tunnel of this.tunnels.values()) {
       try { tunnel.stop(); } catch { /* ignore */ }
     }
@@ -1698,12 +1782,13 @@ class LobbyHost extends EventEmitter {
   }
 
   resetToWaiting(reason) {
+    const launched = !this.turn || this.turn.phase === 'verified'; // else every PC stops at once
     this.turn?.cancel(reason || 'Launch stopped');
     if (this.turn?.phase !== 'aborted') this.turn = null; // keep showing why a launch was aborted
     this.status = 'waiting';
     this.dropNativeObserver(reason || 'Match ended');
     for (const spec of this.spectators) spec.view = null;
-    this.stopTunnels();
+    if (!launched || !this._lingerAfterMatch()) this.stopTunnels();
     if (!this.liveReplay?.matchEnded) {
       this.liveReplay = null;
       this._liveReplaySeq = 0;
@@ -1806,10 +1891,8 @@ class LobbyHost extends EventEmitter {
   /** Before a launch, shows which view each spectator would get. */
   _spectatorsWithView() {
     if (this.status !== 'waiting' || !this.spectators.length) return this.spectators;
-    const { reasons } = this._pickNativeObserver();
-    return this.spectators.map((s) => ({
-      ...s, view: { mode: reasons.has(s.peerId) ? 'replay' : 'native', reason: reasons.get(s.peerId) || null },
-    }));
+    const { reasons } = this._checkLiveViewing();
+    return this.spectators.map((s) => ({ ...s, view: { mode: 'replay', reason: reasons.get(s.peerId) || NO_FEED_YET } }));
   }
 
   _broadcastState() {

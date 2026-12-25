@@ -1530,7 +1530,7 @@ class LocalAppDaemon {
   async _guestReportRtt({ launchId, native }) {
     const measure = async (tunnel) => summarizeRtt((await tunnel?.measureRtt()) || []);
     const [rtt, meshRtt] = await Promise.all([measure(this.guestTunnel), measure(this.meshTunnel)]);
-    const samePc = native && !native.mesh ? { medianMs: 0, p90Ms: 0 } : null;
+    const samePc = native?.samePc ? { medianMs: 0, p90Ms: 0 } : null;
     this._sendTurn('turn_rtt', launchId, { rtt: rtt || samePc, ...(native ? { meshRtt: meshRtt || samePc } : {}) });
   }
 
@@ -1697,6 +1697,7 @@ class LocalAppDaemon {
         ? { ports: launchMsg.native.ports, lanCandidates: true, silenceMs: launchMsg.native.silenceMs, onSilent: () => this._guestObserverLostHost() }
         : {}),
       onLocalUdp: (msg) => this._announcer?.handle(msg),
+      extraTcp: launchMsg.native?.extraTcp, // our SC2's link to the lobby host's Virtual Observer
       sendControl: (m) => {
         if (this.guestWs && this.guestWs.readyState === 1) {
           this.guestWs.send(JSON.stringify(m));

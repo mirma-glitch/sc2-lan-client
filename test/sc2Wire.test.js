@@ -313,3 +313,17 @@ test('damaged camera events are refused', () => {
   }
   assert.equal(wire.decodeCamera(F.turnPause.subarray(15)), null);
 });
+
+test('offer: session value and TCP port are read and the port can be replaced', () => {
+  const offer = Buffer.alloc(100, 0xff);
+  offer[0] = 0x04;
+  wire.putBits(offer, wire.at(20, 4), 32, 0x89abcdef);
+  offer.writeUInt16BE(5679, 42);
+  assert.deepEqual(wire.parseOffer(offer), { session: 0x89abcdef, port: 5679 });
+  const moved = wire.withOfferPort(offer, 40001);
+  assert.deepEqual(wire.parseOffer(moved), { session: 0x89abcdef, port: 40001 });
+  assert.equal(offer.readUInt16BE(42), 5679, 'the original is not modified');
+  assert.equal(wire.parseOffer(offer.subarray(0, 43)), null);
+  assert.equal(wire.parseOffer(Buffer.alloc(100, 1)), null);
+  assert.throws(() => wire.withOfferPort(Buffer.alloc(4), 1), RangeError);
+});

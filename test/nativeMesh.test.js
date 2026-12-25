@@ -132,6 +132,61 @@ test('three PCs: every one confirms the same value, or all three stop once', asy
   }
 });
 
+/** Two PCs plus the lobby host's own Virtual Observer. */
+function virtualPair({ negotiable = true, players = rtt(150), gateSide = 'host', answer = {}, ...extra } = {}) {
+  const sent = [];
+  const aborts = [];
+  const c = new TurnCoordinator({
+    launchId: 'L', peerId: 'p', virtualObserver: true, negotiable, gateSide, rttWaitMs: 40, acceptWaitMs: 40, peerVerifyWaitMs: 40,
+    send: (m) => {
+      sent.push(m);
+      if (m.type === 'turn_propose' && answer) setImmediate(() => c.handlePeer({ type: 'turn_accept', launchId: 'L', turnMs: m.turnMs, ok: true, ...answer }));
+    },
+    onAbort: (a) => aborts.push(a), ...extra,
+  });
+  if (players) c.handlePeer({ type: 'turn_rtt', launchId: 'L', rtt: players });
+  const negotiate = (opts) => c.negotiate({ measureLocal: async () => players, localCheck: async () => ({ ok: true }), ...opts });
+  return { c, sent, aborts, negotiate };
+}
+
+test('Virtual Observer: the players alone pick the turn length, and it must have started too', async () => {
+  for (const [ping, turnMs] of [[20, 62], [150, 100], [250, 150]]) {
+    const k = virtualPair({ players: rtt(ping) });
+    assert.equal(await k.negotiate(), turnMs);
+    assert.equal(k.c.observer, true);
+    assert.deepEqual(k.sent.map((m) => [m.type, m.nativeObserver]), [['turn_propose', true], ['turn_commit', true]]);
+    k.c.report('host', { ok: true, turnMs });
+    if (turnMs !== 62) k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: true, turnMs });
+    assert.equal(k.c.view().phase, 'agreed', 'the match state is not out yet');
+    k.c.handlePeer({ type: 'turn_result', launchId: 'L', ok: true, turnMs }, 'observer');
+    assert.equal(k.c.view().phase, 'agreed', 'no peer can speak for it');
+    k.c.report('observer', { ok: true, turnMs });
+    assert.equal(k.c.view().phase, 'verified');
+  }
+  const unknown = virtualPair({ players: null });
+  assert.equal(await unknown.negotiate(), 62);
+  assert.equal(unknown.c.observer, true, 'an unknown RTT is no reason against it');
+
+  for (const [opts, negotiation, why] of [
+    [{}, { prepareObserver: async () => { throw new Error('port taken'); } }, /port taken/],
+    [{ players: rtt(20) }, { localCheck: async () => ({ ok: false, reason: 'no helper' }) }, /lobby host: no helper/],
+    [{ players: rtt(20), answer: { ok: false, reason: 'blocked' } }, {}, /other player: blocked/],
+    [{ players: rtt(20), answer: null }, {}, /did not answer/],
+  ]) {
+    const k = virtualPair(opts);
+    await k.negotiate(negotiation);
+    assert.equal(k.c.observer, false);
+    assert.match(k.c.observerReason, why);
+    assert.equal(k.sent.at(-1).nativeObserver, false);
+  }
+  // The observer never reports: both PCs stop once.
+  const k = virtualPair({ players: rtt(20) });
+  await k.negotiate();
+  k.c.report('host', { ok: true, turnMs: 62 });
+  await tick(70);
+  assert.deepEqual(k.aborts.map((a) => [a.fallback, a.observer]), [[true, true]]);
+});
+
 test('the helper starters pass the turn length and check the final status', async () => {
   const run = (start, res) => {
     let call;
@@ -292,7 +347,7 @@ function wsFor(port, hello) {
     ws.addEventListener('message', (e) => { if (typeof e.data === 'string') got.push(JSON.parse(e.data)); });
     ws.addEventListener('error', reject, { once: true });
     ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ type: 'hello', hasMap: true, guestHelperStatus: { helperState: 'ok' }, turnScaling: 1, nativeObserver: 1, ...hello }));
+      ws.send(JSON.stringify({ type: 'hello', hasMap: true, guestHelperStatus: { helperState: 'ok' }, turnScaling: 1, nativeObserver: 2, ...hello }));
       resolve({ ws, got, send: (m) => ws.send(JSON.stringify(m)), last: (type) => got.filter((m) => m.type === type).at(-1) });
     }, { once: true });
   });
@@ -320,105 +375,152 @@ async function lobby(t, { lobbyPort, base, player = {}, observer = {} }) {
   return { host, p, o };
 }
 
-/** The peers' part of the agreement. */
-async function admit({ host, p, o }) {
+/** The player's part of the agreement; the spectator has none. */
+async function admit({ host, p }) {
   const payload = host.prepareLaunch();
-  await until(() => p.last('launch_prepare')?.launchId === payload.launchId && o.last('launch_prepare')?.launchId === payload.launchId, 'prepare');
   const { launchId } = payload;
+  await until(() => p.last('launch_prepare')?.launchId === launchId, 'prepare');
   const done = host.negotiateTurnInterval(payload, { localCheck: async () => ({ ok: true }) });
-  for (const x of [p, o]) x.send({ type: 'turn_rtt', launchId, rtt: rtt(0), meshRtt: rtt(0) });
-  await until(() => p.last('turn_propose')?.launchId === launchId && o.last('turn_propose')?.launchId === launchId, 'propose');
-  for (const x of [p, o]) x.send({ type: 'turn_accept', launchId, turnMs: 62, ok: true });
+  p.send({ type: 'turn_rtt', launchId, rtt: rtt(0) });
+  await until(() => p.last('turn_propose')?.launchId === launchId, 'propose');
+  p.send({ type: 'turn_accept', launchId, turnMs: 62, ok: true });
   assert.equal(await done, 62);
   return payload;
 }
 
 const view = (host) => host.spectators[0].view;
+const canListen = (port) => new Promise((resolve) => {
+  const s = net.createServer();
+  s.once('error', () => resolve(false));
+  s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
+});
+const readyAgain = async ({ host, p }) => {
+  p.send({ type: 'set_ready', ready: true });
+  await until(() => host.getLaunchReadiness().canLaunch, 'ready again');
+};
 
-test('LobbyHost: launch, leave and match end with a native Observer', async (t) => {
+test('LobbyHost: a launch with a spectator has a Virtual Observer, and the match end releases it', async (t) => {
   const l = await lobby(t, { lobbyPort: 7890, base: 6400 });
   const { host, p, o } = l;
-  assert.deepEqual(host.getState().spectators[0].view, { mode: 'native', reason: null }, 'shown before the launch');
-
+  const voPort = 6400 + 6;
+  const relayTcp = 6400 + 13;
   const payload = await admit(l);
+  const first = host.virtual.observer;
   assert.equal(payload.native.role, 'host');
-  assert.equal(view(host).mode, 'native');
-  assert.equal(host.replayViewers().length, 0, 'no snapshots needed');
-  assert.equal(o.last('launch_prepare').sc2Role, 'observer');
-  assert.equal(o.last('launch_prepare').native.portConfig.clientPorts.length, 1);
-  assert.equal(p.last('launch_prepare').native.role, 'guest');
-  assert.equal(o.last('launch_join'), undefined, 'not before the lobby is held');
+  assert.equal(host.turn.observer, true);
+  const forPlayer = p.last('launch_prepare').native;
+  assert.deepEqual([forPlayer.role, forPlayer.samePc, forPlayer.extraTcp], ['guest', true, null]);
+  assert.equal(forPlayer.portConfig.serverPorts.basePort, relayTcp, 'the Guest goes through the relay');
+  await until(() => p.last('turn_commit'), 'commit');
+  assert.deepEqual([p.last('turn_propose').nativeObserver, p.last('turn_commit').nativeObserver], [true, true]);
+  assert.deepEqual([await canListen(voPort), await canListen(relayTcp)], [false, false]);
+  assert.equal(o.last('launch_prepare') || o.last('turn_commit'), undefined, 'the spectator is not part of the launch');
+
+  // Until viewers get their feed (Phase 3) they watch the replay, and are told why.
+  assert.equal(view(host).mode, 'replay');
+  assert.match(view(host).reason, /not finished in this version/);
   host.signalJoinGame(payload);
-  await until(() => o.last('launch_join') && p.last('launch_join'), 'join');
-  assert.equal(o.last('observer_match_started'), undefined);
+  await until(() => o.last('observer_match_started') && p.last('launch_join'), 'start');
 
-  const { launchId } = payload;
+  // Verified needs the start gate and the observer.
   host.turn.report('host', { ok: true, turnMs: 62 });
-  o.send({ type: 'turn_result', launchId, ok: true, turnMs: 62 });
-  await until(() => host.turn.done, 'verified');
+  assert.equal(host.turn.view().phase, 'agreed');
+  first.started = true;
+  first.emit('started');
+  assert.equal(host.turn.view().phase, 'verified');
 
-  // Only the pair may exchange addresses, and only for this launch.
-  p.send({ type: 'mesh_signal', launchId: 'old', m: { type: 'tunnel_stun', ip: '1.2.3.4', port: 5 } });
-  p.send({ type: 'mesh_signal', launchId, m: { type: 'tunnel_udp', data: 'x' } });
-  p.send({ type: 'mesh_signal', launchId, m: { type: 'tunnel_stun', ip: '1.2.3.4', port: 6 } });
-  await until(() => o.last('mesh_signal'), 'signal');
-  const signals = o.got.filter((m) => m.type === 'mesh_signal');
-  assert.deepEqual(signals.map((m) => m.m.port), [6]);
-  assert.equal(signals[0].from, host.slots[1].peerId);
+  // The spectator leaves: nothing changes for the match.
+  o.ws.close();
+  await until(() => host.spectators.length === 0, 'spectator gone');
+  assert.equal(host.virtual.observer, first);
+  assert.equal(first.stopped, false);
 
-  // Closed by the user: the match goes on, nobody needs a replay.
-  p.send({ type: 'native_left', launchId: 'old', failed: true });
-  o.send({ type: 'native_left', launchId, failed: false, reason: 'The observer closed SC2' });
-  await until(() => p.last('native_stop'), 'stop');
-  assert.equal(view(host).mode, 'closed');
-  assert.equal(host.replayViewers().length, 0);
-  assert.equal(host.status, 'in_game');
-  host.resetToWaiting('done');
-  assert.equal(host.native, null);
-
-  // Failed view: switches to the replay. Match end: the Observer is told to close.
-  p.send({ type: 'set_ready', ready: true });
-  await until(() => host.getLaunchReadiness().canLaunch, 'ready again');
-  let next = await admit(l);
-  host.signalJoinGame(next);
-  host.turn.report('host', { ok: true, turnMs: 62 });
-  o.send({ type: 'turn_result', launchId: next.launchId, ok: true, turnMs: 62 });
-  await until(() => host.turn.done, 'verified');
-  o.send({ type: 'native_left', launchId: next.launchId, failed: true, reason: 'view failed' });
-  await until(() => o.last('observer_match_started'), 'replay instead');
-  assert.deepEqual([view(host).mode, host.replayViewers().length], ['replay', 1]);
-  host.resetToWaiting('done');
-
-  p.send({ type: 'set_ready', ready: true });
-  await until(() => host.getLaunchReadiness().canLaunch, 'ready again');
-  next = await admit(l);
-  host.signalJoinGame(next);
+  // The other player may still need its turns, so it stays until both SC2s are gone.
   host.resetToWaiting('Match finished');
-  await until(() => o.last('native_stop')?.launchId === next.launchId, 'native_stop at the end');
+  assert.deepEqual([host.virtual, first.stopped], [null, false]);
+  host.resetToWaiting('again');
+  assert.equal(first.stopped, false);
+  first.emit('closed');
+  assert.deepEqual([first.stopped, host._lingering], [true, null]);
+  await tick();
+  assert.deepEqual([await canListen(voPort), await canListen(relayTcp)], [true, true]);
 
-  // Disconnected before everyone confirmed: the launch stops, and is not tried natively again
-  // only if it was a failure.
-  p.send({ type: 'set_ready', ready: true });
-  await until(() => host.getLaunchReadiness().canLaunch, 'ready again');
-  next = await admit(l);
-  const aborted = new Promise((r) => { host.once('turn_abort', r); });
-  o.send({ type: 'turn_result', launchId: next.launchId, ok: false, error: 'role_missed' });
-  assert.match((await aborted).reason, /role_missed/);
-  await until(() => p.last('launch_abort')?.launchId === next.launchId, 'abort to the player');
-  assert.match(host.getState().spectators[0].view?.reason || host._pickNativeObserver().reasons.values().next().value, /role_missed/);
+  // Without spectators, the launch is as before.
+  await readyAgain(l);
+  const plain = host.prepareLaunch();
+  assert.deepEqual([host.virtual, plain.negotiateTurn, plain.native], [null, false, undefined]);
+  await until(() => p.last('launch_prepare').launchId === plain.launchId, 'prepare');
+  assert.equal(p.last('launch_prepare').native, undefined);
 });
 
-test('LobbyHost: who falls back to the delayed replay, and why', async (t) => {
+test('LobbyHost: a new launch, an abort and closing the lobby release the observer at once', async (t) => {
+  const l = await lobby(t, { lobbyPort: 7891, base: 6420 });
+  const { host, p } = l;
+  await admit(l);
+  let { observer } = host.virtual;
+  host.resetToWaiting('stopped before the start');
+  assert.equal(observer.stopped, true, 'an unconfirmed launch does not linger');
+  await until(() => p.last('launch_abort'), 'the other PC stops too');
+
+  await readyAgain(l);
+  await admit(l);
+  ({ observer } = host.virtual);
+  observer.started = true;
+  observer.emit('started');
+  host.turn.report('host', { ok: true, turnMs: 62 });
+  host.resetToWaiting('Match finished');
+  assert.equal(observer.stopped, false);
+  await readyAgain(l);
+  const next = await admit(l); // needs the same ports
+  assert.equal(observer.stopped, true);
+  assert.equal(next.native?.role, 'host');
+
+  // The observer cannot join: every PC stops, and the next launch goes without one.
+  const aborted = new Promise((r) => { host.once('turn_abort', r); });
+  host.virtual.observer._fail('no lobby');
+  assert.match((await aborted).reason, /Virtual Observer could not join: no lobby/);
+  await until(() => p.last('launch_abort')?.launchId === next.launchId, 'abort to the player');
+  host.resetToWaiting('stopped');
+  await readyAgain(l);
+  const plain = host.prepareLaunch();
+  assert.deepEqual([host.virtual, plain.negotiateTurn], [null, false]);
+  assert.match(view(host).reason, /earlier launch in this lobby failed.*no lobby/);
+
+  host._nativeFallbackReason = null;
+  host.resetToWaiting('stopped');
+  await readyAgain(l);
+  await admit(l);
+  ({ observer } = host.virtual);
+  host.close();
+  assert.equal(observer.stopped, true);
+});
+
+test('LobbyHost: a taken observer port means no observer, not a failed launch', async (t) => {
+  const l = await lobby(t, { lobbyPort: 7892, base: 6440 });
+  const busy = net.createServer();
+  await new Promise((r) => { busy.listen(6446, '127.0.0.1', r); });
+  t.after(() => busy.close());
+  const { host, p } = l;
+  const payload = host.prepareLaunch();
+  p.send({ type: 'turn_rtt', launchId: payload.launchId, rtt: rtt(0) });
+  assert.equal(await host.negotiateTurnInterval(payload, { localCheck: async () => ({ ok: true }) }), 62);
+  assert.deepEqual([host.virtual, payload.native], [null, undefined]);
+  await until(() => p.last('turn_commit'), 'commit');
+  assert.equal(p.last('turn_commit').nativeObserver, false);
+  assert.match(view(host).reason, /EADDRINUSE/);
+});
+
+test('LobbyHost: who prevents the Virtual Observer, and why', async (t) => {
   let n = 0;
   for (const [opts, why] of [
-    [{ player: { nativeObserver: undefined } }, /older app version/],
+    [{ player: { nativeObserver: 1 } }, /P uses an older app version/],
     [{ observer: { nativeObserver: undefined } }, /older app version/],
     [{ observer: { guestHelperStatus: { helperState: 'blocked_sac' } } }, /helper is not available on their PC/],
   ]) {
-    const { host, p, o } = await lobby(t, { lobbyPort: 7900 + n, base: 6440 + 20 * n, ...opts });
+    const { host, p, o } = await lobby(t, { lobbyPort: 7900 + n, base: 6460 + 20 * n, ...opts });
     n += 1;
     const payload = host.prepareLaunch();
-    assert.equal(host.native, null);
+    assert.equal(host.virtual, null);
     assert.equal(payload.negotiateTurn, false, 'the 1v1 launch is as before');
     assert.match(view(host).reason, why);
     host.signalJoinGame(payload);
@@ -427,12 +529,53 @@ test('LobbyHost: who falls back to the delayed replay, and why', async (t) => {
     assert.equal(p.last('launch_prepare').native, undefined);
     assert.equal(host.replayViewers().length, 1);
   }
-  const { host } = await lobby(t, { lobbyPort: 7910, base: 6500 });
+  const { host } = await lobby(t, { lobbyPort: 7910, base: 6520 });
   host.spectators.push({ ...host.spectators[0], peerId: 'second' });
   host.peers.set('second', host.peers.get(host.spectators[0].peerId));
-  assert.match(host._pickNativeObserver().reasons.get('second'), /only one/);
-  host.peers.get(host.spectators[0].peerId).ws = { remoteAddress: '192.168.0.9' };
-  assert.match(host._pickNativeObserver().reasons.get(host.spectators[0].peerId), /two of the three/);
+  assert.deepEqual([host._checkLiveViewing().needed, host._checkLiveViewing().reasons.size], [true, 0], 'any number of viewers');
+  host.peers.get(host.spectators[0].peerId).nativeObserver = 1;
+  host.peers.set('second', { ...host.peers.get('second'), nativeObserver: 2 });
+  assert.equal(host._checkLiveViewing().needed, true, 'one who can watch is enough');
+});
+
+test('LobbyHost: players on two PCs, with either one as Match Host', async (t) => {
+  for (const [swap, base] of [[false, 6540], [true, 6580]]) {
+    const { host, p } = await lobby(t, { lobbyPort: 7911 + Number(swap), base });
+    const peer = host.peers.get(host.slots[1].peerId);
+    const { ws } = peer;
+    peer.ws = { remoteAddress: '192.168.0.9', send: (m) => ws.send(m) };
+    if (swap) {
+      const real = host.computeSc2MatchHost.bind(host);
+      host.computeSc2MatchHost = () => ({ ...real(), sc2MatchHostPeerId: host.slots[1].peerId, sc2MatchGuestPeerId: 'host' });
+    }
+    host.prepareLaunch();
+    await until(() => p.last('launch_prepare'), 'prepare');
+    const { native } = p.last('launch_prepare');
+    const tunnel = host.tunnels.get(host.slots[1].peerId);
+    const { virtual } = host;
+    assert.equal(virtual.relay, null);
+    assert.deepEqual([native.role, native.samePc, native.extraTcp], swap ? ['host', false, null] : ['guest', false, { bind: base + 6 }]);
+    assert.deepEqual(tunnel.extraTcp, swap ? {} : { target: base + 6 });
+    assert.equal(virtual.observer.hostPort, base + 2, 'this PC\'s SC2, or the tunnel to the other one');
+
+    // The offer comes from the Match Host's side only, and so does the direction of the join request.
+    const joined = [];
+    virtual.observer.join = (offer) => joined.push(offer);
+    const offer = Buffer.alloc(60, 0);
+    offer[0] = 4;
+    const wrong = swap ? tunnel.onLocalUdp : tunnel.onRemoteUdp;
+    const right = swap ? tunnel.onRemoteUdp : tunnel.onLocalUdp;
+    const { frames } = require('./fixtures/wire/frames.json');
+    const request = Buffer.from(frames.hello + frames.join31, 'hex');
+    wrong(offer);
+    tunnel.onTcpData('g1', request, !swap);
+    await tick(350);
+    assert.equal(joined.length, 0);
+    right(offer);
+    await until(() => joined.length, 'join');
+    host.resetToWaiting('done');
+    assert.equal(virtual.observer.stopped, true);
+  }
 });
 
 test('peer PC: answers, commits and closes the native view', async () => {

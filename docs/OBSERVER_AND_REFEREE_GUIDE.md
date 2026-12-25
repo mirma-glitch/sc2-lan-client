@@ -4,6 +4,8 @@ How spectators watch a match today, what was measured, and the engine findings b
 
 > **Test status:** everything measured here ran on one PC, partly with simulated ping. The native Observer passed with Smart App Control on and off. A match on three real PCs is still open.
 
+> **In transition (PR 4):** the lobby no longer starts the native Observer of section 2. A [Virtual Observer](VIRTUAL_OBSERVER_PLAN.md) takes the lobby's observer slot instead. Until its viewer side (Phase 3) is built, every spectator gets the delayed replay.
+
 ## 1. Roles
 
 Up to 6 spectators can join a lobby. They take no player slot and need no Ready, but launch waits until they have the map and any observer mod.

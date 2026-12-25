@@ -1,5 +1,7 @@
 'use strict';
 
+const crypto = require('crypto');
+
 /**
  * Codec for SC2's own LAN frames over TCP (build Base98745). Pure: no sockets, files or timers.
  * Layouts and evidence: docs/VIRTUAL_OBSERVER_PLAN.md section 3.
@@ -44,6 +46,28 @@ const FOLLOWING_OPS = new Set([...SHORT_OPS, OP.MEMBER_JOINED, OP.TURN, OP.LOAD,
 const HELLO_TEMPLATE = Buffer.from('0000000000000000000000000a660201051001003037010030370100000001000000000000', 'hex');
 const JOIN_HEAD = Buffer.from('07000100020008d228c40700000009d228c45786d6050144fe0000010000000000000000000000002c330000000004', 'hex');
 const JOIN_TAIL = Buffer.from('00a091a70d000000000400000000000002', 'hex');
+
+// --- UDP offer (04) -----------------------------------------------------------------------------
+
+const UDP_OFFER = 0x04;
+const OFFER_PORT_AT = 42;
+
+/** Host's answer to a joiner's UDP query: the session value for the hello, and Host's TCP port. */
+function parseOffer(b) {
+  if (b.length < OFFER_PORT_AT + 2 || b[0] !== UDP_OFFER) return null;
+  return { session: bitsAt(b, at(20, 4), 32), port: b.readUInt16BE(OFFER_PORT_AT) };
+}
+
+/** Copy of an offer that names another TCP port. */
+function withOfferPort(offer, port) {
+  if (!parseOffer(offer)) throw new RangeError('not an offer');
+  const b = Buffer.from(offer);
+  b.writeUInt16BE(port, OFFER_PORT_AT);
+  return b;
+}
+
+/** SC2 picks a random sender ID per session. */
+const randomId = () => crypto.randomBytes(4).readUInt32BE(0);
 
 // --- Bits ---------------------------------------------------------------------------------------
 
@@ -428,7 +452,8 @@ class FrameSplitter {
 
 module.exports = {
   OP, ROLE, LEAVE_REASON, MAX_PENDING,
-  at, bitsAt, putBits,
+  at, bitsAt, putBits, randomId,
+  parseOffer, withOfferPort,
   opcode, seqOf, ackOf, senderOf, next, newer, unwrap,
   buildShort,
   turnHeader, parseTurn, buildTurn, eventKind, sharedEnding,

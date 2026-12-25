@@ -28,6 +28,7 @@ const RUDP_FAST_RETX_OUT_OF_ORDER = 2; // Fast retransmit after 2 higher SACKed 
 const BIN_TCP_DATA = 0x01; // Binary WS frame prefix for zero-Base64 TCP tunnel chunks
 const MAX_UDP_BUNDLE_BYTES = 1200; // Safe under PPPoE/VPN MTU (avoids IP fragmentation)
 const MAX_CANDIDATES = 8;
+const EXTRA_CONN = 'x'; // connection IDs of the extraTcp link; the main link's start with h or g
 const REDUNDANCY_DEPTH = 3; // Bundle current packet + up to 2 previous packets (instant loss recovery!)
 
 function encodeBinaryTcpFrame(clientIndex, connId, chunk) {
@@ -76,7 +77,9 @@ class SC2Tunnel {
     silenceMs = 0, // report a path that was up and then carried nothing for this long
     onSilent = () => {},
     onLocalUdp = () => {}, // every UDP packet from the local SC2
-    onRemoteUdp = () => {}, // the remote SC2 has sent UDP
+    onRemoteUdp = () => {}, // every UDP packet from the remote SC2
+    onTcpData = () => {}, // (connId, chunk, inbound) for every piece of TCP data
+    extraTcp = null, // second TCP link: { bind } listens here, { target } is where the peer's end leads
   }) {
     this.role = role;
     this.sc2Role = sc2Role || role;
@@ -95,6 +98,8 @@ class SC2Tunnel {
     this.onSilent = onSilent;
     this.onLocalUdp = onLocalUdp;
     this.onRemoteUdp = onRemoteUdp;
+    this.onTcpData = onTcpData;
+    this.extraTcp = extraTcp || {};
     this.lastHeardAt = 0;
     this.failed = false;
 
@@ -153,6 +158,7 @@ class SC2Tunnel {
     this._burst = null; // running measureRtt(): (seq) => void
 
     this.tcpServer = null;
+    this.extraTcpServer = null;
     this.tcpSockets = new Map();
     this.nextConnId = 1;
     this.closed = false;
@@ -187,15 +193,23 @@ class SC2Tunnel {
     });
 
     // 3. Bind local TCP proxy server (SC2 control channel)
-    this.tcpServer = net.createServer((sock) => {
+    this.tcpServer = await this._listenTcp(this.bindTcpPort, this.role[0]);
+    if (this.extraTcp.bind) {
+      try {
+        this.extraTcpServer = await this._listenTcp(this.extraTcp.bind, `${EXTRA_CONN}${this.role[0]}`);
+      } catch (err) { // the players' own link works without it
+        console.warn(`[SC2 LAN Client] TCP port ${this.extraTcp.bind} for live observing is not available: ${err.message}`);
+      }
+    }
+  }
+
+  async _listenTcp(port, idPrefix) {
+    const server = net.createServer((sock) => {
       if (this.closed) {
         sock.destroy();
         return;
       }
-      const connId = `${this.role[0]}${this.nextConnId++}`;
-      sock.setNoDelay(true);
-      this.tcpSockets.set(connId, sock);
-
+      const connId = `${idPrefix}${this.nextConnId++}`;
       if (this.relayMode) {
         this._sendRudpControl(RUDP_OP_OPEN, connId, Buffer.alloc(0));
       } else {
@@ -205,34 +219,42 @@ class SC2Tunnel {
           connId,
         });
       }
-
-      sock.on('data', (chunk) => {
-        if (this.closed) return;
-        this._sendTcpChunk(connId, chunk);
-      });
-
-      const onEnd = () => {
-        if (this.tcpSockets.delete(connId)) {
-          if (this.relayMode) {
-            this._sendRudpControl(RUDP_OP_CLOSE, connId, Buffer.alloc(0));
-          } else {
-            this.sendControl({
-              type: 'tunnel_tcp_close',
-              clientIndex: this.clientIndex,
-              connId,
-            });
-          }
-        }
-      };
-      sock.on('close', onEnd);
-      sock.on('error', onEnd);
+      this._attachTcpConn(connId, sock);
     });
-
-    this.tcpServer.on('error', () => {});
     await new Promise((resolve, reject) => {
-      this.tcpServer.once('error', reject);
-      this.tcpServer.listen(this.bindTcpPort, '127.0.0.1', () => resolve());
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => resolve());
     });
+    server.on('error', () => {});
+    if (this.closed) server.close(); // stopped while the port was being opened
+    return server;
+  }
+
+  _attachTcpConn(connId, sock) {
+    sock.setNoDelay(true);
+    this.tcpSockets.set(connId, sock);
+    sock.on('data', (chunk) => {
+      if (this.closed) return;
+      this.onTcpData(connId, chunk, false);
+      this._sendTcpChunk(connId, chunk);
+    });
+    const onEnd = () => {
+      if (this.tcpSockets.delete(connId)) this._sendTcpClose(connId);
+    };
+    sock.on('close', onEnd);
+    sock.on('error', onEnd);
+  }
+
+  _sendTcpClose(connId) {
+    if (this.relayMode) {
+      this._sendRudpControl(RUDP_OP_CLOSE, connId, Buffer.alloc(0));
+    } else {
+      this.sendControl({
+        type: 'tunnel_tcp_close',
+        clientIndex: this.clientIndex,
+        connId,
+      });
+    }
   }
 
   /** Delivers a UDP packet to the remote SC2 as if the local SC2 had sent it. */
@@ -547,8 +569,8 @@ class SC2Tunnel {
     if (fresh.length > 1) {
       fresh.sort((a, b) => a.seq - b.seq);
     }
-    if (fresh.length) this.onRemoteUdp();
     for (const item of fresh) {
+      this.onRemoteUdp(item.payload);
       this.totalUdpReceived++;
       try {
         this.localUdp.send(item.payload, 0, item.payload.length, this.targetUdpPort, '127.0.0.1');
@@ -829,36 +851,19 @@ class SC2Tunnel {
     if (this.closed) return;
     const sock = this.tcpSockets.get(connId);
     if (sock && !sock.destroyed) {
+      this.onTcpData(connId, dataBuf, true);
       sock.write(dataBuf);
     }
   }
 
   _openLocalTcpConn(connId) {
     if (this.closed || !connId) return;
-    const sock = net.createConnection({ host: '127.0.0.1', port: this.targetTcpPort });
-    sock.setNoDelay(true);
-    this.tcpSockets.set(connId, sock);
-
-    sock.on('data', (chunk) => {
-      if (this.closed) return;
-      this._sendTcpChunk(connId, chunk);
-    });
-
-    const onEnd = () => {
-      if (this.tcpSockets.delete(connId)) {
-        if (this.relayMode) {
-          this._sendRudpControl(RUDP_OP_CLOSE, connId, Buffer.alloc(0));
-        } else {
-          this.sendControl({
-            type: 'tunnel_tcp_close',
-            clientIndex: this.clientIndex,
-            connId,
-          });
-        }
-      }
-    };
-    sock.on('close', onEnd);
-    sock.on('error', onEnd);
+    const port = connId.startsWith(EXTRA_CONN) ? this.extraTcp.target : this.targetTcpPort;
+    if (!port) {
+      this._sendTcpClose(connId);
+      return;
+    }
+    this._attachTcpConn(connId, net.createConnection({ host: '127.0.0.1', port }));
   }
 
   _closeLocalTcpConn(connId) {
@@ -901,7 +906,7 @@ class SC2Tunnel {
 
     if (msg.type === 'tunnel_udp' && msg.data && this.localUdp) {
       const buf = Buffer.from(msg.data, 'base64');
-      this.onRemoteUdp();
+      this.onRemoteUdp(buf);
       try {
         this.localUdp.send(buf, 0, buf.length, this.targetUdpPort, '127.0.0.1');
       } catch { /* ignore */ }
@@ -948,6 +953,10 @@ class SC2Tunnel {
     if (this.tcpServer) {
       try { this.tcpServer.close(); } catch { /* ignore */ }
       this.tcpServer = null;
+    }
+    if (this.extraTcpServer) {
+      try { this.extraTcpServer.close(); } catch { /* ignore */ }
+      this.extraTcpServer = null;
     }
     if (this.localUdp) {
       try { this.localUdp.close(); } catch { /* ignore */ }

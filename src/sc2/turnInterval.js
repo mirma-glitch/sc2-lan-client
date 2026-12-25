@@ -16,7 +16,7 @@ const TURN_TIERS = [
 ];
 const VERIFIED_RTT_LIMIT_MS = 275; // tested at 250 ms with +/-25 ms jitter
 const TURN_PROTOCOL = 1;
-const NATIVE_OBSERVER_PROTOCOL = 1;
+const NATIVE_OBSERVER_PROTOCOL = 2; // 2: the lobby host's Virtual Observer; 1 was a third SC2 in the match
 
 const HELPER_TIMEOUT_MS = 200000; // backstop; the helpers give up by themselves after 190 s at most
 const ARM_TIMEOUT_MS = 15000;
@@ -24,6 +24,7 @@ const RTT_WAIT_MS = 11000; // tunnel punch (6 s) + ping burst (4 s) + delivery
 const ACCEPT_WAIT_MS = 5000;
 const PEER_VERIFY_WAIT_MS = 15000;
 const OBSERVER_VERIFY_WAIT_MS = 60000; // the start gate and the Observer report at different times
+const VIRTUAL_OBSERVER_VERIFY_WAIT_MS = 75000; // it reports once the map has loaded, and gives up by itself after 60 s
 
 function isScaledTurn(turnMs) {
   return TURN_TIERS.some((t) => t.turnMs === turnMs && t.turnMs !== DEFAULT_TURN_MS);
@@ -156,7 +157,8 @@ function startObserverAttach(opts) {
  * doubt after it starts stops the match on every PC.
  *
  * The players' connection alone picks the turn length. An Observer is admitted only if both of
- * their connections fit it.
+ * their connections fit it. A Virtual Observer has no connection of its own to check: it only
+ * needs the start gate, and reports as side 'observer' from the lobby host's own process.
  *
  * Peer messages: turn_rtt, turn_accept, turn_result. Sent: turn_propose, turn_commit, launch_abort.
  */
@@ -167,6 +169,7 @@ class TurnCoordinator {
     negotiable = false,
     reason = null,
     observerId = null, // candidate for native observing
+    virtualObserver = false, // the lobby host runs a Virtual Observer; excludes observerId
     gateSide = 'host', // who runs the SC2 Match Host: 'host' or 'peer'
     send = () => {},
     sendObserver = () => {},
@@ -174,14 +177,14 @@ class TurnCoordinator {
     onAbort = () => {},
     rttWaitMs = RTT_WAIT_MS,
     acceptWaitMs = ACCEPT_WAIT_MS,
-    peerVerifyWaitMs = observerId ? OBSERVER_VERIFY_WAIT_MS : PEER_VERIFY_WAIT_MS,
+    peerVerifyWaitMs = (virtualObserver && VIRTUAL_OBSERVER_VERIFY_WAIT_MS) || (observerId ? OBSERVER_VERIFY_WAIT_MS : PEER_VERIFY_WAIT_MS),
   }) {
     Object.assign(this, {
-      launchId, peerId, negotiable, reason, observerId, gateSide, onChange, onAbort, rttWaitMs, acceptWaitMs, peerVerifyWaitMs,
+      launchId, peerId, negotiable, reason, observerId, virtualObserver, gateSide, onChange, onAbort, rttWaitMs, acceptWaitMs, peerVerifyWaitMs,
     });
     this._sendTo = { peer: send, observer: sendObserver };
     this._sides = observerId ? ['peer', 'observer'] : ['peer'];
-    this.active = Boolean(negotiable || observerId); // peers must wait for turn_commit
+    this.active = Boolean(negotiable || observerId || virtualObserver); // peers must wait for turn_commit
     this.observer = false; // admitted
     this.observerReason = null; // why not
     this.phase = this.active ? 'measuring' : 'default';
@@ -207,17 +210,19 @@ class TurnCoordinator {
   }
 
   /** Resolves with the turn length every SC2 must use. Rejects only if the launch was cancelled. */
-  async negotiate({ measureLocal, localCheck, measureObserver = async () => null }) {
+  async negotiate({ measureLocal, localCheck, measureObserver = async () => null, prepareObserver = async () => {} }) {
     if (!this.active) return DEFAULT_TURN_MS;
     const quiet = (fn) => Promise.resolve().then(fn).catch(() => null);
-    const [local, peer, localObserver, observer] = await Promise.all([
+    const [local, peer, localObserver, observer, observerError] = await Promise.all([
       quiet(measureLocal),
       this._wait('peer', 'turn_rtt', this.rttWaitMs),
       this.observerId ? quiet(measureObserver) : null,
       this.observerId ? this._wait('observer', 'turn_rtt', this.rttWaitMs) : null,
+      this.virtualObserver ? Promise.resolve().then(prepareObserver).then(() => null, (err) => err) : null,
     ]);
     this._assertActive();
-    this.observer = Boolean(this.observerId);
+    this.observer = Boolean(this.observerId || this.virtualObserver);
+    if (observerError) this._refuseObserver(observerError.message);
 
     const rtt = combineRtt(local, peer?.rtt);
     this.rttMs = rtt ? rtt.medianMs : null;
@@ -227,7 +232,7 @@ class TurnCoordinator {
     else if (this.negotiable) reason = 'RTT could not be measured';
 
     const checkObserver = () => {
-      if (!this.observer) return;
+      if (!this.observer || !this.observerId) return;
       const edges = [combineRtt(localObserver, observer?.rtt), combineRtt(peer?.meshRtt, observer?.meshRtt)];
       if (!rtt) this._refuseObserver('the connection between the players could not be measured');
       else if (edges.includes(null)) this._refuseObserver('no direct connection to both players');
@@ -263,7 +268,7 @@ class TurnCoordinator {
       if (!r) return 'did not answer';
       return r.ok === true && r.turnMs === turnMs ? null : String(r.reason || 'refused').slice(0, 120);
     };
-    const observerWhy = this.observer && refusal(observerReply);
+    const observerWhy = this.observer && this.observerId && refusal(observerReply);
     if (observerWhy) this._refuseObserver(`their PC: ${observerWhy}`);
     const why = refusal(reply);
     if (why === 'did not answer') {
@@ -293,7 +298,7 @@ class TurnCoordinator {
     this.phase = this.done ? 'default' : 'agreed';
     this.send('turn_commit', {
       turnMs,
-      ...(this.observerId ? { nativeObserver: this.observer, observerReason: this.observerReason } : {}),
+      ...(this.observerId || this.virtualObserver ? { nativeObserver: this.observer, observerReason: this.observerReason } : {}),
     });
     if (!this.observer) this._sides = ['peer']; // the Observer PC has nothing more to do here
     this.onChange();

@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0 and 1 done: the codec `src/net/sc2Wire.js` exists, nothing uses it yet.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-2 done: a match with spectators has a Virtual Observer, but viewers get no live view before Phase 3.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -339,13 +339,25 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 - New `test/fixtures/wire/`: short frame sets cut from the captures (test names and loopback addresses only). `probes/` is git-ignored, so copy what is needed.
 - New `test/sc2Wire.test.js`: every fixture parses and rebuilds byte for byte; random chunk splits; wrap at 16384 and 65536; every name length from 1 to 32, above all 7, 8 and 9; `09` with and without the optional byte and with a turn glued on; `12` with all four fields; unknown opcode refused. Add it to the list in `package.json`.
 
-### Phase 2: Virtual Observer
+### Phase 2: Virtual Observer: DONE (2026-12-25)
 - New `src/net/virtualObserver.js`: section 3.6, plus the match history. A closed or silent player link never makes it send a `12` (section 4); a test must prove it. Name, slot and ready payload are parameters, so Phase 3B can run two. Test it against a fake Host and Guest in plain Node, with blobs of different prefixes and lengths, either player arriving first, `100d` in different turns, and a `12` that names the other player.
 - `sc2Tunnel.js`: option `extraTcp { bind, target }` for the second link, with its own connection-ID prefix (IDs today start with `h` or `g`), and a hook that copies the `04` offer.
 - `lobbyHost.js`: start the VO in `prepareLaunch()` when there are spectators; replace `_pickNativeObserver()`'s one-viewer rules. `launchPayload.native` still gives the Match Host `{ role: 'host', portConfig }`, so the unchanged gate runs.
 - `turnInterval.js`: the Observer no longer takes part in the RTT check. Only the players do.
 - Raise `NATIVE_OBSERVER_PROTOCOL` to 2 for players and viewers. A lobby with an older player launches without spectators.
+
+**As built, where it differs from the list above:**
+- **Offer and join order:** the `04` is copied from passing UDP in every case (`onLocalUdp` / `onRemoteUdp`), so no `02` query is sent. The VO dials 300 ms after the Guest's `07` has passed (`LobbyWatcher`). The hello is not enough: over a real link the VO's `07` could overtake the Guest's and take slot 1.
+- **Both players on one PC:** no tunnel to watch, so `LocalPlayerRelay` (`nativeMesh.js`) passes their UDP and the Guest's TCP through own ports, as the Phase 0 tap did.
+- **`04` and `100d`** are also taken from a player's frame that arrives after its turn was answered, and then go into the next turn. `100d` is counted per player instead of being reset by a `12`, because the winner's new `100d` can arrive before the leaver's `12`.
+- **Unreadable bytes from one player during a match:** that link is no longer read but still served, because closing it would freeze both players.
+- **Match end:** the VO and the players' tunnel stay up to 20 s, until both links close. A new launch, an abort or closing the lobby ends them at once.
+- **VO failure before the start:** the launch stops on both PCs with the reason. The host has to press Launch again; that launch goes without a VO.
+- The three-SC2 code in `lobbyHost.js` is no longer reached. It goes in 4b.
+
 **Exit:** a live match with 2 SC2s and the VO, no turn gap above the no-VO baseline by more than 10 ms, Observer slot cleanly released at the end.
+
+**Result: passed** (`probes/phase2/smoke.js`, localhost, 62 ms turns, about 12 s measured per run, through `LobbyHost` and the shipped start gate). Longest gap between the Guest's turns: 88.9 and 73.1 ms with the VO, 90.0 and 78.9 ms without. Host and Guest hashes equal in 302 of 302 and 309 of 309 turns. After the Guest left, the Host won and the VO closed by itself. **Not tested live:** a tunnel between two PCs, pause and crashes with this code (unit tests only), 100/150 ms turns.
 
 ### Phase 3: viewers and fan-out
 - New `src/net/viewerFeed.js`: section 3.8, one per viewer PC. The list of imitated members is a parameter (Host and Guest now, `LeadObs` later).
