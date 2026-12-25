@@ -28,6 +28,16 @@ Ready to play? Go to the [Quick start](#quick-start).
 
 **What's done** (built and tested on one PC; matches between real PCs are Phase 5)
 
+- [x] **Helper app foundation.**
+  - [x] A desktop launcher that opens the app in its own window and finds your StarCraft II by itself.
+  - [x] Host or join a lobby, pick a map, choose races and click Ready.
+  - [x] Lobbies on your own network (LAN) show up by themselves. Global lobbies work over the internet without port forwarding.
+  - [x] Normal mouse control for the Guest, and full game speed at high ping.
+- [x] **Phases 1–3: watching matches live (Virtual Observer).**
+  - [x] **Phase 1:** the app learned to read and write SC2's own multiplayer messages.
+  - [x] **Phase 2:** a Virtual Observer, a small stand-in inside the app, joins the match in place of the spectators, so the players never have to wait for them.
+  - [x] **Phase 3:** up to 6 spectators watch in their own StarCraft II. They can join late, crash or leave without slowing down or desyncing the players.
+  - [x] **Phase 3B:** spectators can follow the Caster's camera.
 - [x] **Phases 4a–4f: better connections.**
   - [x] Tries IPv4 and IPv6 at the same time and uses whichever connects first.
   - [x] Gets through home routers more often, without port forwarding.
@@ -36,6 +46,7 @@ Ready to play? Go to the [Quick start](#quick-start).
   - [x] One-click **Copy Debug Bundle** for bug reports.
 - [x] **Safety and privacy.** The backup relay has limits against abuse: 200 credentials a day for everyone together, 10 an hour per public IP address, and only for lobbies with people on at least 2 different IP addresses. Real public IP addresses were removed from the test files.
 - [x] **Auto-leave on close.** Closing the app window or its console leaves or unlists a waiting lobby, so old lobbies don't linger in the list.
+- [x] **Own-lobby guard.** You can no longer join your own lobby by mistake, which used to close it.
 
 **What's left**
 

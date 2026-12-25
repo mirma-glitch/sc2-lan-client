@@ -15,6 +15,10 @@ The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data
 
 ### 3. PR 4: clean-up
 The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
+- [x] **Phase 1:** SC2 wire codec and test fixtures (`30919fd`).
+- [x] **Phase 2:** Virtual Observer in matches with spectators (`0f1f0a9`).
+- [x] **Phase 3:** live view for up to 6 spectators (`4d972e9`).
+- [x] **Phase 3B:** viewers can follow the Caster's camera (`ae0aa7e`).
 - [ ] **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
 - [x] **Phase 4 (4a–4f):** built. The account-wide limits for TURN credentials (200 a day, 10 an hour per public IP, two members on different IPs) are live on `sc2-lan-relay` (`9b8971f`, Worker version `bcdc9a96-0e99-4ded-abdd-aa342c0fc86c`).
 
