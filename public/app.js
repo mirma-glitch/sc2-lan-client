@@ -1279,7 +1279,8 @@ document.getElementById('btn-quit-app').addEventListener('click', async () => {
   }
 });
 
-// The browser words the question itself. Leaving anyway keeps the server, the lobby and the match running.
+// The browser words the question itself. Closing the app window anyway leaves the lobby and stops the server,
+// after a running match. A normal browser tab is not watched: closing it changes nothing.
 window.addEventListener('beforeunload', (e) => {
   if (!state.quitting && !state.serverStopped && quitWarning()) e.preventDefault();
 });
