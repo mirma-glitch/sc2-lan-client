@@ -26,6 +26,17 @@ Ready to play? Go to the [Quick start](#quick-start).
 
 `[█████████░] ~90%` of the core networking and match features (rough estimate: they are built, but the current version still needs testing between real PCs). The UI redesign and Discord login come after Phase 5 and are not counted here.
 
+**What's done** (built and tested on one PC; matches between real PCs are Phase 5)
+
+- [x] **Phases 4a–4f: better connections.**
+  - [x] Tries IPv4 and IPv6 at the same time and uses whichever connects first.
+  - [x] Gets through home routers more often, without port forwarding.
+  - [x] Switches to a backup relay (TURN) by itself if a Global match cannot connect directly.
+  - [x] A badge shows how you are connected.
+  - [x] One-click **Copy Debug Bundle** for bug reports.
+- [x] **Safety and privacy.** The backup relay has limits against abuse: 200 credentials a day for everyone together, 10 an hour per public IP address, and only for lobbies with people on at least 2 different IP addresses. Real public IP addresses were removed from the test files.
+- [x] **Auto-leave on close.** Closing the app window or its console leaves or unlists a waiting lobby, so old lobbies don't linger in the list.
+
 **What's left**
 
 - [ ] **Phase 5: matches on real PCs.** Two players over the internet, then with a spectator, including a full-length game.
