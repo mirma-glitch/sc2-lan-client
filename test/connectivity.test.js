@@ -231,6 +231,17 @@ test('the guest gets no credentials: the host tries', async (t) => {
   await p.exchange();
 });
 
+test('daily_limit is not asked again and stays the logged reason; other refusals are retried', async (t) => {
+  const refused = (reason) => ({ username: null, error: `the relay refused (${reason})`, reason });
+  const p = await pair(t, { blocked: { host: ['v4'], guest: ['v4'] }, credentials: { guest: refused('daily_limit'), host: refused('rate_limited') } });
+  const asked = (role) => p.asked.filter((r) => r === role).length;
+  // The guest asks first, so its retry would come before the host's.
+  await until(() => asked('host') === 2, 'the host asks again', 8000);
+  assert.equal(asked('guest'), 1);
+  const warnings = p.warn.mock.calls.map((c) => c.arguments[0]);
+  assert.equal(warnings.filter((w) => /No TURN relay: .*daily_limit/.test(w)).length, 1);
+});
+
 test('a direct path that opens later replaces the relay, and not the other way round', async (t) => {
   const p = await pair(t, { blocked: { host: ['v4'], guest: ['v4'] } });
   await p.connected();
@@ -325,6 +336,9 @@ for (const kind of ['host', 'guest']) {
     assert.equal(sent.list.length, 2);
     receive({ type: 'turn_unavailable', to: me, reason: 'rate_limited' });
     assert.match((await renewed).error, /rate_limited/);
+    const atCap = link.getTurnCredentials();
+    receive({ type: 'turn_unavailable', to: me, reason: 'daily_limit' });
+    assert.deepEqual(await atCap, { error: 'the relay refused (daily_limit)', reason: 'daily_limit' });
   });
 }
 

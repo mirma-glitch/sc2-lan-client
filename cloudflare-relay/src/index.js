@@ -20,6 +20,7 @@ const TURN_ROOM_WINDOW_MS = 60 * 60 * 1000;
 const TURN_MAX_PER_ROOM = 10;
 // For the whole account, kept by the one LobbyDirectoryDO
 const TURN_MAX_PER_DAY = 200; // from 00:00 UTC
+const TURN_DAILY_REFUSAL_MS = 60 * 1000; // how long a room repeats daily_limit without asking again
 const TURN_IP_WINDOW_MS = 60 * 60 * 1000;
 const TURN_MAX_PER_IP = 10;
 // Only Durable Objects can call this: the Worker's fetch() routes no such path.
@@ -488,6 +489,7 @@ export class RelayRoomDO {
     // TURN requests of the last hour, as { peer, at }. Hibernation clears memory, so every socket's
     // attachment carries a copy (at most 10 short entries), which costs no storage rows.
     this._turnMints = [];
+    this._dailyRefusedAt = null;
     for (const ws of this.ctx.getWebSockets()) {
       const mints = this._getSocketMeta(ws)?.mints;
       if (Array.isArray(mints) && mints.length > this._turnMints.length) this._turnMints = mints;
@@ -519,19 +521,36 @@ export class RelayRoomDO {
     return Boolean(TURN_KEY_ID && TURN_KEY_API_TOKEN);
   }
 
-  /** Counts the request against both limits, or returns false if one is used up. */
+  /** Counts the request against both limits and returns its entry, or null if one is used up. */
   _takeTurnMint(peerId, now = Date.now()) {
     this._turnMints = this._turnMints.filter((m) => now - m.at < TURN_ROOM_WINDOW_MS);
-    if (this._turnMints.length >= TURN_MAX_PER_ROOM) return false;
+    if (this._turnMints.length >= TURN_MAX_PER_ROOM) return null;
     const byPeer = this._turnMints.filter((m) => m.peer === peerId && now - m.at < TURN_PEER_WINDOW_MS);
-    if (byPeer.length >= TURN_MAX_PER_PEER) return false;
+    if (byPeer.length >= TURN_MAX_PER_PEER) return null;
 
-    this._turnMints.push({ peer: peerId, at: now });
+    const mint = { peer: peerId, at: now };
+    this._turnMints.push(mint);
+    this._saveTurnMints();
+    return mint;
+  }
+
+  _returnTurnMint(mint) {
+    this._turnMints = this._turnMints.filter((m) => m !== mint);
+    this._saveTurnMints();
+  }
+
+  _saveTurnMints() {
     for (const ws of this.ctx.getWebSockets()) {
       const meta = this._getSocketMeta(ws);
       if (meta) ws.serializeAttachment({ ...meta, mints: this._turnMints });
     }
-    return true;
+  }
+
+  /** Whether the directory said daily_limit a moment ago, on the same UTC day. */
+  _dailyLimitKnown(now = Date.now()) {
+    const at = this._dailyRefusedAt;
+    const utcDay = (ms) => Math.floor(ms / 86_400_000);
+    return at !== null && now - at < TURN_DAILY_REFUSAL_MS && utcDay(now) === utcDay(at);
   }
 
   /**
@@ -569,9 +588,17 @@ export class RelayRoomDO {
     if (!this._turnConfigured()) return unavailable('disabled');
     if (!this.ctx.getWebSockets('role:host').length) return unavailable('no_host');
     if (!meta.ip || !this._hasDistinctMembers()) return unavailable('not_enough_peers');
-    // Counted before the call, so that parallel and failed requests use up the limit too.
-    if (!this._takeTurnMint(meta.peerId)) return unavailable('rate_limited');
+    if (this._dailyLimitKnown()) return unavailable('daily_limit');
+    // Counted before the call, so that parallel and failed requests use up the limit too. Only
+    // daily_limit gives the request back: nobody should still be rate_limited after 00:00 UTC for it.
+    const mint = this._takeTurnMint(meta.peerId);
+    if (!mint) return unavailable('rate_limited');
+    const askedAt = Date.now();
     const refusal = await this._authorizeTurnMint(meta.ip);
+    if (refusal === 'daily_limit') {
+      this._returnTurnMint(mint);
+      this._dailyRefusedAt = askedAt; // not the time of the answer, which may be past midnight
+    }
     if (refusal) return unavailable(refusal);
 
     let iceServers;

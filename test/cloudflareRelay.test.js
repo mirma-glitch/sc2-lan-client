@@ -619,6 +619,41 @@ test('TURN: mint 201 of a day is refused, for every room, until 00:00 UTC', asyn
   });
 });
 
+test('TURN: daily_limit costs neither peer nor room budget, and does not flood the directory', async (t) => {
+  const midnight = Date.UTC(2026, 11, 26);
+  t.mock.timers.enable({ apis: ['Date'], now: midnight - 5 * 60 * 1000 });
+  await withRoom(TURN_ENV, async (r) => {
+    const host = await r.join('role=host');
+    const peer = await r.join('role=peer&peerId=g_1');
+    const reasons = async (ws, n) => {
+      const seen = [];
+      for (let i = 0; i < n; i++) seen.push((await r.askTurn(ws)).reason ?? 'granted');
+      return seen;
+    };
+    assert.deepEqual(await reasons(host, 1), ['granted']);
+    for (let i = 0; i < 199; i++) await r.directory.mint(`198.51.100.${i + 1}`);
+
+    r.directory.calls = 0;
+    const daily = (n) => Array(n).fill('daily_limit');
+    assert.deepEqual(await reasons(peer, 12), daily(12)); // more than the peer and the room may ask
+    assert.equal(r.directory.calls, 1);
+    r.hibernate();
+    assert.deepEqual(await reasons(peer, 3), daily(3));
+    assert.equal(r.directory.calls, 2);
+    t.mock.timers.tick(60 * 1000);
+    assert.deepEqual(await reasons(peer, 3), daily(3));
+    assert.equal(r.directory.calls, 3);
+
+    t.mock.timers.setTime(midnight - 1);
+    assert.deepEqual(await reasons(host, 2), daily(2));
+    r.hibernate(); // the budget given back must be gone from the attachments too
+    assert.deepEqual(await reasons(host, 1), daily(1));
+    t.mock.timers.tick(1);
+    assert.deepEqual(await reasons(peer, 3), ['granted', 'granted', 'rate_limited']);
+    assert.deepEqual(await reasons(host, 2), ['granted', 'rate_limited'], 'the mint before the refusals still counts');
+  });
+});
+
 test('TURN: the 11th mint in an hour from one IP is refused, across rooms and restarts', async (t) => {
   const start = Date.UTC(2026, 11, 25, 12);
   t.mock.timers.enable({ apis: ['Date'], now: start });

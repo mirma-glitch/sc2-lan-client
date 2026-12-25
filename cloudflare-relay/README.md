@@ -65,4 +65,6 @@ A request is granted only if two or more members are connected to the room from 
 | Public IP, all rooms | 10 an hour | `ip_limit` |
 | Whole account | 200 a day, from 00:00 UTC | `daily_limit` |
 
+A `daily_limit` refusal does not count against the peer or room limit. The room repeats it for up to a minute, never past 00:00 UTC, before it asks the directory again.
+
 The last two are counted in `LobbyDirectoryDO`, which keeps a requester's IP for about an hour. If it does not answer, no credentials are given. These limits cap the number of credentials, not the traffic: TURN traffic above Cloudflare's free allowance is billed, so keep an eye on the dashboard.

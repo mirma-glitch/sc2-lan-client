@@ -65,7 +65,7 @@ class TurnCredentials {
     this._pending = null; // { promise, finish }
   }
 
-  /** @returns {Promise<{ iceServers: object[], username: string, credential: string, expiresAt: number }|{ error: string }>} */
+  /** @returns {Promise<{ iceServers: object[], username: string, credential: string, expiresAt: number }|{ error: string, reason?: string }>} */
   get() {
     if (this._cached && this._cached.expiresAt - Date.now() >= TURN_MIN_LEFT_MS) return Promise.resolve(this._cached);
     if (this._pending) return this._pending.promise;
@@ -88,7 +88,8 @@ class TurnCredentials {
     if (msg?.type !== 'turn_credentials' && msg?.type !== 'turn_unavailable') return false;
     if ('from' in msg || msg.to !== myId || !this._pending) return true;
     if (msg.type === 'turn_unavailable') {
-      this._pending.finish({ error: `the relay refused (${String(msg.reason).slice(0, 40)})` });
+      const reason = String(msg.reason).slice(0, 40);
+      this._pending.finish({ error: `the relay refused (${reason})`, reason });
       return true;
     }
     const isText = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;

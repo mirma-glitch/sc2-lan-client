@@ -1083,8 +1083,9 @@ class SC2Tunnel {
     if (!this.getTurn || this._turnStarting || (this.turn && !replace) || !needed()) return;
     this._turnStarting = true;
     let turn = null;
+    let credentials = null;
     try {
-      const credentials = await this.getTurn();
+      credentials = await this.getTurn();
       if (!needed()) return;
       if (!credentials?.username) throw new Error(credentials?.error || 'no credentials');
       turn = await this.openTurn({ ...credentials, udpBlocked: this.udpBlocked, signal: this._abort.signal });
@@ -1097,7 +1098,8 @@ class SC2Tunnel {
       if (this.closed) return;
       this._turnFailures += 1;
       console.warn(`[SC2 LAN Client] No TURN relay: ${err.message}`);
-      if (this._turnFailures < TURN_MAX_FAILURES) {
+      // Trying again within seconds cannot help once the day's credentials are used up.
+      if (credentials?.reason !== 'daily_limit' && this._turnFailures < TURN_MAX_FAILURES) {
         this._later(replace ? 4 * TURN_RETRY_MS : TURN_RETRY_MS, () => this._startTurn({ replace }));
       }
     } finally {
