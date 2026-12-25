@@ -25,10 +25,12 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 
 ## Quick start
 
+> **Maps are not included.** A fresh download has no `.SC2Map` files, so the Host's map list stays empty until you add some. See [Adding maps](#adding-maps). Guests and Observers can skip this.
+
 1. **Requirements**
    - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and native Observer work only on build `Base98745` (`5.0.17.98745`).
    - **Node.js 22 or later** (`node -v`).
-   - At least one `.SC2Map` in StarCraft II's `Maps\` folder. Blizzard's [map packs](https://github.com/Blizzard/s2client-proto#map-packs) are free.
+   - **Host only:** at least one `.SC2Map` file ([Adding maps](#adding-maps)).
 2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it. If you close the window during a lobby or match, the server keeps running; start the `.bat` again to get the window back.
    - The window is Edge (or Chrome) with its own profile in `data/browser-profile/`, separate from your normal browser. In a normal browser tab only **Quit App** stops the server.
    - The server log is `data/server.log`; the previous run's is `data/server.prev.log`.
@@ -40,6 +42,30 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 4. **Host:** open **Host Game**, choose a map and create the lobby.
 5. **Guest:** pick the lobby from the list, or enter the host's IP and port under Direct IP Connect.
 6. Choose races and click **Ready**. The host then clicks **Launch Match**.
+
+## Adding maps
+
+**Only the Host needs the map.** When Guests and Observers join, or the Host changes the map, the app checks for an identical copy on their PC and otherwise downloads it from the Host. The match cannot launch until everyone has it. In a lobby joined through the default relay, the map file can be at most 20 MB.
+
+### Where to put the files
+
+Put `.SC2Map` files in either folder. Subfolders are scanned too.
+
+| Folder | Notes |
+|---|---|
+| `<StarCraft II>\Maps\` | Usually `C:\Program Files (x86)\StarCraft II\Maps\`. Uses the SC2 folder chosen in **Settings**. |
+| `<this app>\maps\` | Next to `Launch-SC2-LAN.bat`. |
+
+Create the folder if it does not exist. If two files have the same name, only one is listed, and the app's `maps\` folder wins. The app keeps its own working copies in `<StarCraft II>\Maps\SC2LAN\`.
+
+The **Maps** tab lists what was found and has a **Host This Map** button. It has no import or refresh button: after adding files, press **F5** in the app window or restart the app.
+
+### Where to get maps
+
+- **Current ladder maps:** in the **StarCraft II Editor**, choose **File → Open → Battle.net**, search for the map name, then use **Save As** to save it as a `.SC2Map` in one of the folders above.
+- **Blizzard's map packs:** [s2client-proto map packs](https://github.com/Blizzard/s2client-proto#map-packs) has ladder maps from 2017 to 2019 Season 3. The zips are password protected; the password is on that page, and entering it accepts Blizzard's AI and Machine Learning License.
+
+Extract zip files first; the app does not read maps inside a zip.
 
 ## What the relay does
 
