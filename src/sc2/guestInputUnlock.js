@@ -13,6 +13,11 @@ const DEFAULT_UNLOCK_LOG_PATH = path.join(__dirname, '..', '..', 'data', 'guest-
 const WATCHDOG_INITIAL_DELAYS_MS = [1000, 3000, 10000, 30000];
 const WATCHDOG_PERIODIC_INTERVAL_MS = 10000;
 const WATCHDOG_TOTAL_DURATION_MS = 180000;
+// Another try cannot change these.
+const TERMINAL_STATUSES = new Set(['hash_mismatch', 'unsupported_build', 'unsupported_slot']);
+// Slot not set up (2) or flag copies disagree (3) can pass while SC2 starts. The same answer this
+// many times in a row (the tries at 0, 1, 3 and 10 s) will not.
+const WATCHDOG_MAX_SAME_FAILURES = 4;
 
 /**
  * Verified per-build `.data` RVA profiles for SC2_x64.exe, shared with the Python helper.
@@ -105,10 +110,18 @@ function formatUnlockResultPayload(res) {
     status: res?.status || (res?.ok ? 'unlocked' : (res?.skipped ? 'skipped' : 'failed')),
     exitCode: typeof res?.exitCode === 'number' ? res.exitCode : (res?.ok ? 0 : 1),
     slot: typeof res?.slot === 'number' ? res.slot : null,
+    keyStatus: typeof res?.keyStatus === 'string' ? res.keyStatus : null,
     bytesWritten: typeof res?.bytesWritten === 'number' ? res.bytesWritten : 0,
     error: res?.ok ? null : (res?.error || res?.reason || null),
     ts: res?.ts || Date.now(),
   };
+}
+
+/** Warning text for a failed unlock, with the detected SC2 codec slot and whether its key could be read. */
+function describeUnlockFailure(payload) {
+  const slot = payload.slot === null ? '' : ` [slot ${payload.slot}, key ${payload.keyStatus || 'not read'}]`;
+  const end = payload.final ? ' No more automatic retries this match.' : '';
+  return `Guest native input unlock failed (code ${payload.exitCode}): ${payload.error || 'unknown error'}${slot}${end}`;
 }
 
 function buildHelperArgs({ pid, baseBuild, dryRun = false }) {
@@ -292,9 +305,10 @@ async function unlockGuestNativeInput({
 /**
  * Post-JoinGame Watchdog:
  * Runs initial unlock, then ALWAYS schedules --dry-run checks at +1s, +3s, +10s, +30s,
- * and every 10s thereafter for 3 minutes. Whenever --dry-run reports `verified_locked`
- * (or unlock has not yet succeeded, e.g. code 2/3 during SC2 init), immediately runs the
- * real unlock and notifies `onResult`.
+ * and every 10s thereafter for 3 minutes. Whenever --dry-run reports `verified_locked`,
+ * immediately runs the real unlock and notifies `onResult`. While the unlock has not succeeded,
+ * a check runs only the real unlock, which makes the same checks. Failures that cannot change
+ * end the watchdog; the last result then has `final: true`.
  */
 class GuestUnlockWatchdog {
   constructor({
@@ -328,6 +342,7 @@ class GuestUnlockWatchdog {
     this.startedAt = 0;
     this.lastUnlockOk = false;
     this.lastResult = null;
+    this._sameFailures = 0;
     this._timers = new Set();
     this._inFlight = false;
   }
@@ -378,14 +393,23 @@ class GuestUnlockWatchdog {
       sc2ExePath: this.sc2ExePath,
       dryRun: false,
     });
+    return this._report(raw);
+  }
+
+  /** Records and announces a result, and stops the watchdog if another try cannot change it. */
+  _report(raw) {
     const payload = formatUnlockResultPayload(raw);
+    const previous = this.lastResult;
+    const canRepeat = !payload.ok && (payload.exitCode === 2 || payload.exitCode === 3);
+    const same = canRepeat && previous?.exitCode === payload.exitCode && previous.error === payload.error;
+    this._sameFailures = canRepeat ? (same ? this._sameFailures + 1 : 1) : 0;
+    if (TERMINAL_STATUSES.has(payload.status) || this._sameFailures >= WATCHDOG_MAX_SAME_FAILURES) {
+      payload.final = true;
+      this.stop();
+    }
     this.lastUnlockOk = payload.ok;
     this.lastResult = payload;
     this.onResult(payload, raw);
-    // Stop watchdog immediately if binary hash mismatches (no point retrying)
-    if (raw?.status === 'hash_mismatch' || raw?.status === 'unsupported_build') {
-      this.stop();
-    }
     return payload;
   }
 
@@ -393,6 +417,10 @@ class GuestUnlockWatchdog {
     if (this.stopped || !this.isAlive() || this._inFlight) return;
     this._inFlight = true;
     try {
+      if (!this.lastUnlockOk) {
+        await this._runRealUnlock();
+        return;
+      }
       const probe = await this.unlockFn({
         pid: this.pid,
         baseBuild: this.baseBuild,
@@ -401,21 +429,9 @@ class GuestUnlockWatchdog {
       });
       if (this.stopped || !this.isAlive()) return;
 
-      if (probe?.status === 'hash_mismatch' || probe?.status === 'unsupported_build') {
-        const payload = formatUnlockResultPayload(probe);
-        this.lastUnlockOk = false;
-        this.lastResult = payload;
-        this.onResult(payload, probe);
-        this.stop();
-        return;
-      }
-
-      const needsApply =
-        !this.lastUnlockOk ||
-        !probe?.ok ||
-        probe?.status === 'verified_locked';
-
-      if (needsApply) {
+      if (TERMINAL_STATUSES.has(probe?.status)) {
+        this._report(probe);
+      } else if (!probe?.ok || probe.status === 'verified_locked') {
         await this._runRealUnlock();
       }
     } finally {
@@ -501,12 +517,14 @@ module.exports = {
   WATCHDOG_INITIAL_DELAYS_MS,
   WATCHDOG_PERIODIC_INTERVAL_MS,
   WATCHDOG_TOTAL_DURATION_MS,
+  WATCHDOG_MAX_SAME_FAILURES,
   getBuildProfile,
   computeFileSha256Cached,
   clearSha256Cache,
   verifySc2BinaryHash,
   appendUnlockLog,
   formatUnlockResultPayload,
+  describeUnlockFailure,
   buildHelperArgs,
   parseSmartAppControlRegOutput,
   querySmartAppControlState,

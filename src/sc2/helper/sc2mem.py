@@ -13,7 +13,7 @@ import struct
 from ctypes import wintypes
 
 EXIT_REFUSED = 1   # bad arguments, unsupported build, not SC2_x64.exe, or no -listen
-EXIT_SLOT = 2      # runtime slot is not the expected one (often: SC2 still starting)
+EXIT_SLOT = 2      # codec slot unknown, or not set up yet (SC2 still starting)
 EXIT_INVARIANT = 3  # the two copies of a flag disagree
 EXIT_HASH = 4      # SC2_x64.exe is not the pinned build
 EXIT_WIN32 = 5     # Win32 / NT call failed

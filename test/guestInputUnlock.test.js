@@ -19,6 +19,9 @@ const {
   describeHelperFailure,
   unlockGuestNativeInput,
   GuestUnlockWatchdog,
+  describeUnlockFailure,
+  formatUnlockResultPayload,
+  WATCHDOG_MAX_SAME_FAILURES,
 } = require('../src/sc2/guestInputUnlock');
 const { PythonRuntimeError } = require('../src/sc2/pythonRuntime');
 const { LobbyHost } = require('../src/net/lobbyHost');
@@ -26,7 +29,9 @@ const { LobbyHost } = require('../src/net/lobbyHost');
 test('getBuildProfile returns verified Base98745 profile and null for unknown builds', () => {
   const p = getBuildProfile(98745);
   assert.ok(p);
-  assert.equal(p.slot, 6);
+  assert.equal(p.slot, undefined); // SC2 picks one of 16 slots per Windows installation; none is "expected"
+  assert.deepEqual([2, 5, 8, 11, 14].map((k) => p[`rvaSlotKey${k}`]),
+    ['0x03B6F0C8', '0x03B6F0D8', '0x03B6F0E8', '0x03B6F0F8', '0x03B6F108']);
   assert.equal(p.rvaShadow, '0x0405604C');
   assert.equal(p.rvaPrimary, '0x03B6ECB0');
   assert.equal(getBuildProfile(12345), null);
@@ -348,14 +353,13 @@ test('GuestUnlockWatchdog schedules +1s/+3s/+10s/+30s and every 10s for 3m, heal
     calls.push({ dryRun });
     step += 1;
     // Call 1 (initial): SC2 init not ready -> code 2 failure
-    if (step === 1) return { ok: false, exitCode: 2, status: 'failed', error: 'Slot mismatch' };
-    // Call 2 (+1s dry-run): verified_locked -> triggers real unlock (Call 3)
-    if (step === 2) return { ok: true, exitCode: 0, status: 'verified_locked', slot: 6, bytesWritten: 0 };
-    if (step === 3) return { ok: true, exitCode: 0, status: 'unlocked', slot: 6, bytesWritten: 16 };
-    // Call 4 (+3s dry-run): already_unlocked -> no extra real unlock
-    if (step === 4) return { ok: true, exitCode: 0, status: 'already_unlocked', slot: 6, bytesWritten: 0 };
-    // Call 5 (+10s dry-run): SC2 re-locked Bit 10! -> verified_locked -> triggers real unlock (Call 6)
-    if (step === 5) return { ok: true, exitCode: 0, status: 'verified_locked', slot: 6, bytesWritten: 0 };
+    if (step === 1) return { ok: false, exitCode: 2, status: 'failed', error: 'Slot table is empty' };
+    // Call 2 (+1s): not unlocked yet -> real unlock at once, no dry-run
+    if (step === 2) return { ok: true, exitCode: 0, status: 'unlocked', slot: 6, bytesWritten: 16 };
+    // Call 3 (+3s dry-run): already_unlocked -> no extra real unlock
+    if (step === 3) return { ok: true, exitCode: 0, status: 'already_unlocked', slot: 6, bytesWritten: 0 };
+    // Call 4 (+10s dry-run): SC2 re-locked Bit 10! -> verified_locked -> triggers real unlock (Call 5)
+    if (step === 4) return { ok: true, exitCode: 0, status: 'verified_locked', slot: 6, bytesWritten: 0 };
     return { ok: true, exitCode: 0, status: 'unlocked', slot: 6, bytesWritten: 16 };
   };
 
@@ -377,7 +381,7 @@ test('GuestUnlockWatchdog schedules +1s/+3s/+10s/+30s and every 10s for 3m, heal
   assert.equal(results[0].ok, false);
   assert.equal(results[0].exitCode, 2);
 
-  // Fire +1s -> dry-run sees verified_locked -> real unlock succeeds
+  // Fire +1s -> real unlock succeeds
   await scheduled[0].fn();
   assert.equal(results.length, 2);
   assert.equal(results[1].ok, true);
@@ -391,10 +395,63 @@ test('GuestUnlockWatchdog schedules +1s/+3s/+10s/+30s and every 10s for 3m, heal
   await scheduled[2].fn();
   assert.equal(results.length, 3);
   assert.equal(results[2].ok, true);
+  assert.deepEqual(calls.map((c) => c.dryRun), [false, false, true, true, false]);
 
   // Stopping watchdog cancels remaining timers cleanly
   wd.stop();
   assert.equal(cleared.length, 16);
+});
+
+/** Runs a whole watchdog schedule against `unlock(callNumber, dryRun)`. */
+async function runWatchdog(unlock) {
+  const timers = new Map();
+  const calls = [];
+  const results = [];
+  let id = 0;
+  const wd = new GuestUnlockWatchdog({
+    pid: 1,
+    baseBuild: 98745,
+    unlockFn: async ({ dryRun }) => { calls.push(dryRun); return unlock(calls.length, dryRun); },
+    onResult: (payload) => results.push(payload),
+    setTimeoutFn: (fn) => { timers.set(++id, fn); return id; },
+    clearTimeoutFn: (t) => timers.delete(t),
+  });
+  await wd.start();
+  while (timers.size) {
+    const [t, fn] = timers.entries().next().value;
+    timers.delete(t);
+    await fn();
+  }
+  return { wd, calls, results };
+}
+
+test('GuestUnlockWatchdog stops at once on a slot SC2 does not have', async () => {
+  const { wd, calls, results } = await runWatchdog(() => ({ ok: false, exitCode: 2, status: 'unsupported_slot', slot: 16, error: 'Unsupported slot 16' }));
+  assert.deepEqual(calls, [false]);
+  assert.equal(results[0].final, true);
+  assert.equal(wd.stopped, true);
+});
+
+test('GuestUnlockWatchdog gives up on a repeated identical code 2/3 failure, without dry-runs', async () => {
+  for (const exitCode of [2, 3]) {
+    const { calls, results } = await runWatchdog(() => ({ ok: false, exitCode, slot: 5, keyStatus: 'ok', error: 'same' }));
+    assert.deepEqual(calls, Array(WATCHDOG_MAX_SAME_FAILURES).fill(false));
+    assert.deepEqual(results.map((r) => Boolean(r.final)), [false, false, false, true]);
+  }
+});
+
+test('GuestUnlockWatchdog keeps trying when the failure changes or may pass', async () => {
+  const changing = await runWatchdog((n) => ({ ok: false, exitCode: 3, error: `flags ${n}` }));
+  const win32 = await runWatchdog(() => ({ ok: false, exitCode: 5, error: 'OpenProcess failed' }));
+  for (const { calls } of [changing, win32]) assert.deepEqual(calls, Array(20).fill(false));
+});
+
+test('describeUnlockFailure names the detected slot, the key status and the end of retries', () => {
+  const raw = { ok: false, exitCode: 3, slot: 5, keyStatus: 'ok', error: 'Bit-10 mismatch' };
+  const payload = formatUnlockResultPayload(raw);
+  assert.equal(describeUnlockFailure(payload), 'Guest native input unlock failed (code 3): Bit-10 mismatch [slot 5, key ok]');
+  assert.match(describeUnlockFailure({ ...payload, final: true }), /No more automatic retries/);
+  assert.doesNotMatch(describeUnlockFailure(formatUnlockResultPayload({ ok: false, exitCode: 5, error: 'x' })), /slot/);
 });
 
 test('LobbyHost tracks unlock_result state transitions (pending -> failed -> applied) and enforces Ready launch gating', async () => {

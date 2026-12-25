@@ -42,7 +42,11 @@ The `realtime` flags are not the cause: `0x043C6361` and `0x043C6AF1` are both 1
 | `0x03B6ECBC` | Bit 6, primary | A | 0 -> 1 |
 | `0x04056048` | Bit 6, shadow | B | 0 -> 1 |
 
-- Both codecs use the 4096-entry table at `0x03A8A2E0` (stride 4) under slot 6. The slot is read from `0x03B6E648` and must be 6.
+- **Slot:** SC2 has 16 codec pairs (A, B) and picks one through the selector at `0x03B6E648`. All use the 4096-entry table at `0x03A8A2E0` (stride 4). "Slot" has nothing to do with player or lobby slots.
+  - The selector is the 16-byte object ID of the Windows folder (`FSCTL_CREATE_OR_GET_OBJECT_ID`), folded by XOR to 4 bits (`0x002D1D20`), or a random value if that fails (`0x002D0FC0`). So it is normally fixed per Windows installation: always 6 on the development PC (predicted from its object ID and confirmed), 5 on a tester's PC.
+  - Slots 2, 5, 8, 11 and 14 also XOR a 16-bit key, drawn at every SC2 start. Its pointers are `0x03B6F0C8`, `0x03B6F0D8`, `0x03B6F0E8`, `0x03B6F0F8` and `0x03B6F108` (`rvaSlotKeyN`). The helper only reads them and never logs the key.
+  - `CODECS` in `guest_unlock.py` holds all 16 pairs, in the order of SC2's jump tables (`0x00B4E4B8` decode A, `0x00B4E4F8` encode A, `0x00B4E438` decode B, `0x00B4E478` encode B). They were compared with formulas lifted from SC2's own 64 functions: 192,000 results, no difference. `test/helper/slot_vectors.json` keeps a sample.
+  - The helper refuses a slot above 15, an empty table (SC2 still starting) and a key it cannot read. It never guesses a codec.
 - The two copies of each bit must agree before anything is written. If a write fails partway, the old bytes are restored.
 - SC2 checks the copies against each other from time to time (`0x00B4F170`), so both must change together.
 - `.text` cannot be patched here in any case: it is mapped `SEC_NO_CHANGE`, and `VirtualProtectEx` fails with error 87.
@@ -61,7 +65,7 @@ The `realtime` flags are not the cause: `0x043C6361` and `0x043C6AF1` are both 1
 | `observer-gate`, `observer-attach` | `--pid N --build 98745 --turn-ms 62\|100\|150` |
 
 - **Output:** JSON lines: any number of `{"type":"event",...}`, then one `{"type":"result","ok":...}`.
-- **Exit codes:** 0 ok; 1 refused (arguments, build, process name or no `-listen`); 2 slot mismatch; 3 a value was not as expected (flag copies disagree, turn length not applied, observer step missed); 4 SHA-256 mismatch; 5 Win32 error; 70 helper bug.
+- **Exit codes:** 0 ok; 1 refused (arguments, build, process name or no `-listen`); 2 codec slot unknown or not set up yet; 3 a value was not as expected (flag copies disagree, turn length not applied, observer step missed); 4 SHA-256 mismatch; 5 Win32 error; 70 helper bug.
 - **Addresses** come only from `profiles.json`. Never change them or the SHA-256 without approval.
 - **New subcommand:** add a module with `add_arguments(parser)` and `run(args, emit)`, and one line in `COMMANDS` in `main.py`. Get process access only through `sc2mem.open_sc2()`. Two helpers must never touch the same SC2 at once.
 
@@ -69,9 +73,9 @@ The `realtime` flags are not the cause: `0x043C6361` and `0x043C6AF1` are both 1
 
 - **Startup probe:** the lobby shows `HELPER OK`, `SAC BLOCKED`, `HELPER BLOCKED` or `PROBING...`, plus the Smart App Control (SAC) state from the registry. `SAC BLOCKED` needs a Windows block error; SAC merely being on is not enough. Auto-Swap messages name the actual cause.
 - **During the match:** `UNLOCK APPLIED`, `UNLOCK FAILED (code N)` or `UNLOCK PENDING`, from real unlock results and visible to both players. `HELPER OK` alone does not mean the unlock worked.
-- **Watchdog:** re-checks after 1, 3, 10 and 30 s, then every 10 s for 3 minutes, and unlocks again if needed.
+- **Watchdog:** re-checks after 1, 3, 10 and 30 s, then every 10 s for 3 minutes, and unlocks again if needed. Until the unlock has worked once, each check is one real attempt without a dry run. It stops at once on an unknown slot, build or hash, and after 4 identical code 2 or 3 failures in a row (about 10 s). **Re-apply Unlock** still works then.
 - **Manual:** **Re-apply Unlock**, **Copy Unlock Log**, and `node scripts/unlock-diag.js` (wants Bit 10 = 0 and Bit 6 = 1).
-- **Log:** `data/guest-unlock.log`, one JSON line per run with `ts`, `pid`, `baseBuild`, `args`, `exitCode`, `parsedJson`, `stderr` and `elapsedMs`.
+- **Log:** `data/guest-unlock.log`, one JSON line per run with `ts`, `pid`, `baseBuild`, `args`, `exitCode`, `parsedJson`, `stderr` and `elapsedMs`. `parsedJson` names the `slot`, `slotCount`, `codecs` (lo/hi operation of A and B) and `keyStatus` (`not_used`, `ok`, `null_pointer`, `unreadable`), also on most failures. The warning in `server.log` shows slot and key status.
 
 ### Smart App Control
 SAC blocks unsigned executables, which is why the helper runs on signed Python. The Guest unlock, turn scaling, native Observer and folder picker all passed on localhost with SAC on (2026-12-25).
@@ -79,7 +83,7 @@ SAC blocks unsigned executables, which is why the helper runs on signed Python. 
 **Host swap is only a fallback.** If the helper cannot run on one player's PC, for SAC or any other reason, that PC becomes the SC2 match host. If it cannot run on either, the lobby shows a warning and the Guest has no 3D input.
 
 ### Open case
-In one cross-network test the Guest had no 3D input although the probe passed and SAC was off. The watchdog, SHA-256 check and log were added because of it. The fix is not confirmed on that PC; its `data/guest-unlock.log` after a failing match is needed.
+In one cross-network test the Guest had no 3D input although the probe passed and SAC was off. The watchdog, SHA-256 check and log were added because of it. Probable cause, found later: until 2026-12-25 the helper refused every codec slot except 6 (section 3). Not confirmed on that PC; its `data/guest-unlock.log` after a failing match is needed.
 
 ## 6. Why no protocol, CLI or packet fix exists
 

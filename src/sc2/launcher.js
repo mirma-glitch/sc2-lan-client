@@ -7,7 +7,7 @@ const { spawn, execFile } = require('child_process');
 const { EventEmitter } = require('events');
 const { SC2Client } = require('./sc2Client');
 const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysDir, applyHotkeyProfile, applyObserverInterface } = require('./detector');
-const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload } = require('./guestInputUnlock');
+const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, describeUnlockFailure } = require('./guestInputUnlock');
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
@@ -349,7 +349,7 @@ class SC2MatchRunner extends EventEmitter {
           if (!payload.ok && !raw?.skipped) {
             this.emit('status', {
               phase: 'warning',
-              message: `Guest native input unlock failed (code ${payload.exitCode}): ${payload.error || 'unknown error'}`,
+              message: describeUnlockFailure(payload),
             });
           }
         },

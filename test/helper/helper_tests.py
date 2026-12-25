@@ -21,6 +21,7 @@ from sc2mem import HelperError  # noqa: E402
 
 BASE = 0x7FF600000000
 PROFILE = sc2mem.load_profile(98745)
+KEY, KEY_AT = 0xBEEF, 0x33000000
 FLAGS = ("rvaShadow", "rvaPrimary", "rvaAuthPrimary", "rvaAuthShadow")
 
 
@@ -46,19 +47,24 @@ class FakeApi:
                  world=(0x0C01, 0x0C02), auth=(0x0103, 0x0104), suspend_status=0, fail_write=None):
         self.image, self.cmdline, self.suspend_status, self.fail_write = image, cmdline, suspend_status, fail_write
         self.calls, self.write_count, self.frozen = [], 0, False
+        self.codecs = guest_unlock.CODECS[slot] if slot < 16 else guest_unlock.CODECS[6]
+        self.key = KEY if slot in guest_unlock.KEYED_SLOTS else 0
+        a, b = self.codecs
         self.mem = {
             BASE + PROFILE["rvaSwitch"]: struct.pack("<I", slot),
             BASE + PROFILE["rvaTable"]: TABLE_RAW,
-            BASE + PROFILE["rvaShadow"]: guest_unlock.encode_a(TABLE, world[0], 0x1111),
-            BASE + PROFILE["rvaPrimary"]: guest_unlock.encode_b(TABLE, world[1], 0x2222),
-            BASE + PROFILE["rvaAuthPrimary"]: guest_unlock.encode_a(TABLE, auth[0], 0x3333),
-            BASE + PROFILE["rvaAuthShadow"]: guest_unlock.encode_b(TABLE, auth[1], 0x4444),
+            BASE + PROFILE["rvaShadow"]: a.encode(TABLE, world[0], 0x1111, self.key),
+            BASE + PROFILE["rvaPrimary"]: b.encode(TABLE, world[1], 0x2222, self.key),
+            BASE + PROFILE["rvaAuthPrimary"]: a.encode(TABLE, auth[0], 0x3333, self.key),
+            BASE + PROFILE["rvaAuthShadow"]: b.encode(TABLE, auth[1], 0x4444, self.key),
         }
+        if self.key:
+            self.mem[BASE + PROFILE["rvaSlotKey%d" % slot]] = struct.pack("<Q", KEY_AT)
+            self.mem[KEY_AT] = struct.pack("<H", KEY)
 
     def flags(self):
         raw = [self.mem[BASE + PROFILE[k]] for k in FLAGS]
-        return [guest_unlock.decode_a(TABLE, raw[0]), guest_unlock.decode_b(TABLE, raw[1]),
-                guest_unlock.decode_a(TABLE, raw[2]), guest_unlock.decode_b(TABLE, raw[3])]
+        return [codec.decode(TABLE, r, self.key) for codec, r in zip(self.codecs * 2, raw)]
 
     def open(self, pid, writable):
         self.calls.append(("open", writable))
@@ -281,11 +287,51 @@ class HelperTest(unittest.TestCase):
         with open(os.path.join(HERE, "codec_vectors.json")) as f:
             rows = json.load(f)
         self.assertEqual(len(rows), 100)
+        codec_a, codec_b = guest_unlock.CODECS[6]
         for a, b, *expected in rows:
             raw = struct.pack("<HH", a, b)
             self.assertEqual(expected, [
-                *guest_unlock.decode_a(TABLE, raw), *struct.unpack("<HH", guest_unlock.encode_a(TABLE, a, b)),
-                *guest_unlock.decode_b(TABLE, raw), *struct.unpack("<HH", guest_unlock.encode_b(TABLE, a, b))])
+                *codec_a.decode(TABLE, raw), *struct.unpack("<HH", codec_a.encode(TABLE, a, b)),
+                *codec_b.decode(TABLE, raw), *struct.unpack("<HH", codec_b.encode(TABLE, a, b))])
+
+    def test_all_slot_codecs_match_sc2_vectors(self):
+        # slot_vectors.json: [slot, key, lo, hi, decode A, encode A, decode B, encode B], computed from
+        # formulas lifted out of SC2's own 64 codec functions, not from guest_unlock.py.
+        with open(os.path.join(HERE, "slot_vectors.json")) as f:
+            rows = json.load(f)
+        self.assertEqual({r[0] for r in rows}, set(range(16)))
+        for slot, key, a, b, *expected in rows:
+            raw, got = struct.pack("<HH", a, b), []
+            for codec in guest_unlock.CODECS[slot]:
+                got += [*codec.decode(TABLE, raw, key), *struct.unpack("<HH", codec.encode(TABLE, a, b, key))]
+            self.assertEqual(expected, got, "slot %d" % slot)
+
+    def test_every_slot_unlocks_and_changes_only_the_two_bits(self):
+        for slot in range(16):
+            with self.subTest(slot=slot):
+                api = FakeApi(self.image, slot=slot)
+                dry = self.unlock(api, dry_run=True)
+                self.assertEqual((dry["status"], dry["slot"], dry["bytesWritten"]), ("verified_locked", slot, 0))
+                self.assertEqual(dry["keyStatus"], "ok" if slot in (2, 5, 8, 11, 14) else "not_used")
+                self.assertEqual(self.unlock(api)["bytesWritten"], 16)
+                self.assertEqual(api.flags(), [(0x0801, 0x1111), (0x0802, 0x2222), (0x0143, 0x3333), (0x0144, 0x4444)])
+                self.assertEqual(self.unlock(api)["status"], "already_unlocked")
+
+    def test_slot_5_key_that_cannot_be_read_is_refused_and_reported(self):
+        pointer = BASE + PROFILE["rvaSlotKey5"]
+        api = FakeApi(self.image, slot=5)
+        api.mem[pointer] = bytes(8)
+        err = self.assert_refused(2, api)
+        self.assertEqual((err.fields["status"], err.fields["slot"], err.fields["keyStatus"]), ("slot_not_ready", 5, "null_pointer"))
+
+        class NoKey(FakeApi):
+            def read(self, handle, address, size):
+                if address == KEY_AT:
+                    raise HelperError(sc2mem.EXIT_WIN32, "ReadProcessMemory failed")
+                return super().read(handle, address, size)
+
+        err = self.assert_refused(5, NoKey(self.image, slot=5))
+        self.assertEqual((err.fields["status"], err.fields["slot"], err.fields["keyStatus"]), ("key_unreadable", 5, "unreadable"))
 
     def test_unlock_changes_only_the_two_bits(self):
         api = FakeApi(self.image)
@@ -322,8 +368,13 @@ class HelperTest(unittest.TestCase):
         self.assertNotIn("read", api.calls)
 
     def test_refuses_slot_and_invariant_mismatch(self):
-        self.assert_refused(2, FakeApi(self.image, slot=0))
-        self.assert_refused(3, FakeApi(self.image, world=(0x400, 0)))
+        err = self.assert_refused(2, FakeApi(self.image, slot=16))
+        self.assertEqual((err.fields["status"], err.fields["slot"], err.fields["slotCount"]), ("unsupported_slot", 16, 16))
+        starting = FakeApi(self.image, slot=0)
+        starting.mem[BASE + PROFILE["rvaTable"]] = bytes(4096 * 4)
+        self.assertEqual(self.assert_refused(2, starting).fields["status"], "slot_not_ready")
+        err = self.assert_refused(3, FakeApi(self.image, world=(0x400, 0), slot=5))
+        self.assertEqual((err.fields["status"], err.fields["slot"], err.fields["keyStatus"]), ("flag_mismatch", 5, "ok"))
         self.assert_refused(3, FakeApi(self.image, auth=(0, 0x40)))
 
     def test_refuses_to_write_when_suspend_fails(self):

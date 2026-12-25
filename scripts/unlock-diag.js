@@ -112,12 +112,13 @@ async function main() {
       dryRun: true,
     });
     console.log(`  Dry-Run    : ok=${res.ok} | exitCode=${res.exitCode ?? '?'} | status=${res.status || 'error'}`);
+    console.log(`  SC2 Slot   : ${res.slot ?? '?'} of 0-${(res.slotCount ?? 16) - 1} | codecs=${res.codecs || '?'} | key=${res.keyStatus || 'not read'}`);
     if (res.ok) {
       const sBit10 = decodeBit(res.shadowLo, 10);
       const pBit10 = decodeBit(res.primaryLo, 10);
       const apBit6 = decodeBit(res.authPrimaryLo, 6);
       const asBit6 = decodeBit(res.authShadowLo, 6);
-      console.log(`  ModuleBase : ${res.moduleBase} | Slot=${res.slot}`);
+      console.log(`  ModuleBase : ${res.moduleBase}`);
       console.log(`  Bit 10 (World Lock, want 0) : shadow=${sBit10} (${res.shadowLo}), primary=${pBit10} (${res.primaryLo})`);
       console.log(`  Bit  6 (Human Auth, want 1) : primary=${apBit6} (${res.authPrimaryLo}), shadow=${asBit6} (${res.authShadowLo})`);
     } else {
