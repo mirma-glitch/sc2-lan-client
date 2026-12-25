@@ -1,5 +1,39 @@
 # SC2 LAN Client
 
+**Play StarCraft II 1v1 with a friend, at home or over the internet, without logging in to Battle.net.** One of you creates a lobby, the other joins, you both click Ready and play. Friends can watch the match live in their own StarCraft II.
+
+Ready to play? Go to the [Quick start](#quick-start).
+
+### Who is who
+
+- **Host = Player 1.** Creates the lobby and picks the map.
+- **Guest = Player 2.** Joins the Host's lobby.
+- **Everyone else** can join as a **Spectator** (Observer, Caster or Referee), up to 6 people. A lobby can also have slots for Players 3 and up, but a match only starts with at most two human players, so extra people need to move to Spectators first.
+
+### LAN or Global?
+
+- **LAN:** you are in the same house, on the same router.
+- **Global:** you play over the internet, without a VPN.
+
+### What the connection badge means
+
+- **`Direct IPv4` / `Direct IPv6`:** a straight connection between both PCs. This is the best one, and both work the same for you.
+- **`Relayed (TURN)`:** a router blocked the straight connection, so a Global match automatically uses a backup relay. You can still play, with a little more delay.
+
+## Project Progress
+
+`[█████████░] ~90%` (rough estimate: the main features are built, but the current version still needs testing between real PCs)
+
+**What's left**
+
+- [ ] **Phase 5: matches on real PCs.** Two players over the internet, then with a spectator, including a full-length game.
+- [ ] *Optional, after Phase 5:* hide the Host's IP address from the public lobby list (`/api/lobbies`), so only people who join can see it.
+- [ ] *Optional:* Discord login.
+
+More ideas for later are in the [Roadmap](docs/ROADMAP.md).
+
+## Technical overview
+
 A standalone 1v1 LAN and internet multiplayer client for **StarCraft II**, inspired by ShieldBattery for Brood War. It drives `SC2_x64.exe` through Blizzard's official `s2clientprotocol` API, without a Battle.net login.
 
 It is written in Node.js with **zero `npm` dependencies**. A small memory helper runs on the official, signed portable Python, which the app downloads once (see [Portable Python](#portable-python)).
