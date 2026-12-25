@@ -139,10 +139,6 @@ class LobbyHost extends EventEmitter {
     this.lanOnly = Boolean(lanOnly); // no relay room, so the lobby is reachable by direct connection only
     this.relayHost = new RelayLobbyHost(this.id, { relayUrl: this.relayUrl });
     this._relayMapUrlCache = new Map(); // sha256 -> { promise, expiresAt }
-    this.liveReplay = null; // { seq, data, size, updatedAt, matchEnded, durationSec }
-    this._liveReplaySeq = 0;
-    this._matchStartedAt = null;
-    this._relayLiveReplayUrlCache = new Map(); // seq -> { promise, expiresAt }
     this.turn = null; // TurnCoordinator of the current launch
     this._turnFallbackReason = null; // set when a scaled launch failed; lasts as long as this lobby
     this.virtual = null; // the Virtual Observer of the current launch, see _prepareVirtualObserver()
@@ -325,22 +321,6 @@ class LobbyHost extends EventEmitter {
         'X-Interface-FileName': encodeURIComponent(this.observerInterface.fileName),
       });
       fs.createReadStream(this.observerInterface.fullPath).pipe(res);
-      return;
-    }
-    if (req.url === '/live-replay') {
-      if (!this.liveReplay?.data?.length) {
-        res.writeHead(404);
-        res.end('No live replay snapshot available yet');
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': this.liveReplay.data.length,
-        'X-Replay-Seq': String(this.liveReplay.seq),
-        'X-Match-Ended': this.liveReplay.matchEnded ? '1' : '0',
-        'X-Replay-Duration-Sec': String(this.liveReplay.durationSec || 0),
-      });
-      res.end(this.liveReplay.data);
       return;
     }
     res.writeHead(404);
@@ -586,15 +566,10 @@ class LobbyHost extends EventEmitter {
         this._handleInterfaceRelayRequest(ws).catch(() => {
           ws.send({ type: 'interface_relay_url', error: 'Failed to upload observer mod to relay' });
         });
-      } else if (msg.type === 'request_live_replay_relay') {
-        this._handleLiveReplayRelayRequest(ws).catch(() => {
-          ws.send({ type: 'live_replay_relay_url', error: 'Failed to upload live replay snapshot to relay' });
-        });
       } else if (msg.type === 'assign_role' && this._isAdmin(peerId)) {
         this.assignPeerRole(peerId, msg.targetPeerId, msg.targetRole);
       } else if (msg.type === 'sc2_game_created') {
         this.status = 'in_game';
-        this._matchStartedAt = Date.now();
         this._broadcastState();
         this._signalSpectators();
         this.emit('sc2_host_created', { peerId, name: peer.name });
@@ -1207,62 +1182,6 @@ class LobbyHost extends EventEmitter {
     }
   }
 
-  /**
-   * Publishes a fresh mid-game .SC2Replay snapshot for GOTV-style delayed Observers/Casters/Referees.
-   * Zero impact on P1 <-> P2 lockstep.
-   */
-  publishLiveReplay(buffer, { matchEnded = false, durationSec = null } = {}) {
-    if (!Buffer.isBuffer(buffer) || !buffer.length) return null;
-    const seq = ++this._liveReplaySeq;
-    const updatedAt = Date.now();
-    const computedDurationSec = typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec >= 0
-      ? Math.floor(durationSec)
-      : (this._matchStartedAt ? Math.max(0, Math.floor((updatedAt - this._matchStartedAt) / 1000)) : 0);
-    this.liveReplay = {
-      seq,
-      data: buffer,
-      size: buffer.length,
-      updatedAt,
-      matchEnded: Boolean(matchEnded),
-      durationSec: computedDurationSec,
-    };
-    // Trim relay URL cache to last 2 snapshots
-    for (const k of this._relayLiveReplayUrlCache.keys()) {
-      if (k < seq - 1) this._relayLiveReplayUrlCache.delete(k);
-    }
-
-    const notifyMsg = {
-      type: 'live_replay_ready',
-      seq,
-      size: buffer.length,
-      updatedAt,
-      matchEnded: Boolean(matchEnded),
-      durationSec: computedDurationSec,
-    };
-    for (const spec of this.replayViewers()) {
-      const peer = this.peers.get(spec.peerId);
-      if (peer?.ws) {
-        try { peer.ws.send(notifyMsg); } catch { /* ignore */ }
-      }
-    }
-    this._broadcastState();
-    return { seq, size: buffer.length, updatedAt, matchEnded: Boolean(matchEnded), durationSec: computedDurationSec };
-  }
-
-  async _handleLiveReplayRelayRequest(ws) {
-    if (!this.liveReplay?.data?.length) {
-      ws.send({ type: 'live_replay_relay_url', error: 'No live replay snapshot available yet' });
-      return;
-    }
-    const { seq, data, size, matchEnded, durationSec } = this.liveReplay;
-    const url = await this._relayUploadUrl(this._relayLiveReplayUrlCache, seq, `live_${seq}.SC2Replay`, () => data);
-    if (url) {
-      ws.send({ type: 'live_replay_relay_url', url, seq, size, matchEnded, durationSec: durationSec || 0 });
-    } else {
-      ws.send({ type: 'live_replay_relay_url', error: 'Relay live replay upload failed' });
-    }
-  }
-
   addChat(sender, text, isSystem = false) {
     const entry = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
@@ -1342,12 +1261,7 @@ class LobbyHost extends EventEmitter {
   }
 
   _setView(spec, mode, reason = null) {
-    spec.view = { mode, reason }; // live | native | checking | replay | closed
-  }
-
-  /** Spectators for whom replay snapshots must be captured and sent. */
-  replayViewers() {
-    return this.spectators.filter((s) => !s.isHost && !['live', 'native', 'checking', 'closed'].includes(s.view?.mode));
+    spec.view = { mode, reason }; // live | native | checking | unavailable | closed
   }
 
   _createTurnCoordinator(humanSlots, remotePlayers, { launchId, virtual, swapSc2Host }) {
@@ -1471,6 +1385,7 @@ class LobbyHost extends EventEmitter {
   _settleVirtualObserver(launchPayload) {
     const { turn, virtual } = this;
     if (turn.observer) {
+      this._announceUnavailable(); // first, because _syncViewers() announces those it finds itself
       launchPayload.native = virtual.myNative;
       this._liveLaunch = {
         type: 'observer_launch', turnMs: turn.turnMs, map: launchPayload.map, observerInterface: launchPayload.observerInterface, slots: launchPayload.slots, lead: Boolean(virtual.lead),
@@ -1479,9 +1394,9 @@ class LobbyHost extends EventEmitter {
     } else {
       this._stopVirtualObserver();
       this._addSystemChat(`This match has no Virtual Observer: ${turn.observerReason}.`);
-      for (const spec of this.spectators) this._setView(spec, 'replay', turn.observerReason);
+      for (const spec of this.spectators) this._setView(spec, 'unavailable', turn.observerReason);
+      this._announceUnavailable();
     }
-    this._announceReplayViewers();
     this._broadcastState();
   }
 
@@ -1544,7 +1459,7 @@ class LobbyHost extends EventEmitter {
       if (this._viewers.has(spec.peerId) || !['checking', undefined].includes(spec.view?.mode)) continue;
       const blocker = this._viewerBlocker(spec);
       const wait = this._viewerWaitsFor(spec);
-      if (blocker) this._fallBackToReplay(spec, blocker);
+      if (blocker) this._makeUnavailable(spec, blocker);
       else if (wait) this._setView(spec, 'checking', wait);
       else this._startViewer(spec, observer.history);
     }
@@ -1656,15 +1571,14 @@ class LobbyHost extends EventEmitter {
     this._stopViewer(peerId, failed ? why : undefined);
     const spec = this.spectators.find((s) => s.peerId === peerId);
     if (!spec || this.status === 'waiting') return;
-    if (failed) this._fallBackToReplay(spec, why);
-    else this._setView(spec, 'closed', why);
+    this._setView(spec, 'closed', why);
+    if (failed) this._addSystemChat(`The live view of ${spec.name} ended: ${why}.`);
     this._broadcastState();
   }
 
-  _fallBackToReplay(spec, reason) {
-    this._setView(spec, 'replay', reason);
-    this._addSystemChat(`${spec.name} will watch the delayed replay: ${reason}.`);
-    if (this.status === 'in_game') this._sendReplayStart(spec);
+  _makeUnavailable(spec, reason) {
+    this._setView(spec, 'unavailable', reason);
+    this._addSystemChat(`${spec.name} cannot watch this match live: ${reason}.`);
   }
 
   // --- Native Observer: a third SC2 in the match (see src/net/nativeMesh.js) ---
@@ -1729,15 +1643,15 @@ class LobbyHost extends EventEmitter {
     } else {
       this._closeNativeEdges();
       this.native = null;
-      if (spec) this._setView(spec, 'replay', turn.observerReason);
-      this._announceReplayViewers();
+      if (spec) this._setView(spec, 'unavailable', turn.observerReason);
+      this._announceUnavailable();
     }
     this._broadcastState();
   }
 
-  _announceReplayViewers() {
-    for (const spec of this.replayViewers()) {
-      this._addSystemChat(`${spec.name} will watch the delayed replay: ${spec.view?.reason || 'the live view is not available'}.`);
+  _announceUnavailable() {
+    for (const spec of this.spectators) {
+      if (!spec.isHost && spec.view?.mode === 'unavailable') this._makeUnavailable(spec, spec.view.reason);
     }
   }
 
@@ -1761,11 +1675,11 @@ class LobbyHost extends EventEmitter {
   _endNativeObserver(reason, { failed }) {
     // Before every PC has confirmed the start, the match cannot go on without the Observer.
     if (this.turn && !this.turn.done) this.turn.abort(reason, { fallback: failed });
-    else this.dropNativeObserver(reason, { replay: failed });
+    else this.dropNativeObserver(reason);
   }
 
   /** The match goes on without the Observer: both players close their connections to them. */
-  dropNativeObserver(reason, { replay = false } = {}) {
+  dropNativeObserver(reason) {
     const { native } = this;
     if (!native) return;
     this._closeNativeEdges({ keepRelay: true });
@@ -1775,10 +1689,7 @@ class LobbyHost extends EventEmitter {
       try { this.peers.get(id)?.ws.send({ type: 'native_stop', launchId: native.launchId, reason }); } catch { /* gone */ }
     }
     const spec = this.spectators.find((s) => s.peerId === native.peerId);
-    if (spec) {
-      this._setView(spec, replay ? 'replay' : 'closed', reason);
-      if (replay && this.status === 'in_game') this._sendReplayStart(spec);
-    }
+    if (spec) this._setView(spec, 'closed', reason);
     if (this.status === 'in_game') this._addSystemChat(`Native observing ended: ${reason}.`);
     this._broadcastState();
   }
@@ -1795,22 +1706,8 @@ class LobbyHost extends EventEmitter {
     }
   }
 
-  _sendReplayStart(spec) {
-    try {
-      this.peers.get(spec.peerId)?.ws.send({
-        type: 'observer_match_started',
-        map: this.map ? { name: this.map.name, fileName: this.map.fileName, sha256: this.map.sha256, size: this.map.size } : null,
-        observerInterface: this.observerInterface ? { name: this.observerInterface.name, fileName: this.observerInterface.fileName, sha256: this.observerInterface.sha256, size: this.observerInterface.size } : null,
-        hostIp: this.hostIp,
-        lobbyPort: this.port,
-        matchStartedAt: this._matchStartedAt,
-      });
-    } catch { /* ignore */ }
-  }
-
-  /** The game exists: the native Observer joins it now, the others wait for the replay. */
+  /** The game exists: the native Observer joins it now. */
   _signalSpectators() {
-    for (const spec of this.replayViewers()) this._sendReplayStart(spec);
     if (this.native) {
       this.native.peer.ws.send({ ...this.native.launchMsg, type: 'launch_join', turnMs: this.turn.turnMs });
     }
@@ -1836,9 +1733,6 @@ class LobbyHost extends EventEmitter {
     const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
 
     this.status = 'launching';
-    this.liveReplay = null;
-    this._liveReplaySeq = 0;
-    this._relayLiveReplayUrlCache.clear();
     this._addSystemChat(`Launching match on ${this.map.name}...`);
     this._broadcastState();
 
@@ -1881,7 +1775,7 @@ class LobbyHost extends EventEmitter {
     const { needed, reasons } = this._checkLiveViewing();
     for (const spec of this.spectators) {
       const reason = reasons.get(spec.peerId);
-      this._setView(spec, reason ? 'replay' : 'checking', reason || 'waiting for the match');
+      this._setView(spec, reason ? 'unavailable' : 'checking', reason || 'waiting for the match');
     }
     const { lead: withLead, reason: noLead } = needed ? this._checkLeadObserver(reasons) : {};
     if (noLead) this._addSystemChat(`The Caster's camera cannot be shared in this match: ${noLead}.`);
@@ -1890,7 +1784,7 @@ class LobbyHost extends EventEmitter {
         portConfig, swapSc2Host, samePc: isSamePc(guestPlayerPeers[0][1].ws), withLead,
       })
       : null;
-    if (!needed) this._announceReplayViewers();
+    if (!needed) this._announceUnavailable();
     const { virtual } = this;
     this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, virtual, swapSc2Host });
 
@@ -1983,7 +1877,6 @@ class LobbyHost extends EventEmitter {
 
   signalJoinGame(launchPayload) {
     this.status = 'in_game';
-    this._matchStartedAt = Date.now();
     this._broadcastState();
     const playerPeerIds = new Set(
       this.slots.filter((s) => s.type === 'human' && s.peerId && s.peerId !== 'host').map((s) => s.peerId)
@@ -2044,11 +1937,6 @@ class LobbyHost extends EventEmitter {
     if (!launched) this._stopAllViewers(reason || 'Launch stopped');
     this._syncViewers({ retryPaths: true });
     if (!launched || !this._lingerAfterMatch()) this.stopTunnels();
-    if (!this.liveReplay?.matchEnded) {
-      this.liveReplay = null;
-      this._liveReplaySeq = 0;
-      this._relayLiveReplayUrlCache.clear();
-    }
     for (const s of this.slots) {
       s.lastUnlockResult = null;
     }
@@ -2118,27 +2006,6 @@ class LobbyHost extends EventEmitter {
       slots: this.slots,
       spectators: this._spectatorsWithView(),
       launchReadiness: this.getLaunchReadiness(),
-      liveObserver: this.liveReplay
-        ? {
-            active: true,
-            seq: this.liveReplay.seq,
-            size: this.liveReplay.size,
-            updatedAt: this.liveReplay.updatedAt,
-            matchEnded: this.liveReplay.matchEnded,
-            durationSec: this.liveReplay.durationSec || 0,
-            matchStartedAt: this._matchStartedAt,
-          }
-        : {
-            active: false,
-            seq: 0,
-            size: 0,
-            updatedAt: null,
-            matchEnded: false,
-            durationSec: this._matchStartedAt && this.status === 'in_game'
-              ? Math.max(0, Math.floor((Date.now() - this._matchStartedAt) / 1000))
-              : 0,
-            matchStartedAt: this._matchStartedAt,
-          },
       chat: this.chat,
     };
   }
@@ -2147,10 +2014,11 @@ class LobbyHost extends EventEmitter {
   _spectatorsWithView() {
     if (this.status !== 'waiting' || !this.spectators.length) return this.spectators;
     const { reasons } = this._checkLiveViewing();
+    const needsPlayer = this.slots.some((s) => s.type === 'open') && this.slots.filter((s) => s.type === 'human').length < 2;
     return this.spectators.map((s) => {
-      const reason = reasons.get(s.peerId);
-      const wait = this._viewerWaitsFor(s);
-      if (reason) return { ...s, view: { mode: 'replay', reason } };
+      const reason = needsPlayer ? this._viewerBlocker(s) : reasons.get(s.peerId);
+      const wait = needsPlayer ? 'waiting for a second player' : this._viewerWaitsFor(s);
+      if (reason) return { ...s, view: { mode: 'unavailable', reason } };
       return { ...s, view: wait ? { mode: 'checking', reason: wait } : { mode: 'live', reason: null } };
     });
   }

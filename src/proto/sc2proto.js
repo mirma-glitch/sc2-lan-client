@@ -102,24 +102,6 @@ const JoinGameError = {
   13: 'OtherError',
 };
 
-const StartReplayError = {
-  1: 'MissingReplay',
-  2: 'InvalidReplayPath',
-  3: 'InvalidReplayData',
-  4: 'InvalidMapData',
-  5: 'InvalidObservedPlayerId',
-  6: 'MissingOptions',
-  7: 'LaunchError',
-};
-
-const ReplayInfoError = {
-  1: 'MissingReplay',
-  2: 'InvalidReplayPath',
-  3: 'InvalidReplayData',
-  4: 'ParsingError',
-  5: 'DownloadError',
-};
-
 // --- Low-level Protobuf Wire Primitives ---
 
 function encodeVarint(value) {
@@ -308,48 +290,12 @@ function encodeRequestJoinGame({
   return Buffer.concat(parts);
 }
 
-function encodeRequestStartReplay({
-  replayPath,
-  replayData,
-  mapData,
-  observedPlayerId = 0,
-  options = { raw: false, score: true },
-  disableFog = false,
-  realtime = false,
-  recordReplay,
-}) {
-  const parts = [];
-  if (replayPath) parts.push(fieldString(1, replayPath));
-  if (replayData) parts.push(fieldBytes(5, replayData));
-  if (mapData) parts.push(fieldBytes(6, mapData));
-  parts.push(fieldVarint(2, observedPlayerId));
-  parts.push(fieldMessage(3, encodeInterfaceOptions(options)));
-  parts.push(fieldBool(4, disableFog));
-  parts.push(fieldBool(7, realtime));
-  if (recordReplay !== undefined) parts.push(fieldBool(8, recordReplay));
-  return Buffer.concat(parts);
-}
-
-function encodeRequestStep({ count = 1 } = {}) {
-  return fieldVarint(1, Math.max(1, count | 0));
-}
-
-function encodeRequestReplayInfo({ replayPath, replayData, downloadData } = {}) {
-  const parts = [];
-  if (replayPath) parts.push(fieldString(1, replayPath));
-  if (replayData) parts.push(fieldBytes(2, replayData));
-  if (downloadData !== undefined) parts.push(fieldBool(3, downloadData));
-  return Buffer.concat(parts);
-}
-
 function encodeRequest(payload, id) {
   const parts = [];
   if (payload.createGame) {
     parts.push(fieldMessage(1, encodeRequestCreateGame(payload.createGame)));
   } else if (payload.joinGame) {
     parts.push(fieldMessage(2, encodeRequestJoinGame(payload.joinGame)));
-  } else if (payload.startReplay) {
-    parts.push(fieldMessage(4, encodeRequestStartReplay(payload.startReplay)));
   } else if (payload.leaveGame) {
     parts.push(fieldMessage(5, Buffer.alloc(0)));
   } else if (payload.quit) {
@@ -363,12 +309,8 @@ function encodeRequest(payload, id) {
       obsParts.push(fieldVarint(2, payload.observation.gameLoop));
     }
     parts.push(fieldMessage(10, Buffer.concat(obsParts)));
-  } else if (payload.step) {
-    parts.push(fieldMessage(12, encodeRequestStep(payload.step)));
   } else if (payload.saveReplay) {
     parts.push(fieldMessage(15, Buffer.alloc(0)));
-  } else if (payload.replayInfo) {
-    parts.push(fieldMessage(16, encodeRequestReplayInfo(payload.replayInfo)));
   } else if (payload.ping) {
     parts.push(fieldMessage(19, Buffer.alloc(0)));
   }
@@ -526,47 +468,6 @@ function decodeResponseSaveReplay(buf) {
   return out;
 }
 
-function decodeResponseStartReplay(buf) {
-  const out = {};
-  for (const f of parseFields(buf)) {
-    if (f.fieldNumber === 1) {
-      out.error = f.value;
-      out.errorName = StartReplayError[f.value] || `Error(${f.value})`;
-    } else if (f.fieldNumber === 2) {
-      out.errorDetails = f.value.toString('utf8');
-    }
-  }
-  return out;
-}
-
-function decodeResponseStep(buf) {
-  const out = {};
-  for (const f of parseFields(buf)) {
-    if (f.fieldNumber === 1) out.simulationLoop = f.value;
-  }
-  return out;
-}
-
-function decodeResponseReplayInfo(buf) {
-  const out = {};
-  for (const f of parseFields(buf)) {
-    if (f.fieldNumber === 1) out.mapName = f.value.toString('utf8');
-    else if (f.fieldNumber === 2) out.localMapPath = f.value.toString('utf8');
-    else if (f.fieldNumber === 4) out.gameDurationLoops = f.value;
-    else if (f.fieldNumber === 5 && Buffer.isBuffer(f.value) && f.value.length === 4) {
-      out.gameDurationSeconds = f.value.readFloatLE(0);
-    } else if (f.fieldNumber === 6) out.gameVersion = f.value.toString('utf8');
-    else if (f.fieldNumber === 7) out.dataBuild = f.value;
-    else if (f.fieldNumber === 8) out.baseBuild = f.value;
-    else if (f.fieldNumber === 9) {
-      out.error = f.value;
-      out.errorName = ReplayInfoError[f.value] || `Error(${f.value})`;
-    } else if (f.fieldNumber === 10) out.errorDetails = f.value.toString('utf8');
-    else if (f.fieldNumber === 11) out.dataVersion = f.value.toString('utf8');
-  }
-  return out;
-}
-
 function decodeResponse(buf) {
   const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
   const out = { errors: [] };
@@ -577,9 +478,6 @@ function decodeResponse(buf) {
         break;
       case 2:
         out.joinGame = decodeResponseJoinGame(f.value);
-        break;
-      case 4:
-        out.startReplay = decodeResponseStartReplay(f.value);
         break;
       case 5:
         out.leaveGame = {};
@@ -593,14 +491,8 @@ function decodeResponse(buf) {
       case 10:
         out.observation = decodeResponseObservation(f.value);
         break;
-      case 12:
-        out.step = decodeResponseStep(f.value);
-        break;
       case 15:
         out.saveReplay = decodeResponseSaveReplay(f.value);
-        break;
-      case 16:
-        out.replayInfo = decodeResponseReplayInfo(f.value);
         break;
       case 19:
         out.ping = decodeResponsePing(f.value);
@@ -631,8 +523,6 @@ module.exports = {
   StatusName,
   Result,
   ResultName,
-  StartReplayError,
-  ReplayInfoError,
   encodeRequest,
   decodeResponse,
   // Exported for unit testing
@@ -641,7 +531,4 @@ module.exports = {
   parseFields,
   encodeRequestCreateGame,
   encodeRequestJoinGame,
-  encodeRequestStartReplay,
-  encodeRequestStep,
-  encodeRequestReplayInfo,
 };

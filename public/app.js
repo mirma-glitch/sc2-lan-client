@@ -9,9 +9,6 @@ const state = {
   lastUnlockResult: null,
   activeIsSc2Guest: false,
   globalPublishStatus: null,
-  observerBufferStatus: null,
-  observerBufferSeconds: 35,
-  observerProgress: null,
   liveView: null, // this PC watching live: { state, behindMs }
   activeView: 'lobbies',
   serverStopped: false,
@@ -104,10 +101,7 @@ function connectWs() {
       state.lastUnlockResult = msg.lastUnlockResult || null;
       state.activeIsSc2Guest = Boolean(msg.activeIsSc2Guest);
       state.globalPublishStatus = msg.globalPublishStatus || null;
-      state.observerBufferStatus = msg.observerBufferStatus || null;
-      if (msg.observerBufferSeconds) state.observerBufferSeconds = msg.observerBufferSeconds;
       state.liveView = msg.liveView || null;
-      state.observerProgress = msg.observerProgress || null;
       renderAll();
     } else if (msg.type === 'lan_lobbies') {
       state.lanLobbies = msg.lobbies || [];
@@ -139,15 +133,9 @@ function connectWs() {
     } else if (msg.type === 'match_status') {
       state.matchStatus = msg.matchStatus;
       renderMatchStatus();
-    } else if (msg.type === 'observer_buffer_status') {
-      state.observerBufferStatus = msg.observerBufferStatus || null;
-      renderGotvBar();
     } else if (msg.type === 'live_view') {
       state.liveView = msg.liveView || null;
-      renderGotvBar();
-    } else if (msg.type === 'observer_progress') {
-      state.observerProgress = msg.observerProgress || null;
-      renderGotvBar();
+      renderViewBar();
     } else if (msg.type === 'server_stopped') {
       showServerStopped();
     } else if (msg.type === 'toast') {
@@ -603,7 +591,7 @@ function renderRoom() {
     }
   }
 
-  renderGotvBar();
+  renderViewBar();
 
   // Players Slots
   const slotsEl = document.getElementById('room-slots');
@@ -1386,13 +1374,6 @@ document.getElementById('btn-autodetect-sc2')?.addEventListener('click', async (
   }
 });
 
-function formatGameLoops(loops) {
-  const totalSec = Math.max(0, Math.floor((loops || 0) / 22.4));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
 /** How a spectator sees the match: [css class, label, explanation]. */
 function observerViewLabel({ mode, reason }) {
   const why = reason ? `: ${reason}` : '';
@@ -1400,9 +1381,8 @@ function observerViewLabel({ mode, reason }) {
     native: ['ready', 'NATIVE', 'Watches live in their own SC2, with sound and full frame rate'],
     live: ['ready', 'LIVE', 'Watches the match in their own SC2, a little behind the players'],
     checking: ['syncing', 'WAITING', `The live view is getting ready${why}`],
-    replay: ['syncing', 'DELAYED REPLAY', `No live view${why}`],
     closed: ['sac-blocked', 'ENDED', `The live view ended${why}`],
-  }[mode] || ['syncing', 'DELAYED REPLAY', `No live view${why}`];
+  }[mode] || ['sac-blocked', 'UNAVAILABLE', `Live watching is not possible${why}`];
 }
 
 /** This PC's own live view: [pill style, pill, text]. */
@@ -1416,172 +1396,21 @@ function liveViewLabel({ state: phase, behindMs, lead }) {
   return ['ready', 'LIVE', `${((behindMs || 0) / 1000).toFixed(1)} s behind the players${camera}. You can close StarCraft II at any time`];
 }
 
-function renderGotvBar() {
-  const bar = document.getElementById('room-gotv-bar');
-  if (!bar) return;
+/** A spectator's own view. Before the launch only a problem is shown, so that they can still fix it. */
+function renderViewBar() {
+  const bar = document.getElementById('room-view-bar');
   const lobby = state.room?.state;
-  if (!lobby) {
-    bar.classList.add('hidden');
-    return;
-  }
-
-  const isSpectator = Boolean(state.room?.mySpectatorRole);
-  const myView = (lobby.spectators || []).find((sp) => sp.peerId === state.room?.myPeerId)?.view;
-  if (state.liveView || (isSpectator && lobby.status !== 'waiting' && myView && myView.mode !== 'replay')) {
-    const [cls, label, tip] = state.liveView ? liveViewLabel(state.liveView) : observerViewLabel(myView);
-    bar.classList.remove('hidden');
-    document.getElementById('gotv-pill').textContent = label;
-    document.getElementById('gotv-pill').className = `mini-tag ${cls}`;
-    document.getElementById('gotv-status').textContent = tip;
-    document.getElementById('gotv-controls').classList.add('hidden');
-    return;
-  }
-  document.getElementById('gotv-pill').className = 'mini-tag gotv-live';
-  const replayViewers = (lobby.spectators || []).filter((sp) => !sp.isHost && sp.view?.mode === 'replay');
-  const liveObs = lobby.liveObserver || { active: false, seq: 0, matchEnded: false, durationSec: 0 };
-  const prog = state.observerProgress;
-  const bufStat = state.observerBufferStatus;
-  const showForSpectator = isSpectator && (lobby.status === 'in_game' || liveObs.active || Boolean(prog) || Boolean(bufStat?.buffering));
-  const showForHostOrPlayer = !isSpectator && liveObs.active && replayViewers.length > 0;
-
-  if (!showForSpectator && !showForHostOrPlayer) {
-    bar.classList.add('hidden');
-    return;
-  }
-
-  bar.classList.remove('hidden');
-  const pill = document.getElementById('gotv-pill');
-  const statusEl = document.getElementById('gotv-status');
-  const controlsEl = document.getElementById('gotv-controls');
-  const watchBtn = document.getElementById('btn-gotv-watch');
-  const watchNowBtn = document.getElementById('btn-gotv-watch-now');
-  const syncBtn = document.getElementById('btn-gotv-sync');
-  const bufSel = document.getElementById('gotv-buffer-select');
-  const speedBtns = bar.querySelectorAll('.gotv-speed-btn');
-
-  if (!isSpectator) {
-    if (pill) pill.textContent = liveObs.matchEnded ? 'REPLAY ENDED' : 'DELAYED REPLAY';
-    if (statusEl) {
-      statusEl.textContent = `Sending replays to ${replayViewers.length} spectator(s) • Snapshot #${liveObs.seq} (${formatBytes(liveObs.size)})`;
-    }
-    if (controlsEl) controlsEl.classList.add('hidden');
-    return;
-  }
-
-  if (controlsEl) controlsEl.classList.remove('hidden');
-  if (prog) {
-    if (watchBtn) watchBtn.classList.add('hidden');
-    if (watchNowBtn) watchNowBtn.classList.add('hidden');
-    if (syncBtn) syncBtn.classList.remove('hidden');
-    if (bufSel) {
-      bufSel.classList.remove('hidden');
-      if (prog.bufferSeconds) bufSel.value = String(prog.bufferSeconds);
-    }
-    speedBtns.forEach((b) => {
-      b.classList.remove('hidden');
-      const sp = Number(b.dataset.speed);
-      b.classList.toggle('active', sp === prog.speed);
-    });
-    if (pill) {
-      pill.textContent = prog.reloading
-        ? 'SYNCING...'
-        : prog.matchEnded
-          ? 'MATCH ENDED'
-          : prog.paused
-            ? 'PAUSED'
-            : 'DELAYED REPLAY';
-    }
-    if (statusEl) {
-      const cur = formatGameLoops(prog.currentLoop);
-      const tot = formatGameLoops(prog.snapshotLoops);
-      const waitNote = prog.waitingForUpdate ? ' • buffering next snapshot...' : '';
-      statusEl.textContent = `${cur} / ${tot} • Snapshot #${prog.seq}${waitNote}`;
-    }
-  } else {
-    speedBtns.forEach((b) => b.classList.add('hidden'));
-    if (syncBtn) syncBtn.classList.add('hidden');
-    if (bufSel) {
-      bufSel.classList.remove('hidden');
-      bufSel.value = String(bufStat?.targetSec || state.observerBufferSeconds || 35);
-    }
-    if (bufStat?.buffering) {
-      if (pill) pill.textContent = 'BUFFERING';
-      if (statusEl) {
-        statusEl.textContent = `Delayed replay${myView?.reason ? ` (${myView.reason})` : ''}: buffering ${bufStat.bufferedSec} / ${bufStat.targetSec} s`;
-      }
-      if (watchBtn) watchBtn.classList.add('hidden');
-      if (watchNowBtn) {
-        watchNowBtn.classList.toggle('hidden', !bufStat.hasSnapshot && !liveObs.active);
-      }
-    } else if (liveObs.active) {
-      if (pill) pill.textContent = liveObs.matchEnded ? 'REPLAY READY' : 'DELAYED REPLAY';
-      if (statusEl) statusEl.textContent = `Replay ready (Snapshot #${liveObs.seq}): click to open in SC2`;
-      if (watchBtn) watchBtn.classList.remove('hidden');
-      if (watchNowBtn) watchNowBtn.classList.add('hidden');
-    } else {
-      if (pill) pill.textContent = 'DELAYED REPLAY';
-      if (statusEl) statusEl.textContent = `Delayed replay: buffering 0 / ${state.observerBufferSeconds || 35} s`;
-      if (watchBtn) watchBtn.classList.add('hidden');
-      if (watchNowBtn) watchNowBtn.classList.add('hidden');
-    }
-  }
+  const mine = (lobby?.spectators || []).find((sp) => sp.peerId === state.room.myPeerId)?.view;
+  const shown = mine && (lobby.status !== 'waiting' || !['live', 'checking'].includes(mine.mode));
+  const visible = Boolean(lobby && (state.liveView || shown));
+  bar.classList.toggle('hidden', !visible);
+  if (!visible) return;
+  const [cls, label, tip] = state.liveView ? liveViewLabel(state.liveView) : observerViewLabel(mine);
+  const pill = document.getElementById('view-pill');
+  pill.textContent = label;
+  pill.className = `mini-tag ${cls}`;
+  document.getElementById('view-status').textContent = tip;
 }
-
-document.getElementById('btn-gotv-watch')?.addEventListener('click', async () => {
-  const btn = document.getElementById('btn-gotv-watch');
-  btn.disabled = true;
-  try {
-    await api('/api/observer/watch', {});
-    toast('Opening the delayed replay in SC2...');
-  } catch (err) {
-    toast(err.message, 'error');
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-document.getElementById('btn-gotv-watch-now')?.addEventListener('click', async () => {
-  const btn = document.getElementById('btn-gotv-watch-now');
-  btn.disabled = true;
-  try {
-    await api('/api/observer/watch', { immediate: true });
-    toast('Opening the replay without a buffer...');
-  } catch (err) {
-    toast(err.message, 'error');
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-document.getElementById('btn-gotv-sync')?.addEventListener('click', async () => {
-  try {
-    await api('/api/observer/control', { action: 'jump_live' });
-    toast('Syncing to live snapshot...');
-  } catch (err) {
-    toast(err.message, 'error');
-  }
-});
-
-document.getElementById('gotv-buffer-select')?.addEventListener('change', async (e) => {
-  const sec = Number(e.target.value) || 35;
-  state.observerBufferSeconds = sec;
-  try {
-    await api('/api/observer/control', { action: 'buffer', bufferSeconds: sec });
-    toast(`Replay buffer set to ${sec} s`);
-  } catch (err) {
-    toast(err.message, 'error');
-  }
-});
-
-document.querySelectorAll('.gotv-speed-btn').forEach((btn) => {
-  btn.addEventListener('click', async () => {
-    try {
-      await api('/api/observer/control', { action: 'speed', speed: Number(btn.dataset.speed) });
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  });
-});
 
 // Boot
 connectWs();

@@ -26,7 +26,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | File | Responsibility |
 |---|---|
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
-| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Observer admission; serves `/info`, `/map`, `/interface`, `/live-replay` |
+| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Observer admission; serves `/info`, `/map`, `/interface` |
 | [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages and file uploads over the relay |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | UDP hole punching, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
@@ -38,7 +38,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
-| [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native and replay observing, saves replays |
+| [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native observing, saves replays |
 | [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | Turn tiers, `TurnCoordinator` (launch agreement between two or three PCs), start of the long-running helpers |
 | [src/sc2/guestInputUnlock.js](../src/sc2/guestInputUnlock.js) | Guest unlock, its watchdog and log, startup helper probe |
 | [src/sc2/pythonRuntime.js](../src/sc2/pythonRuntime.js) | Installs and verifies portable Python |
@@ -69,7 +69,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
 4. **Agreement.** `launch_prepare` opens the tunnels. The PCs measure their connections and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
-6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms. If someone watches the delayed replay, the lobby host also saves a replay snapshot after 6 s and then every 10 s.
+6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms.
 7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
 
 If any PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on every PC. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
@@ -82,7 +82,7 @@ If any PC cannot confirm a scaled turn length or an observed start, `launch_abor
 | Relay | Direct UDP with FEC | Reliable TCP-over-UDP (`SC2T` / `SC2F` / `SC2K`) on the same direct UDP path |
 | Live viewer, from the lobby host | None | Match history over the lobby WebSocket, or over direct UDP (`SC2T`, with a random token on every packet) in a relay lobby |
 
-**The cloud relay never carries match traffic.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator gets the delayed replay instead of the live view.
+**The cloud relay never carries match traffic.** In a relay lobby there is no fallback: without direct UDP the match cannot connect, and a spectator's view is `UNAVAILABLE`.
 
 ### Lobby list timing
 
@@ -135,6 +135,6 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 
 ## 5. Related documents
 - [Guest native input](GUEST_NATIVE_INPUT_SPEC.md): root cause, addresses, helper contract.
-- [Observer and referee guide](OBSERVER_AND_REFEREE_GUIDE.md): live view, replay fallback, engine findings.
+- [Observer and referee guide](OBSERVER_AND_REFEREE_GUIDE.md): live view, engine findings.
 - [Latency notes](LATENCY_OPTIMIZATION_NOTES.md): turn scaling, tunnel design, measurements.
 - [Roadmap](ROADMAP.md): what is not built yet.

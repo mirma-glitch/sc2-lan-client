@@ -269,13 +269,13 @@ test('RelayRoomDO relays host <-> peer WebSocket JSON messages and stores/stream
   assert.equal(toHost.to, 'host');
   assert.equal(toHost.batch[0].type, 'hello');
 
-  // Host -> Peer signaling message (e.g. observer_camera / live_replay_ready)
-  await roomDO.webSocketMessage(hostPair[1], JSON.stringify({ to: 'g_1234', batch: [{ type: 'live_replay_ready', seq: 3 }] }));
+  // Host -> Peer signaling message (e.g. observer_path)
+  await roomDO.webSocketMessage(hostPair[1], JSON.stringify({ to: 'g_1234', batch: [{ type: 'observer_path', token: 'ab' }] }));
   assert.equal(peerPair[1].sent.length, 1);
   const toPeer = JSON.parse(peerPair[1].sent[0]);
   assert.equal(toPeer.from, 'host');
   assert.equal(toPeer.to, 'g_1234');
-  assert.equal(toPeer.batch[0].type, 'live_replay_ready');
+  assert.equal(toPeer.batch[0].type, 'observer_path');
 
   // Peer close notifies host with 'bye'
   await roomDO.webSocketClose(peerPair[1]);

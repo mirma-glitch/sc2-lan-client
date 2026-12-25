@@ -229,26 +229,10 @@
                   <span id="room-autoswap-text"></span>
                 </div>
 
-                <!-- Observer Bar: native view, or delayed replay -->
-                <div id="room-gotv-bar" class="gotv-bar hidden">
-                  <div class="gotv-info">
-                    <span id="gotv-pill" class="mini-tag gotv-live">DELAYED REPLAY</span>
-                    <span id="gotv-status" class="gotv-status-text">Waiting for the first replay data...</span>
-                  </div>
-                  <div id="gotv-controls" class="gotv-controls">
-                    <button id="btn-gotv-watch" class="btn btn-primary btn-sm hidden">Watch in SC2</button>
-                    <button id="btn-gotv-watch-now" class="btn btn-secondary btn-sm hidden" title="Start without a buffer; playback pauses often to load more">Watch now</button>
-                    <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="0">Pause</button>
-                    <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="1">1x</button>
-                    <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="2">2x</button>
-                    <button class="btn btn-ghost btn-sm gotv-speed-btn" data-speed="4">4x</button>
-                    <button id="btn-gotv-sync" class="btn btn-secondary btn-sm">Sync Live</button>
-                    <select id="gotv-buffer-select" title="How far the replay stays behind the match" style="padding:4px 8px;font-size:12px;">
-                      <option value="20">Buffer: 20s</option>
-                      <option value="35" selected>Buffer: 35s</option>
-                      <option value="50">Buffer: 50s</option>
-                    </select>
-                  </div>
+                <!-- Spectator's own view: LIVE, WAITING, ENDED or UNAVAILABLE -->
+                <div id="room-view-bar" class="view-bar hidden">
+                  <span id="view-pill" class="mini-tag"></span>
+                  <span id="view-status" class="view-status-text"></span>
                 </div>
 
                 <!-- Players Section -->

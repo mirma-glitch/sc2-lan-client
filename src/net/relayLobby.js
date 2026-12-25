@@ -52,7 +52,7 @@ async function publishRoomMessage(topic, envelope, fetchImpl = null) {
 }
 
 /**
- * Uploads a map, observer interface mod, or live replay snapshot to the active relay
+ * Uploads a map or observer interface mod to the active relay
  * so NAT-bound hosts can share binary files without needing an open HTTP port.
  * Uses Cloudflare Worker `/api/room/:roomId/blob/:key` when `relayUrl` is configured,
  * falling back to `ntfy.sh` attachment uploads when empty.

@@ -418,13 +418,11 @@ test('LobbyHost: a launch with a spectator has a Virtual Observer, and the match
   assert.deepEqual([await canListen(voPort), await canListen(relayTcp)], [false, false]);
   assert.equal(o.last('launch_prepare') || o.last('turn_commit'), undefined, 'the spectator is not part of the launch');
 
-  // The spectator gets the match itself, not the replay.
-  assert.deepEqual([view(host).mode, host.replayViewers().length], ['live', 0]);
+  assert.equal(view(host).mode, 'live');
   await until(() => o.last('observer_launch'), 'live view');
   assert.deepEqual([o.last('observer_launch').turnMs, o.last('observer_launch').map.name], [62, 'M']);
   host.signalJoinGame(payload);
   await until(() => p.last('launch_join'), 'start');
-  assert.equal(o.last('observer_match_started'), undefined);
 
   // Verified needs the start gate and the observer.
   host.turn.report('host', { ok: true, turnMs: 62 });
@@ -536,10 +534,11 @@ test('LobbyHost: viewers join at the start or later, end alone, and get the whol
   late.send({ type: 'observer_ready', stream: late.last('observer_launch').stream });
   await until(() => late.bytes.length === 1, 'from the first record');
 
-  // The first one's SC2 fails: only they fall back to the replay.
+  // The first one's SC2 fails: only their view ends, with the reason.
   o.send({ type: 'observer_left', stream: o.last('observer_launch').stream, failed: true, reason: 'no luck' });
-  await until(() => o.last('observer_match_started'), 'replay instead');
-  assert.deepEqual([view(host).mode, view(host).reason, host.spectators[1].view.mode], ['replay', 'no luck', 'live']);
+  await until(() => view(host).mode === 'closed', 'ended');
+  assert.deepEqual([view(host).reason, host.spectators[1].view.mode], ['no luck', 'live']);
+  assert.match(host.chat.at(-1).text, /live view of O ended: no luck/);
   assert.equal(observer.stopped, false);
   host._syncViewers();
   assert.equal(host._viewers.size, 1, 'and they are not started again');
@@ -563,7 +562,7 @@ test('LobbyHost: viewers join at the start or later, end alone, and get the whol
   assert.equal(host._viewers.size, 0);
 });
 
-test('LobbyHost: a spectator from the relay gets a direct path or the replay, never match data by relay', async (t) => {
+test('LobbyHost: a spectator from the relay gets a direct path or UNAVAILABLE, never match data by relay', async (t) => {
   const l = await lobby(t, { lobbyPort: 7894, base: 6500 });
   const { host } = l;
   const [spec] = host.spectators;
@@ -583,7 +582,7 @@ test('LobbyHost: a spectator from the relay gets a direct path or the replay, ne
   path._set('ok');
   assert.deepEqual([view(host).mode, of('observer_launch').length], ['live', 1]);
   path._set('blocked');
-  assert.deepEqual([view(host).mode, host.virtual.observer.stopped], ['replay', false]);
+  assert.deepEqual([view(host).mode, host.virtual.observer.stopped], ['closed', false], 'ENDED, and the match goes on');
   assert.match(view(host).reason, /direct connection was lost/);
   assert.equal(of('observer_stop').length, 1);
 
@@ -592,9 +591,40 @@ test('LobbyHost: a spectator from the relay gets a direct path or the replay, ne
   assert.equal(of('observer_path').length, 2);
   assert.notEqual(of('observer_path')[1].token, of('observer_path')[0].token);
   host._viewerPaths.get(spec.peerId)._set('blocked');
-  assert.match(host.getState().spectators[0].view.reason, /no direct connection/);
+  const blocked = { mode: 'unavailable', reason: 'no direct connection to the lobby host' };
+  assert.deepEqual(host.getState().spectators[0].view, blocked, 'shown before the launch');
   await readyAgain(l);
   assert.equal(host.prepareLaunch().launchId.length > 0 && host.virtual, null);
+  assert.deepEqual(view(host), blocked);
+  assert.equal(host.chat.filter((c) => /O cannot watch this match live: no direct connection/.test(c.text)).length, 1);
+});
+
+test('LobbyHost: a path that fails during the launch gives UNAVAILABLE, told once', async (t) => {
+  const l = await lobby(t, { lobbyPort: 7889, base: 6620 });
+  const { host, p } = l;
+  const [spec] = host.spectators;
+  const sent = [];
+  host.peers.get(spec.peerId).ws = { isRelay: true, send: (m) => sent.push(m) };
+  host._syncViewers();
+  const admitted = admit(l);
+  await until(() => p.last('turn_propose'), 'the launch goes on');
+  assert.equal(view(host).mode, 'checking');
+  host._viewerPaths.get(spec.peerId)._set('blocked');
+  assert.equal((await admitted).native.role, 'host', 'the players start as agreed');
+  assert.deepEqual(view(host), { mode: 'unavailable', reason: 'no direct connection to the lobby host' });
+  assert.equal(host.chat.filter((c) => /cannot watch this match live/.test(c.text)).length, 1);
+  assert.equal(sent.some((m) => m.type === 'observer_launch'), false);
+});
+
+test('LobbyHost: without a second player a spectator waits, unless they could not watch anyway', async (t) => {
+  const { host, p } = await lobby(t, { lobbyPort: 7888, base: 6640 });
+  p.ws.close();
+  await until(() => host.slots[1].type === 'open', 'player gone');
+  const shown = () => host.getState().spectators[0].view;
+  assert.deepEqual(shown(), { mode: 'checking', reason: 'waiting for a second player' });
+  host.spectators[0].helperState = 'blocked_sac';
+  assert.equal(shown().mode, 'unavailable');
+  assert.match(shown().reason, /helper is not available on their PC/);
 });
 
 test('LobbyHost: a taken observer port means no observer, not a failed launch', async (t) => {
@@ -625,12 +655,12 @@ test('LobbyHost: who prevents the Virtual Observer, and why', async (t) => {
     const payload = host.prepareLaunch();
     assert.equal(host.virtual, null);
     assert.equal(payload.negotiateTurn, false, 'the 1v1 launch is as before');
+    assert.equal(view(host).mode, 'unavailable');
     assert.match(view(host).reason, why);
     host.signalJoinGame(payload);
-    await until(() => o.last('observer_match_started') && p.last('launch_join'), 'start');
-    assert.equal(o.last('launch_prepare'), undefined);
+    await until(() => p.last('launch_join'), 'start');
+    assert.equal(o.last('launch_prepare') || o.last('observer_launch'), undefined);
     assert.equal(p.last('launch_prepare').native, undefined);
-    assert.equal(host.replayViewers().length, 1);
   }
   const { host } = await lobby(t, { lobbyPort: 7910, base: 6520 });
   host.spectators.push({ ...host.spectators[0], peerId: 'second' });

@@ -58,9 +58,7 @@ test('An uploaded file is reused for 12 min, then uploaded again (the Worker del
 
 test('Simultaneous requests share one upload per file', async (t) => {
   const { host, uploads, peer } = setup(t);
-  host.publishLiveReplay(Buffer.from('replay'));
-
-  for (const handler of ['_handleMapRelayRequest', '_handleInterfaceRelayRequest', '_handleLiveReplayRelayRequest']) {
+  for (const handler of ['_handleMapRelayRequest', '_handleInterfaceRelayRequest']) {
     const before = uploads.length;
     const peers = [peer(), peer(), peer()];
     await Promise.all(peers.map((ws) => host[handler](ws)));

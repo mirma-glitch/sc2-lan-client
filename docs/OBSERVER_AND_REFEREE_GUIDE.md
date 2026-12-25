@@ -10,7 +10,7 @@ Up to 6 spectators can join a lobby. They take no player slot and need no Ready,
 
 | Role | Watching | Lobby rights |
 |---|---|---|
-| Observer | Live view, or the delayed replay with the reason | None |
+| Observer | Live view, or `UNAVAILABLE` with the reason | None |
 | Caster | Same, and shares their camera ([below](#following-the-casters-camera)) | None |
 | Referee | Same | Same role controls as the host: move peers between slots and roles, kick |
 
@@ -29,7 +29,14 @@ Their SC2 is not connected to the players. A [Virtual Observer](VIRTUAL_OBSERVER
 - The helper works on the SC2 match host's PC and on the spectator's PC.
 - The spectator runs a compatible app version and has a direct connection to the **lobby host**: the lobby connection itself or, for someone who joined through the relay, direct UDP. Match data never goes through the relay. In the second case the two see each other's IP address; the lobby chat says so.
 
-The lobby shows `LIVE`, `WAITING`, `DELAYED REPLAY` or `ENDED` for each spectator. Everyone without a live view gets the replay, with the reason.
+The lobby shows one of these for each spectator, with the reason. There is no fallback view.
+
+| State | Meaning |
+|---|---|
+| `WAITING` | Getting ready: a second player, the map or the direct connection is still missing |
+| `LIVE` | Can watch, or is watching |
+| `UNAVAILABLE` | Cannot watch this match. It does not block the launch |
+| `ENDED` | The view stopped: the direct connection was lost, SC2 failed, or the viewer closed it. It does not start again in the same match |
 
 ### Delay
 - Viewers who are in the lobby before the launch are usually within about a second. The app shows the current number.
@@ -54,7 +61,7 @@ Viewers can close SC2, crash or lose the network at any time. Turn gaps at the p
 | Viewer watches | 94 / 68 ms |
 | After the viewer's SC2 was killed | 93 / 65 ms |
 
-A viewer whose connection takes no data for 30 s is dropped and gets the replay.
+A viewer whose connection takes no data for 30 s is dropped and shown as `ENDED`.
 
 ### Match end
 The viewer sees the end as SC2 shows it, up to the "VICTORY!" screen with the winner's name, and closes SC2 whenever they like. Viewers who are behind still get the rest after the players have finished. If the lobby host's app disappears before anyone has won, the view plays what it has and then closes.
@@ -67,19 +74,9 @@ Measured with the earlier native Observer; a viewer's input reaches no player. T
 
 Both flag bits are needed: with Bit 10 alone, SC2 froze about 2 s into the match (2 of 2 runs).
 
-## 3. Delayed replay (fallback)
+## 3. Delayed replay (removed)
 
-One SC2 window plays replay snapshots of the running match.
-
-1. The SC2 on the lobby host's PC saves a snapshot after 6 s and then every 10 s (about 35 ms each), only while someone needs it.
-2. Spectators fetch it from `/live-replay`, or through the relay.
-3. SC2 opens once the buffer is full: 20, 35 (default) or 50 s. **Watch now** skips the wait, but playback then pauses often.
-4. Playback is paced by `RequestStep` at 22.4 loops/s, with Pause, 1x, 2x, 4x and **Sync Live**.
-5. A newer snapshot loads when less than `max(15 s, 1.5 x last load time)` is left and it adds at least 25 s.
-
-Loading replays from the start and fast-forwards, so there is a visible pause that grows in long games. It has no effect on the players' lockstep.
-
-*Retired 2026-12-25:* dual-buffer GOTV with two SC2 windows, the browser caster HUD, camera follow and the replay-bar hotkeys. The code is in git at `16033cb`.
+Removed 2026-12-25 in Phase 4a of the plan: replay snapshots of the running match, played in SC2 some seconds behind. The code is in git at `273f1ce`; an older version with two SC2 windows and a browser caster HUD is at `16033cb`. Finished matches are still saved to `replays/`.
 
 ## 4. How the native Observer works
 
@@ -160,5 +157,5 @@ From localhost captures; relevant to the planned wire-side virtual observer.
 
 ### Replays
 - `RequestSaveReplay` works during a match on both players' SC2s in 31-41 ms.
-- `RequestStartReplay` with `realtime: true` does not advance by itself; the app steps it.
+- `RequestStartReplay` with `realtime: true` does not advance by itself; it needs `RequestStep`.
 - `gameDurationLoops` can be 0 for very early snapshots.

@@ -10,7 +10,7 @@ It is written in Node.js with **zero `npm` dependencies**. A small memory helper
 - **Lobbies without port forwarding.** If a direct connection to the host fails, the lobby itself runs over a relay (a Cloudflare Worker, or `ntfy.sh` if no relay URL is set). See [What the relay does](#what-the-relay-does).
 - **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
 - **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay.
-- **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone without a direct connection to the lobby host gets a delayed replay.
+- **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone without a direct connection to the lobby host cannot watch; the lobby shows `UNAVAILABLE` and the reason.
 - **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, automatic map sync, chat, Ready gating, match history and saved replays.
 - **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.
 
@@ -69,7 +69,7 @@ Extract zip files first; the app does not read maps inside a zip.
 
 ## What the relay does
 
-The relay carries **lobby messages and files only** (maps, observer interfaces, replay snapshots). It never carries the game itself.
+The relay carries **lobby messages and files only** (maps, observer interfaces). It never carries the game itself.
 
 | How the Guest joined the lobby | Path of the match traffic |
 |---|---|

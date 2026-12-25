@@ -1,6 +1,6 @@
 # Virtual Observer: Wire Spec and PR 4 Plan
 
-Status: **Phases 0-3 and 3B built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
+Status: **Phases 0-3, 3B and 4a built. Two viewers at once passed with 4 SC2s (end of Phase 3B); the 20-minute match is deferred to Phase 5. Next: Phase 4b.** Written 2026-12-25 from the local probes Gate 0A, 0A-2 and Phase 0. Build `Base98745`.
 
 Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in captures only. **[open]** not tested. All evidence is from one PC over loopback, with matches under a minute: 4 maps, 62/100/150 ms turns, player names of 1 to 32 bytes including non-ASCII.
 
@@ -9,7 +9,7 @@ Evidence labels: **[proven]** a real SC2 accepted it. **[captured]** seen in cap
 - A **Node Virtual Observer (VO)** joins each match that has spectators as the third lobby member. It answers every turn, so no spectator can slow or stop the players.
 - The VO's Node process sends the players' turns to **any number of viewer SC2s**. Each one is fed by Node on the viewer's own PC and never connects to a player.
 - **Viewers should be in the lobby before launch.** Late arrivals can watch too (changed in Phase 3; they first had to wait for the next game), but a late SC2 starts at loop 0, plays at 1x and never catches up.
-- **The delayed replay is removed**, not kept as a fallback.
+- **The delayed replay is removed** (Phase 4a), not kept as a fallback.
 - **`src/sc2/helper/` stays unchanged for the core (Phases 1-3).** `observer_gate.py` already accepted one VO, and `observer_attach.py` already serves the viewers [proven]. A Lead Observer adds a second slot, and the unchanged gate accepts that too [proven]. No new executables in either case, so nothing changes for Smart App Control.
 - **Cloudflare carries signaling only.** Turn frames, maps and observer mods never go through it. A viewer without a direct path is `UNAVAILABLE`; there is no relay fallback.
 - **Maps and observer mods are sent only in LAN lobbies**, directly from the lobby host. In Global lobbies everyone must already have the same files.
@@ -373,8 +373,8 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 
 **Built 2026-12-25.** Differences from the text above:
 - The viewer's PC side is `src/liveViewer.js`; `observerStream.js` also has the direct UDP path (`DirectPath`, `SC2Tunnel` in stream-only mode with a token on every packet).
-- The viewer asks for the stream (`observer_ready`) after `observer_launch`, so no record can arrive before it is expected. Streams always start at the first record. There is no resume: after a lost connection the viewer gets the replay.
-- Joining during a match is allowed (section 1). The states are `LIVE`, `WAITING`, `ENDED` and, instead of `UNAVAILABLE`, `DELAYED REPLAY` until Phase 4a removes the replay.
+- The viewer asks for the stream (`observer_ready`) after `observer_launch`, so no record can arrive before it is expected. Streams always start at the first record. There is no resume: after a lost connection the view has `ENDED`.
+- Joining during a match is allowed (section 1). The states are `LIVE`, `WAITING`, `ENDED` and, since Phase 4a, `UNAVAILABLE`.
 - If the recording ends after one player left but without the other one's `12`, the feed makes up that goodbye, so that no "Waiting for players" box covers the result. Only a fake SC2 has seen this.
 - Not done: keeping the viewer's window in front while it loads.
 
@@ -437,6 +437,12 @@ Only after Phase 3 passes. One commit per step.
 - `public/`: the `gotv-*` bar in `index.html`, `app.js` and `styles.css`.
 - Tests: `test/liveObserver.test.js`, and the fallback cases in `nativeMesh.test.js`.
 - **Keep:** `RequestSaveReplay` and auto-save of the finished match, the "Last replay" UI, and `_getFullSnapshot()` (UI state, unrelated).
+
+**Built 2026-12-25** (unit tests only, no SC2 launched). Everything listed is gone.
+- Never had a view: `UNAVAILABLE`. Had one that failed, for example because the path was lost: `ENDED`. Both carry the reason, and the lobby chat says it once.
+- A spectator in a lobby without a second player is `WAITING`, not `UNAVAILABLE`, unless something on their side prevents watching.
+- A spectator's own bar shows `UNAVAILABLE` before the launch too.
+- The Worker still has its file storage (4e); its README names `/live-replay` until then.
 
 **4b. Three-SC2 mesh:** `LocalMeshRelay`, the Observer's tunnels, `mesh_signal`, `_startMeshTunnel` and the Observer part of the RTT negotiation. Keep the Observer launch in `launcher.js` and all of `src/sc2/helper/`.
 
