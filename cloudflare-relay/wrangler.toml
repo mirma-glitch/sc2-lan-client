@@ -13,3 +13,7 @@ class_name = "RelayRoomDO"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["LobbyDirectoryDO", "RelayRoomDO"]
+
+[observability.logs]
+enabled = true
+invocation_logs = true
