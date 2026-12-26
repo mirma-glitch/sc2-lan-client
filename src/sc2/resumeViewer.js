@@ -167,10 +167,11 @@ class ResumeViewer extends EventEmitter {
       await this._helper.ask('stop-replay', { loop: loop + 1 });
     } else {
       this._status('preparing', 'Opening the observer view...');
-      await this._helper.ask('live', { turnMs }, LIVE_MS);
+      const { perTurn, buffer } = await this._helper.ask('live', { turnMs }, LIVE_MS);
       this._check();
       this.live = true;
       feed.turnMs = turnMs;
+      feed.startPacing({ turnMs, perTurn, buffer, turn });
       feed.limit = Infinity;
     }
   }

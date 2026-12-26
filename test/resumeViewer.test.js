@@ -246,12 +246,13 @@ function setup(t, { hash = true, helperStep = () => {}, warm = {} } = {}) {
           if (cmd === 'arm') o.onEvent({ event: 'armed' });
           steps.push([cmd, ...Object.values(args), `up to turn ${feed.limit}`].join(' '));
           await helperStep(cmd);
+          return { perTurn: 371, buffer: 1472 };
         },
         close() { steps.push('helper closed'); },
       };
     },
   });
-  const feed = { ready: Promise.resolve(), whenPlaying: async () => {}, whenReceived: async () => {}, limit: null, turnMs: 62 };
+  const feed = { ready: Promise.resolve(), whenPlaying: async () => {}, whenReceived: async () => {}, limit: null, turnMs: 62, startPacing: (o) => steps.push(`pacing ${JSON.stringify(o)} up to turn ${feed.limit}`) };
   const log = { status: [], ended: [] };
   viewer.on('status', (s) => log.status.push(`${s.phase}: ${s.message}`));
   viewer.on('ended', (info) => log.ended.push(info));
@@ -275,6 +276,7 @@ test('viewer: every step in order; player_id 0; turns are passed on only up to t
     'wait-stop 1289 up to turn 41', 'pace 1 up to turn 41',
     'wait-stop 1344 up to turn 49', 'wait-stop 1345 up to turn 50', 'stop-replay 1345 up to turn 50',
     'wait-stop 1352 up to turn 57', 'live 91 up to turn 57',
+    'pacing {"turnMs":91,"perTurn":371,"buffer":1472,"turn":58} up to turn 57',
   ]);
   assert.deepEqual([s.viewer.live, s.viewer.complete, s.feed.limit, s.feed.turnMs], [true, true, Infinity, 91]);
   assert.equal(s.log.status.at(-1), 'in_game: Observing M live, resumed at 1:00');
@@ -338,7 +340,13 @@ test('spectator: gets earlier and later marks of its own stream; a retry starts 
   v.mark({ stream: 7, mark: MARKS[3] });
   assert.deepEqual(made[0].marks, ['bulk', 'bulkEnd', 'takeover']);
   assert.deepEqual([made[0].options.targetLoop, made[0].options.replayPath], [1344, 'r']);
+  const first = made[0].options.feed;
+  first.startPacing({ turnMs: 91, perTurn: 371, buffer: 1472, turn: 58 });
+  first._pacer.take = () => 50;
+  first._pace(59);
+  assert.ok(first._holdTimer);
   launch(2, []);
   await settle();
+  assert.deepEqual([first._holdTimer, first._pacer, made[1].options.feed._pacer], [null, null, null], 'nothing of the old view is left');
   assert.deepEqual([made.length, made[0].killed, made[1].marks.length], [2, true, 0]);
 });

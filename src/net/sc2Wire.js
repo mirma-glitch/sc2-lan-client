@@ -180,12 +180,14 @@ function buildTurn({ seq, ack, sender, hash, payload = Buffer.alloc(0) }) {
  */
 const COUNTDOWN = Buffer.from('0f0f100f', 'hex');
 
-/** A turn of a player with the countdown added. Throws for anything else. */
-function withCountdown(frame) {
+/** A turn of a player with events added in front. Throws for anything else. */
+function withEvents(frame, events) {
   const turn = parseTurn(frame);
   if (!turn || turn.relayed) throw new Error('not a turn of a player');
-  return buildTurn({ ...turn, payload: Buffer.concat([COUNTDOWN, turn.payload]) });
+  return buildTurn({ ...turn, payload: Buffer.concat([events, turn.payload]) });
 }
+
+const withCountdown = (frame) => withEvents(frame, COUNTDOWN);
 
 /**
  * Kind of a turn payload, or null for anything else (commands, chat, ready, state blob...).
@@ -570,7 +572,7 @@ module.exports = {
   parseOffer, withOfferPort,
   opcode, seqOf, ackOf, senderOf, next, newer, unwrap,
   buildShort,
-  turnHeader, parseTurn, buildTurn, withCountdown, eventKind, sharedEnding,
+  turnHeader, parseTurn, buildTurn, COUNTDOWN, withEvents, withCountdown, eventKind, sharedEnding,
   buildHello, parseHello, buildJoin, parseJoin, parseRoster, resumedName, rewriteRoster,
   parseLobbySeed, withLobbySeed, memberSeed, nextLobbySeed,
   buildLoad, parseLoad, buildLeave, parseLeave,

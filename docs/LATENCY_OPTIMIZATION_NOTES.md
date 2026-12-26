@@ -71,6 +71,30 @@ At 150 ms turns the motion used to rush and then freeze within every turn. At 25
 - **Not saved by SC2:** after a clean quit with 1024 set, SC2 had rewritten `Variables.txt` without it, so later matches start from 0.
 - **Not tested:** two real PCs, packet loss, other frame rates, long matches, and a native Observer in the match.
 
+### Spectator pacing in resumed matches (built)
+
+`viewerPacer.js`, used by `viewerFeed.js` on the spectator's PC. It only changes when a turn is delivered: no memory access, nothing sent to the players.
+
+**Why:** SC2 runs its loops faster while its next turn is already there. A spectator who is behind always has it, so SC2 runs ahead of its own turn timer and then stands still until the next turn is due: 7-14% of the time at 78 and 143 ms. Without the next turn SC2 runs at about 98% and gains slack again.
+
+**How:** it estimates that slack from the times of SC2's own turn frames. Below 35% of a turn it holds the next turn for 0.55 turn; above 65% it delivers at once.
+- **On** when the next turn is already here as SC2 asks for it, and for 8 turns after the last time it was. At 65 and 91 ms two turns must be waiting: SC2 is even there by itself, and pacing would only add 14-32 ms (model). A spectator who keeps up is therefore not held.
+- **Fallback:** a hold covers one turn and is over after two turn lengths whatever happens. An error or bad value turns pacing off for that match. Without values from the helper it never starts.
+- Resumed matches only, from the live mark on. Turn length, turn value and `ClientTurnBuffer` come from the helper's reply to `live`.
+
+**Results** (one PC, three SC2s, 2026-12-26; about 10 s per run, 137-144 FPS; the spectator was stopped for 2 s to make it fall behind, except where noted):
+
+| Turn, one-way delay | Frozen, unpaced (earlier runs) | Frozen, paced | After the first 1.5 s | Turns held before / after falling behind |
+|---|---|---|---|---|
+| 65 ms, 15 ms | 0% | 0.09-0.11%, longest 14 ms | 0% | 0% / 66% |
+| 78 ms, 25 ms | 6.6-7.2% | 0.12%, longest 15 ms | 0% | 0% / 95% |
+| 78 ms, behind from the 3-2-1 on | 7.2% | 0% | 0% | - / 98% |
+| 91 ms, 45 ms | 0% | 0.16%, longest 7 ms | 0% | 0% / 66% |
+| 143 ms, 75 ms | 12.3-13.0% | 0.17%, longest 8 ms | 0.09%, longest 6 ms | 0% / 100% |
+| 91 ms, on time, countdown off | - | 0.05%, longest 6 ms | - | 0% / - |
+
+**Limits:** 143 ms keeps a small rest, because its buffer value (1024) loses slack even while a turn is held. Normal matches are not paced.
+
 ### Engine details
 - `0x12608 = 1000 / session[+0xB0]`; `+0xB0` = 16 turns/s, set as a constant in the LAN config builder at `0x0157F160`.
 - The `136xx` fields belong to a static object at `0x05686370`: `136A4` = game-loop length, `136B0` = turn length, `136AC` = loop budget (fixed-point, `0x1000` = 1.0).

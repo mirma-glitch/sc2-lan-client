@@ -5,6 +5,8 @@ const net = require('net');
 const { EventEmitter } = require('events');
 const wire = require('./sc2Wire');
 const { PlayerLink } = require('./virtualObserver');
+const { ViewerPacer } = require('./viewerPacer');
+const { CountdownLock } = require('./countdownLock');
 
 /**
  * Plays a match history into the SC2 on a viewer's PC. It imitates the match's members on
@@ -53,8 +55,13 @@ const listenTcp = (port) => new Promise((resolve, reject) => {
  */
 class ViewerFeed extends EventEmitter {
   /** @param {boolean} [o.resumed]  a resumed match: the ResumeViewer says by `limit` how far to play */
-  constructor({ turnMs, members = ['host', 'guest'], firstPort = FIRST_PORT, resumed = false }) {
+  constructor({ turnMs, members = ['host', 'guest'], firstPort = FIRST_PORT, resumed = false, now = () => performance.now() }) {
     super();
+    this._now = now;
+    this._pacer = null; // see startPacing()
+    this._hold = null; // { turn, until, over }: `turn` is passed on at `until`; those after it with the viewer's next frame, or at `over`
+    this._holdTimer = null;
+    this._lock = new CountdownLock({ resumed });
     this.turnMs = turnMs;
     this.name = NAME;
     /**
@@ -124,6 +131,7 @@ class ViewerFeed extends EventEmitter {
   }
 
   _close() {
+    this._stopPacing();
     for (const { reject } of this._waiting.splice(0)) reject(new Error('the live view was stopped'));
     clearInterval(this._announcer);
     close(this._udp);
@@ -198,6 +206,59 @@ class ViewerFeed extends EventEmitter {
     this._pump();
   }
 
+  /**
+   * From turn `turn` on, times what is passed on so that this SC2 runs evenly: see ViewerPacer. Only
+   * for a resumed match, whose turn values are known. Without a decision, turns go out as always.
+   */
+  startPacing(values) {
+    this._stopPacing();
+    if (this._stopped || this._finished) return;
+    try {
+      this._pacer = new ViewerPacer(values);
+    } catch { /* unknown values: normal delivery */ }
+  }
+
+  _stopPacing() {
+    this._pacer = null;
+    this._release();
+  }
+
+  _release() {
+    clearTimeout(this._holdTimer);
+    this._holdTimer = null;
+    this._hold = null;
+  }
+
+  /** The viewer's SC2 has just sent its frame for `turn`, so a hold for the turn before is over. */
+  _pace(turn) {
+    this._release();
+    if (!this._pacer || turn <= this._pacer.firstTurn) return;
+    let ms;
+    try {
+      const ahead = Math.min(...this._all().map((m) => (m.gone ? Infinity : m.newest - turn + 1)));
+      ms = this._pacer.take(this._now(), turn, ahead);
+    } catch {
+      ms = NaN;
+    }
+    if (!(ms >= 0 && ms < this._pacer.turnMs)) this._stopPacing(); // never again in this match
+    else if (ms > 0) {
+      const now = this._now();
+      this._hold = { turn, until: now + ms, over: now + 2 * this._pacer.turnMs };
+      this._holdTimer = setTimeout(() => {
+        this._hold.until = -Infinity;
+        this._holdTimer = setTimeout(() => { this._release(); this._pump(); }, 2 * this._pacer.turnMs - ms);
+        this._pump();
+      }, ms);
+    }
+  }
+
+  /** The last turn that pacing lets through now. Should the timer fail, any new record will do. */
+  get _paced() {
+    const now = this._now();
+    if (!this._hold || now >= this._hold.over) return Infinity;
+    return now < this._hold.until ? this._hold.turn - 1 : this._hold.turn;
+  }
+
   whenPlaying() { return this._when(() => this.playing); }
 
   /** Every member's turns up to `turn` have arrived here. */
@@ -267,6 +328,7 @@ class ViewerFeed extends EventEmitter {
     const turn = wire.unwrap(wire.seqOf(frame), this._viewerTurn ?? this._start.joinTurn);
     if (this._viewerTurn !== null && turn <= this._viewerTurn) return; // the same turn on another link
     this._viewerTurn = turn;
+    this._pace(turn);
     const fields = this.playing && wire.lastCamera(wire.parseTurn(frame)?.payload ?? NONE);
     if (fields) this.emit('camera', fields);
     this._pump();
@@ -346,10 +408,18 @@ class ViewerFeed extends EventEmitter {
         this._leaveNow(needed, n);
         continue;
       }
+      if (n > this._paced) return undefined;
+      this._passLock(n, needed.filter((m) => PLAYERS.includes(m.name) && m.early !== n));
       for (const m of needed) if (m.early !== n) m.link.send(this._turnFor(m, n));
       for (const m of this._all()) m.turns.delete(n);
       this._next += 1;
     }
+  }
+
+  /** Adds to turn `n` what the 3-2-1 needs. */
+  _passLock(n, players) {
+    const events = this._lock.turn(n, players.map((m) => ({ name: m.name, payload: wire.parseTurn(m.turns.get(n))?.payload ?? NONE })), this.turnMs);
+    if (events && players.length) players[0].turns.set(n, wire.withEvents(players[0].turns.get(n), events));
   }
 
   _turnFor(m, n) {
@@ -399,6 +469,7 @@ class ViewerFeed extends EventEmitter {
 
   _finish(cut) {
     this._finished = true;
+    this._stopPacing();
     this.emit('finished', { cut });
   }
 

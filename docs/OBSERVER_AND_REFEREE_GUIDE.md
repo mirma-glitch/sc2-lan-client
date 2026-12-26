@@ -41,6 +41,7 @@ The lobby shows one of these for each spectator, with the reason. There is no fa
 ### Delay
 - Viewers who are in the lobby before the launch are usually within about a second. The app shows the current number.
 - **It never shrinks.** SC2 plays the record at normal speed only, so every hitch adds to it.
+- **In a resumed match, the turns of a spectator who is behind are timed for even motion** ([details](LATENCY_OPTIMIZATION_NOTES.md#spectator-pacing-in-resumed-matches-built)). That adds no growing delay.
 - **Joining during a match works, from the first turn.** That viewer stays behind by the time already played plus loading: 24 s when joining about 3 s into play.
 
 ### Following the Caster's camera

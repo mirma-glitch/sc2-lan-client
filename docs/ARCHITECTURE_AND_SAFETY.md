@@ -39,6 +39,8 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/virtualObserver.js](../src/net/virtualObserver.js) | Virtual Observer: joins a match with spectators as its third member without an SC2 and answers every turn; keeps the match history for viewers. A second one, `LeadObs`, carries the Caster's camera ([plan](VIRTUAL_OBSERVER_PLAN.md)) |
 | [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, UDP path for relay lobbies |
 | [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players and `LeadObs` towards the viewer's SC2, on ports from 5740 up; reads the Caster's camera |
+| [src/net/countdownLock.js](../src/net/countdownLock.js) | Makes a spectator's SC2 leave the 3-2-1 in the same turn as the players |
+| [src/net/viewerPacer.js](../src/net/viewerPacer.js) | Decides when a spectator of a resumed match gets its next turn, for even motion |
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
@@ -106,7 +108,15 @@ Before step 6, any mismatch, failed check or write closes both SC2s and starts a
 2. The history does not say what a turn is worth. The coordinator sends that separately as marks (`resume_mark`): bulk start and end, takeover, live. Each names a turn and the loop it starts at.
 3. The spectator's PC needs the same replay and map. Its SC2 loads the replay as `player_id` 0, which shows both players' vision from the first frame.
 4. It is fed turns only up to the next mark. Once it stands on that loop, `resume-view` makes the change, after the same 8 checks. One loop after the takeover it ends SC2's playback of the replay; at the live mark it opens the observer view and sets the live turn length.
-5. From then on it is a normal live view. Someone who comes late or loads slowly stays that far behind.
+5. From then on it is a normal live view. Someone who comes late or loads slowly stays that far behind, and `viewerPacer` times that spectator's turns for even motion ([how](LATENCY_OPTIMIZATION_NOTES.md#spectator-pacing-in-resumed-matches-built)).
+
+**The 3-2-1 on a spectator's PC (`countdownLock`).** SC2 goes on at the first "countdown done" event (`100d`) of any member. A spectator's SC2 also counts its own, which the players never get. SC2 sends it by the clock (about 4.35 s) while turns can hitch, so it could come turns before the players', and that spectator was then ahead of the real match for good. A fixed delay would not cure this: SC2 takes turns no faster than it needs them, so any hitch during the 3-2-1 still brings the event too early.
+- The spectator's feed therefore locks the game with player state 0 (`0f00`) in the turn after the 3-2-1 starts, and unlocks it (`1000`) in the very turn of the players' first `100d`. Turns decide, not time. The 3-2-1 looks the same.
+- This holds for normal and resumed matches. In a normal match SC2 starts the 3-2-1 by itself once both players have sent "loaded" (`04`); in a resumed one it was put into a turn (`0f0f100f`).
+- Only what the spectator's own SC2 receives is changed: not the history, not the players' turns.
+- `100d` counts only at the start of a payload or behind events of known length. Anywhere else the two bytes may be part of something else, and nothing that comes later settles it: a player sends `100d` again after someone leaves. It is never guessed: without a clear `100d` in the same turn, the live view closes with "the end of the countdown was unclear in the match data" before that turn is passed on.
+- Only the two players count. A Lead Observer also sends "loaded" and `100d`, as repeats of theirs; both are passed on but neither start nor end the lock.
+- If a player leaves, it unlocks, because only the result is still to come. If no `100d` comes within 15 s of turns (pauses not counted), it never unlocks by itself: the live view closes with "the end of the countdown was not found in the match data". Only that spectator is affected.
 
 If the players start again, the viewers do too. An app without this feature shows its spectator the reason and does not block the launch.
 
