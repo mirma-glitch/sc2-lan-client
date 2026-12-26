@@ -123,6 +123,26 @@ test('barrier: gives the recorder every frame, also those it holds back, and sta
   assert.deepEqual(recorder.history.records, []);
 });
 
+test('recorder: a viewer gets the 3-2-1 once, with the same turn as the players, on either PC', () => {
+  for (const side of ['host', 'guest']) {
+    const recorder = new ResumeRecorder({ side });
+    const barrier = new TurnBarrier({ recorder });
+    const from = (who, bytes) => (who === side ? barrier.outgoing('1', bytes) : barrier.incoming('1', bytes));
+    recorder.hostUdp(offer());
+    from('host', Buffer.concat([hex(frames.helloReply), LOBBY, ROSTER]));
+    for (let n = J; n <= J + 6; n++) {
+      if (n === J + 4) barrier.countdown(J + 4);
+      from('guest', turnOf(GUEST, n, hex('ab')));
+      from('host', turnOf(HOST, n, hex('ab')));
+    }
+    assert.equal(recorder.error, null);
+    const withIt = recorder.history.records.filter((r) => r.type === 'turn' && wire.parseTurn(r.frame)?.payload.toString('hex') === '0f0f100fab');
+    assert.deepEqual(withIt.map((r) => [r.member, r.turn]), [['host', J + 4]]);
+    const { hash } = wire.parseTurn(withIt[0].frame);
+    assert.equal(hash, wire.parseTurn(turnOf(HOST, J + 4)).hash, "the players' hash stays");
+  }
+});
+
 // --- The feed ---------------------------------------------------------------------------------------
 
 test('feed: a resumed match has a limit, other matches have none', async () => {
@@ -168,7 +188,7 @@ function coordinator(opts, { failFirst = false } = {}) {
     },
   });
   return new ResumeCoordinator({
-    players: [side(true), side(false)], targetLoop: 6000, countdownSeconds: 0, wait: async () => {}, measureRtt: async () => ({ medianMs: 90, p90Ms: 95 }), ...opts,
+    players: [side(true), side(false)], targetLoop: 6000, countdown: false, wait: async () => {}, measureRtt: async () => ({ medianMs: 90, p90Ms: 95 }), ...opts,
   });
 }
 

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { RESUME_PROTOCOL } = require('../src/sc2/resumeCoordinator');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { LocalAppDaemon } = require('../src/server');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
@@ -41,7 +42,7 @@ function makeHost(t, opts = {}) {
   return { host, file };
 }
 
-function join(host, name, { preferRole, helperState = 'ok', resume = 1, resumeViewer = 1 } = {}) {
+function join(host, name, { preferRole, helperState = 'ok', resume = RESUME_PROTOCOL, resumeViewer = 1 } = {}) {
   const ws = Object.assign(new EventEmitter(), { remoteAddress: '10.0.0.2', sent: [], send(m) { this.sent.push(m); }, close() {} });
   host._handleWsConnection(ws);
   const say = (msg) => ws.emit('message', JSON.stringify(msg));
@@ -67,7 +68,7 @@ test('lobby: a replay is checked when it is chosen', (t) => {
   assert.deepEqual([resume.loop, resume.mapFileName, resume.countdownSeconds, resume.players[1].name], [6000, 'UnitTestMap.SC2Map', 3, 'Ben']);
   assert.ok(!JSON.stringify(host.getState()).includes('fullPath'));
   host.setResume({ ...file('a.SC2Replay', makeReplay()), loop: 6000, countdownSeconds: 99 });
-  assert.equal(host.resume.countdownSeconds, 10);
+  assert.equal(host.resume.countdownSeconds, 3, 'only on or off: an older setting of 5 or 10 means on');
   host.status = 'in_game';
   assert.throws(() => host.setResume(null), /running/);
   host.status = 'waiting';
@@ -89,9 +90,9 @@ test('lobby: what a resumed match needs, each with its reason', (t) => {
   alex.say({ type: 'files_checked', replay: 'ok', replaySha256: sha256 });
   assert.equal(blocker(host), null);
 
-  host.peers.get(alex.peerId).resume = undefined;
+  host.peers.get(alex.peerId).resume = 1; // before SC2's own countdown
   assert.match(blocker(host), /Alex uses an app version that cannot resume/);
-  host.peers.get(alex.peerId).resume = 1;
+  host.peers.get(alex.peerId).resume = RESUME_PROTOCOL;
   host.slots[1].helperState = 'blocked_sac';
   assert.match(blocker(host), /memory helper on Alex's PC/);
   host.slots[1].helperState = 'ok';

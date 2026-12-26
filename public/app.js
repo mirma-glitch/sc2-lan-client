@@ -913,7 +913,7 @@ function renderResume(lobby, isHost) {
       replaySel.dataset.options = options;
       replaySel.value = chosen;
       if (resume && !timeEl.value) timeEl.value = formatGameTime(resume.loop);
-      countdownSel.value = String(resume?.countdownSeconds ?? state.config?.resumeCountdownSeconds ?? 3);
+      countdownSel.value = (resume?.countdownSeconds ?? state.config?.resumeCountdownSeconds ?? 3) > 0 ? '3' : '0'; // saved values of 5 or 10 mean "on"
     }
   }
   document.getElementById('room-resume-banner').classList.toggle('hidden', !resume);
@@ -921,7 +921,7 @@ function renderResume(lobby, isHost) {
   const [one, two] = resume.players;
   document.getElementById('room-resume-text').textContent = `Resuming ${resume.fileName} at ${formatGameTime(resume.loop)} of ${formatGameTime(resume.loops)}. `
     + `Player 1 takes over ${one.name} (${one.race}), Player 2 takes over ${two.name} (${two.race}).`
-    + (resume.countdownSeconds ? ` ${resume.countdownSeconds} s countdown.` : '');
+    + (resume.countdownSeconds ? ' StarCraft II counts down 3-2-1 first.' : '');
 }
 
 function renderMaps() {

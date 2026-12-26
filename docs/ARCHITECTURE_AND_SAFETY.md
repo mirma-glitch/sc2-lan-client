@@ -95,7 +95,7 @@ The host chooses a replay and a moment. Player 1 takes over the replay's player 
 2. **Playback:** 8 single loops, then turns of 128 loops, the rest, and 8 single loops. Before SC2 is changed, both tunnels hold back every turn after an agreed one (`stopTurn`). They let them go only after both SC2s are back to normal.
 3. **Gate 1:** same loop, nothing left over, at least 4 turns compared, all hashes equal. Turns up to loop 8 are not compared: the one before loop 0 differs in every match.
 4. Both must have sent the same number of turns; then `TakeOver` and 8 loops. **Gate 2** compares again.
-5. The input unlock runs and its watchdog starts on both PCs, then the turn length is set (65, 78, 91 or 143 ms by ping). The game stands still until the countdown (0-10 s, `resumeCountdownSeconds`, default 3) is over.
+5. The input unlock runs and its watchdog starts on both PCs, then the turn length is set (65, 78, 91 or 143 ms by ping). Both SC2s then go live. If the countdown is on (`resumeCountdownSeconds` above 0, the default), the tunnels add the event `0f 0f 10 0f` to the second live turn, the same one on both PCs: SC2 shows its own 3-2-1 and holds the game for about 4.4 s. Viewers get the event with the recorded turn.
 6. Both start; the lobby host waits one way of the ping so that they start together. From here on it is a normal match.
 
 Before step 6, any mismatch, failed check or write closes both SC2s and starts again, 3 tries at most. It never goes on. SC2 cannot save a replay of a resumed match.

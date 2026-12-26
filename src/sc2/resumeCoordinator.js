@@ -2,7 +2,7 @@
 
 const { clock } = require('./resumePlayer');
 
-const RESUME_PROTOCOL = 1;
+const RESUME_PROTOCOL = 2; // 2: SC2's own countdown
 const MAX_TRIES = 3;
 const BULK_LOOPS = 128; // more is no faster: from here on the PC is the limit, not the network
 const LEAD_LOOPS = 8; // played one by one before and after the bulk
@@ -13,7 +13,7 @@ const UNKNOWN_RTT_MS = 200;
 const SETTLE_TRIES = 5;
 const ALIGN_TRIES = 10;
 const GATE_TURNS = 4; // compared at least
-const MAX_COUNTDOWN_S = 10;
+const COUNTDOWN_S = 3; // SC2's own; it cannot be set
 
 /**
  * Turn lengths for live play and up to which round trip each is used: a turn has to be about 25 to
@@ -48,7 +48,7 @@ class RetryError extends Error {}
  * in a ResumePlayer; `call(name, args)` of a player runs one step there and resolves with its result.
  *
  *   start, load, join -> Step -> bulk playback -> Step -> gate 1 -> same number of turns -> TakeOver
- *   -> gate 2 -> unlock input -> live turn length -> countdown -> go
+ *   -> gate 2 -> unlock input -> live turn length -> SC2's 3-2-1 ready -> go
  *
  * Until `go`, SC2 only moves when told to, so both PCs can always be compared at a standstill. If
  * anything is not as expected, both SC2s are closed and a new try starts; nothing is patched up.
@@ -63,8 +63,8 @@ class ResumeCoordinator {
    * @param {{ call: Function }[]} opts.loadOrder  the same two, the SC2 Match Host first
    * @param {() => Promise<object|null>} opts.measureRtt  see summarizeRtt()
    */
-  constructor({ players, loadOrder = players, targetLoop, countdownSeconds = 3, measureRtt = async () => null, onMark = () => {}, onRetry = () => {}, log = () => {}, wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) }) {
-    Object.assign(this, { players, loadOrder, targetLoop, countdownSeconds, measureRtt, onMark, onRetry, log, _wait: wait });
+  constructor({ players, loadOrder = players, targetLoop, countdown = true, measureRtt = async () => null, onMark = () => {}, onRetry = () => {}, log = () => {}, wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) }) {
+    Object.assign(this, { players, loadOrder, targetLoop, countdown, measureRtt, onMark, onRetry, log, _wait: wait });
     this.turnMs = null;
     this._cancelled = null;
     this._cancel = null;
@@ -130,7 +130,8 @@ class ResumeCoordinator {
     this._tell(this.onMark, { kind: 'live', turn, loop, turnMs: this.turnMs });
     await this._both('unlock');
     await this._both('setLive', { turnMs: this.turnMs });
-    await this._countdown();
+    // The live turn itself is on both PCs already, so the next one is the first that can carry it.
+    if (this.countdown) await this._both('countdown', { turn: turn + 1 });
     this._live = true; // one SC2 may be running from here on, so there is no way back
     await this._goTogether();
   }
@@ -241,15 +242,6 @@ class ResumeCoordinator {
 
   // --- Going live ---
 
-  async _countdown() {
-    for (let seconds = Math.min(MAX_COUNTDOWN_S, this.countdownSeconds); seconds > 0; seconds--) {
-      const told = this._both('countdown', { seconds });
-      told.catch(() => {});
-      await this._race(this._wait(1000));
-      await told;
-    }
-  }
-
   /** The other PC gets the message one way later, so this one waits that long. */
   async _goTogether() {
     const [here, there] = this.players;
@@ -258,5 +250,5 @@ class ResumeCoordinator {
 }
 
 module.exports = {
-  ResumeCoordinator, selectResumeTurn, loopBlocker, RESUME_PROTOCOL, MAX_COUNTDOWN_S, MAX_TRIES,
+  ResumeCoordinator, selectResumeTurn, loopBlocker, RESUME_PROTOCOL, COUNTDOWN_S, MAX_TRIES,
 };

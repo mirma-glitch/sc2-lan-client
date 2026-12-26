@@ -1741,7 +1741,7 @@ class LocalAppDaemon {
       players: [player, remote],
       loadOrder: launchPayload.swapSc2Host ? [remote, player] : [player, remote],
       targetLoop: resume.loop,
-      countdownSeconds: resume.countdownSeconds,
+      countdown: resume.countdownSeconds > 0,
       measureRtt: async () => summarizeRtt((await tunnel.measureRtt()) || []),
       onMark: (mark) => lobby.addResumeMark(mark),
       onRetry: () => lobby.restartResumeView(),

@@ -21,7 +21,7 @@ const {
 const {
   DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator,
 } = require('../sc2/turnInterval');
-const { RESUME_PROTOCOL, MAX_COUNTDOWN_S, loopBlocker } = require('../sc2/resumeCoordinator');
+const { RESUME_PROTOCOL, COUNTDOWN_S, loopBlocker } = require('../sc2/resumeCoordinator');
 const { readReplay, resumeBlocker } = require('../replay/replayFile');
 
 const MAX_SPECTATORS = 6;
@@ -1224,7 +1224,7 @@ class LobbyHost extends EventEmitter {
         loops: info.loops,
         mapFileName: info.mapFileName,
         players: info.players.map(({ name, race }) => ({ name, race })),
-        countdownSeconds: Math.min(MAX_COUNTDOWN_S, Math.max(0, Math.round(Number(replay.countdownSeconds) || 0))),
+        countdownSeconds: Number(replay.countdownSeconds) > 0 ? COUNTDOWN_S : 0, // on or off
       };
       if (before !== this.resume.sha256) for (const peer of this.peers.values()) peer.files.replay = null;
       const [one, two] = info.players;

@@ -244,9 +244,9 @@ class ResumePlayer extends EventEmitter {
     await this._ask('live', { turnMs });
   }
 
-  _countdown({ seconds }) {
-    if (!isCount(seconds, 60)) throw new Error('bad countdown');
-    this._status('countdown', seconds ? `Resuming in ${seconds}...` : 'Go!');
+  /** SC2 itself then shows 3-2-1 and stops the game for it. */
+  _countdown({ turn }) {
+    this.tunnel.barrier.countdown(turn);
   }
 
   async _go() {

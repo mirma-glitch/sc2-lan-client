@@ -47,7 +47,7 @@ function fakeMatch({ wrong = () => {} } = {}) {
 }
 
 const coordinate = (match, opts = {}) => new ResumeCoordinator({
-  players: match.players, targetLoop: 6000, countdownSeconds: 0, wait: async () => {}, measureRtt: async () => ({ medianMs: 90, p90Ms: 95 }), ...opts,
+  players: match.players, targetLoop: 6000, countdown: false, wait: async () => {}, measureRtt: async () => ({ medianMs: 90, p90Ms: 95 }), ...opts,
 });
 
 test('resume: both players go through every step in order and stand on the same loop at the takeover', async () => {
@@ -55,16 +55,42 @@ test('resume: both players go through every step in order and stand on the same 
   let atTakeover;
   const inner = m.players[0].call;
   m.players[0].call = (name, args) => { if (name === 'takeOver') atTakeover = m.state().map((s) => [s.loop, s.sent]); return inner(name, args); };
-  await coordinate(m, { countdownSeconds: 3 }).run();
+  await coordinate(m, { countdown: true }).run();
   assert.deepStrictEqual(m.order().filter((x) => x !== 'report'), [
     'start', 'load', 'join', 'step',
     'hold', 'bulkOn', 'waitStop', 'bulkOff', 'release', // turns of 128 loops
     'hold', 'bulkOn', 'waitStop', 'bulkOff', 'release', // the rest in one turn
-    'step', 'takeOver', 'step', 'step', 'step', 'unlock', 'setLive', 'countdown', 'countdown', 'countdown', 'go',
+    'step', 'takeOver', 'step', 'step', 'step', 'unlock', 'setLive', 'countdown', 'go',
   ]);
   assert.strictEqual(atTakeover[0][0], 6000);
   assert.deepStrictEqual(atTakeover[0], atTakeover[1]);
   assert.strictEqual(m.log.filter((x) => x.endsWith(':go')).length, 2);
+});
+
+test('resume: both SC2s get the 3-2-1 with the same turn, one that neither has sent; none if it is off', async () => {
+  for (const countdown of [true, false]) {
+    const m = fakeMatch();
+    const turns = [];
+    let sent;
+    for (const p of m.players) {
+      const inner = p.call;
+      p.call = (name, args) => {
+        if (name === 'countdown') { turns.push(args.turn); sent = m.state().map((s) => s.sent); }
+        return inner(name, args);
+      };
+    }
+    await coordinate(m, { countdown }).run();
+    assert.deepStrictEqual(turns, countdown ? [sent[0] + 1, sent[1] + 1] : []);
+  }
+});
+
+test('resume: if one PC cannot add the countdown, neither goes live and both start over', async () => {
+  let failed = false;
+  const m = fakeMatch({ wrong: (name, args, side) => { if (name === 'countdown' && side === 1 && !failed) { failed = true; throw new Error('sent already'); } } });
+  await coordinate(m, { countdown: true }).run();
+  const order = m.order();
+  assert.ok(order.indexOf('reset') < order.indexOf('go'));
+  assert.strictEqual(order.filter((x) => x === 'go').length, 1);
 });
 
 test('resume: input is unlocked and the turn length set before the match runs', async () => {

@@ -30,7 +30,7 @@ const DEFAULT_CONFIG = {
   lobbyPort: 7780,
   baseGamePort: 5677,
   autoSaveReplay: true,
-  resumeCountdownSeconds: 3, // before a resumed match goes live; 0 = none
+  resumeCountdownSeconds: 3, // above 0: SC2's own 3-2-1 before a resumed match goes on
   defaultRace: 'Random',
   hotkeyProfile: '',
   guestNativeInput: true,

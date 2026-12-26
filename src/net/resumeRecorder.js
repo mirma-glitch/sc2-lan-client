@@ -94,6 +94,7 @@ class ResumeRecorder {
     this._guestRoster = null; // { turn, frame }: Host announces the Guest
     this._early = []; // turns from before the start record
     this._started = false;
+    this._countdownTurn = null;
   }
 
   /** The players start over with new SC2s. Viewers of the old try get nothing more. */
@@ -106,6 +107,12 @@ class ResumeRecorder {
   end() {
     this.history.append({ type: 'end' });
   }
+
+  /**
+   * The players' SC2s get the 3-2-1 with this turn, each from the other one. A viewer is the third in
+   * the same match and gets it from Host only, or it would start twice.
+   */
+  countdown(turn) { this._countdownTurn = turn; }
 
   /** Any UDP packet of Host's SC2 to the Guest's. */
   hostUdp(msg) {
@@ -175,6 +182,7 @@ class ResumeRecorder {
       const { seq, ack, sender, hash } = wire.turnHeader(original);
       frame = wire.buildTurn({ seq, ack, sender, hash });
     }
+    if (member === 'host' && turn === this._countdownTurn) frame = wire.withCountdown(frame);
     wire.putBits(frame, 22, 16, (turn === this._joinTurn ? turn - 1 : turn) & 0xffff); // acknowledges the viewer's turns, not the other player's
     this.history.append({ type: 'turn', member, turn, frame });
   }

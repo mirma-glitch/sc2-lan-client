@@ -1,6 +1,6 @@
 'use strict';
 
-const { FrameSplitter, parseTurn, unwrap } = require('./sc2Wire');
+const { FrameSplitter, parseTurn, unwrap, withCountdown } = require('./sc2Wire');
 
 const KEEP_TURNS = 64;
 
@@ -8,7 +8,8 @@ const KEEP_TURNS = 64;
  * Watches the turns on the link between two SC2s, in one PC's tunnel, and can stop both SC2s at an
  * agreed turn: each PC then holds back what its own SC2 sends after that turn, so neither SC2 has
  * the turn after it from both players. Used while a replay is resumed. `recorder` (ResumeRecorder)
- * gets every frame as well, held back or not.
+ * gets every frame as well, held back or not. It can also add SC2's own 3-2-1 to one turn of the
+ * other player.
  */
 class TurnBarrier {
   constructor({ now = () => performance.now(), recorder = null } = {}) {
@@ -20,19 +21,20 @@ class TurnBarrier {
   /** For a new pair of SC2s. Bytes that still arrive from the old pair's links are not counted. */
   reset() {
     this._over = new Set([...(this._over || []), ...(this._links?.keys() || [])]);
-    this._links = new Map(); // connId -> { out, in: FrameSplitter, ahead, held }
+    this._links = new Map(); // connId -> { out, in: FrameSplitter, ahead, held, inAhead }
     this._sent = new Map(); // turn -> hash, by the SC2 on this PC
     this._received = new Map(); // the same for the other player's
     this.sent = null; // newest turn
     this.received = null;
     this.stopTurn = null;
+    this._countdownTurn = null; // the other player's turn that still gets the 3-2-1
     this._lastTurnAt = this._now();
     this._error = null;
     this._recorder?.reset();
   }
 
   _link(connId) {
-    if (!this._links.has(connId)) this._links.set(connId, { out: new FrameSplitter(), in: new FrameSplitter(), ahead: 0, held: [] });
+    if (!this._links.has(connId)) this._links.set(connId, { out: new FrameSplitter(), in: new FrameSplitter(), ahead: 0, held: [], inAhead: 0 });
     return this._links.get(connId);
   }
 
@@ -50,19 +52,53 @@ class TurnBarrier {
     return number;
   }
 
-  /** Bytes from the other player's SC2. They always go on to ours. */
+  /**
+   * Bytes from the other player's SC2. Returns what goes on to ours: everything, at once. Only while
+   * a turn is awaited that gets the countdown, an unfinished frame waits for its end.
+   */
   incoming(connId, chunk) {
-    if (this._over.has(connId)) return;
+    if (this._over.has(connId)) return chunk;
     const link = this._link(connId);
+    const kept = Buffer.from(link.in.unread.subarray(link.inAhead)); // not passed on yet
     let frames;
     try {
       frames = link.in.push(chunk);
     } catch (err) {
       link.in = new FrameSplitter(); // SC2 sends whole frames, so the next chunk starts with one
+      link.inAhead = 0;
       this._unknown(err);
-      frames = err.frames;
+      for (const frame of err.frames) this._note(frame, true);
+      return Buffer.concat([kept, chunk]);
     }
-    for (const frame of frames) this._note(frame, true);
+    const turns = frames.map((frame) => this._note(frame, true));
+    if (this._countdownTurn === null) {
+      link.inAhead = link.in.pending;
+      return kept.length ? Buffer.concat([kept, chunk]) : chunk;
+    }
+    const pass = frames.map((frame, i) => {
+      const begun = link.inAhead;
+      link.inAhead = 0;
+      if (turns[i] === null || turns[i] !== this._countdownTurn) return frame.subarray(begun);
+      this._countdownTurn = null;
+      return withCountdown(frame);
+    });
+    if (this._countdownTurn === null) {
+      pass.push(link.in.unread);
+      link.inAhead = link.in.pending;
+    }
+    return Buffer.concat(pass);
+  }
+
+  /**
+   * SC2's own 3-2-1 with turn `turn`. Both PCs must do this for the same turn, before either SC2 has
+   * sent it: a game that stops on one PC only would split.
+   */
+  countdown(turn) {
+    if (!Number.isInteger(turn) || this.received === null) throw new Error('bad countdown turn');
+    if (turn <= this.received || turn <= this.sent) throw new Error('that turn has been sent already');
+    if ([...this._links.values()].some((link) => link.inAhead)) throw new Error('a turn is just arriving'); // it could be this one
+    this._countdownTurn = turn;
+    this._recorder?.countdown(turn);
   }
 
   /** Bytes from our SC2. Returns those that may go to the other PC now, in order. */

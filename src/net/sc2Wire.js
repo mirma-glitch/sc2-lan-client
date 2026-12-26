@@ -174,6 +174,20 @@ function buildTurn({ seq, ack, sender, hash, payload = Buffer.alloc(0) }) {
 }
 
 /**
+ * SC2's own 3-2-1, as at a match start: UI state 15 on and off again. SC2 then shows the countdown
+ * and stops the game until every player's SC2 has finished it. Found in "Native 3-2-1 countdown",
+ * HANDOFF.md. In front of the turn's other events, so that they count after it.
+ */
+const COUNTDOWN = Buffer.from('0f0f100f', 'hex');
+
+/** A turn of a player with the countdown added. Throws for anything else. */
+function withCountdown(frame) {
+  const turn = parseTurn(frame);
+  if (!turn || turn.relayed) throw new Error('not a turn of a player');
+  return buildTurn({ ...turn, payload: Buffer.concat([COUNTDOWN, turn.payload]) });
+}
+
+/**
  * Kind of a turn payload, or null for anything else (commands, chat, ready, state blob...).
  * 'start' and 'loaded' are the whole payload; the others can be followed by more events.
  */
@@ -556,7 +570,7 @@ module.exports = {
   parseOffer, withOfferPort,
   opcode, seqOf, ackOf, senderOf, next, newer, unwrap,
   buildShort,
-  turnHeader, parseTurn, buildTurn, eventKind, sharedEnding,
+  turnHeader, parseTurn, buildTurn, withCountdown, eventKind, sharedEnding,
   buildHello, parseHello, buildJoin, parseJoin, parseRoster, resumedName, rewriteRoster,
   parseLobbySeed, withLobbySeed, memberSeed, nextLobbySeed,
   buildLoad, parseLoad, buildLeave, parseLeave,

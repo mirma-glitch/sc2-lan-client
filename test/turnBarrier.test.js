@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { TurnBarrier } = require('../src/net/turnBarrier');
-const { buildTurn, buildShort, OP } = require('../src/net/sc2Wire');
+const { buildTurn, buildShort, parseTurn, withCountdown, FrameSplitter, OP } = require('../src/net/sc2Wire');
 
 const turn = (n, { hash = n & 0xffff, payload } = {}) => buildTurn({ seq: n & 0xffff, ack: 0, sender: 7, hash, payload });
 const ack = (n) => buildShort(OP.TURN_ACK, { seq: n, ack: n, sender: 7 });
@@ -86,4 +86,68 @@ test('barrier: after a reset, late bytes of the old SC2s do not count', () => {
   assert.strictEqual(b.quietMs, 40);
   b.incoming('g2', turn(1));
   assert.deepStrictEqual([b.received, b.quietMs], [1, 0]);
+});
+
+test('countdown: adds 0f 0f 10 0f in front of a turn and keeps everything else of it', () => {
+  const before = parseTurn(turn(70000, { payload: Buffer.from('ab12', 'hex') }));
+  const after = parseTurn(withCountdown(turn(70000, { payload: Buffer.from('ab12', 'hex') })));
+  assert.strictEqual(after.payload.toString('hex'), '0f0f100fab12');
+  assert.deepStrictEqual({ ...after, payload: null }, { ...before, payload: null, length: before.length + 4 });
+  assert.strictEqual(parseTurn(withCountdown(turn(5))).payload.toString('hex'), '0f0f100f');
+  assert.throws(() => withCountdown(ack(5)), /not a turn/);
+});
+
+test('countdown: only the agreed turn changes, wherever the stream is cut and the request comes', () => {
+  const list = [1, 2, 3, 4, 5, 6, 7, 8].flatMap((n) => [turn(n, { payload: Buffer.alloc(n * 3, n) }), ack(n)]);
+  const stream = joined(list);
+  const expected = joined(list.map((f) => (parseTurn(f)?.seq === 5 ? withCountdown(f) : f)));
+  let some = false;
+  for (let size = 1; size < 90; size += 4) {
+    for (const askAfter of [1, 2, 3]) {
+      const b = new TurnBarrier();
+      const out = [];
+      let asked = false;
+      for (let at = 0; at < stream.length; at += size) {
+        if (!asked && b.received >= askAfter && b.received < 5) {
+          try { b.countdown(5); asked = true; } catch (err) { assert.match(err.message, /just arriving/); }
+        }
+        out.push(b.incoming('h1', stream.subarray(at, at + size)));
+      }
+      assert.deepStrictEqual(joined(out), asked ? expected : stream, `chunks of ${size}, asked after ${askAfter}`);
+      some ||= asked;
+    }
+  }
+  assert.ok(some);
+});
+
+test('countdown: refused for a turn that either SC2 has sent, and forgotten after a reset', () => {
+  const b = new TurnBarrier();
+  assert.throws(() => b.countdown(3), /bad countdown turn/);
+  b.outgoing('h1', turn(4));
+  b.incoming('h1', turn(3));
+  assert.throws(() => b.countdown(4), /sent already/);
+  assert.throws(() => b.countdown('5'), /bad countdown turn/);
+  b.countdown(5);
+  assert.deepStrictEqual(b.outgoing('h1', turn(5)), [turn(5)], 'our own turn is changed on the other PC');
+  b.reset();
+  assert.deepStrictEqual(b.incoming('h2', turn(5)), turn(5));
+});
+
+test('countdown: unknown bytes are passed on even while the turn is awaited', () => {
+  const b = new TurnBarrier();
+  b.incoming('h1', turn(1));
+  b.countdown(3);
+  const odd = Buffer.alloc(20, 0x3f);
+  const start = turn(2).subarray(0, 5);
+  assert.strictEqual(b.incoming('h1', start).length, 0, 'waits for the end of the frame');
+  assert.deepStrictEqual(joined([b.incoming('h1', turn(2).subarray(5)), b.incoming('h1', odd)]), joined([turn(2), odd]));
+  const [frame] = new FrameSplitter().push(b.incoming('h1', turn(3)));
+  assert.strictEqual(parseTurn(frame).payload.toString('hex'), '0f0f100f');
+});
+
+test('countdown: a turn and its acknowledgement in one chunk, as SC2 often sends them', () => {
+  const b = new TurnBarrier();
+  b.incoming('h1', turn(1));
+  b.countdown(2);
+  assert.deepStrictEqual(b.incoming('h1', joined([ack(1), turn(2), ack(2), turn(3)])), joined([ack(1), withCountdown(turn(2)), ack(2), turn(3)]));
 });

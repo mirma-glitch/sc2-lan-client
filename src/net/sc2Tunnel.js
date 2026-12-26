@@ -1177,8 +1177,7 @@ class SC2Tunnel {
     const sock = this.tcpSockets.get(connId);
     if (sock && !sock.destroyed) {
       this.onTcpData(connId, dataBuf, true);
-      if (this._watched(connId)) this.barrier.incoming(connId, dataBuf);
-      sock.write(dataBuf);
+      sock.write(this._watched(connId) ? this.barrier.incoming(connId, dataBuf) : dataBuf);
     }
   }
 
