@@ -5,7 +5,7 @@ const net = require('net');
 const { EventEmitter } = require('events');
 const wire = require('./sc2Wire');
 const { PlayerLink } = require('./virtualObserver');
-const { ViewerPacer } = require('./viewerPacer');
+const { ViewerPacer, normalValues } = require('./viewerPacer');
 const { CountdownLock } = require('./countdownLock');
 
 /**
@@ -207,8 +207,9 @@ class ViewerFeed extends EventEmitter {
   }
 
   /**
-   * From turn `turn` on, times what is passed on so that this SC2 runs evenly: see ViewerPacer. Only
-   * for a resumed match, whose turn values are known. Without a decision, turns go out as always.
+   * From turn `turn` on, times what is passed on so that this SC2 runs evenly: see ViewerPacer. A
+   * normal match starts it by itself; for a resumed one the caller has the values from SC2. Without
+   * a decision, turns go out as always.
    */
   startPacing(values) {
     this._stopPacing();
@@ -416,9 +417,10 @@ class ViewerFeed extends EventEmitter {
     }
   }
 
-  /** Adds to turn `n` what the 3-2-1 needs. */
+  /** Adds to turn `n` what the 3-2-1 needs. With it, the clock of a normal match starts: so does its pacing. */
   _passLock(n, players) {
     const events = this._lock.turn(n, players.map((m) => ({ name: m.name, payload: wire.parseTurn(m.turns.get(n))?.payload ?? NONE })), this.turnMs);
+    if (this._lock.loadedTurn === n) this.startPacing(normalValues(this.turnMs, n));
     if (events && players.length) players[0].turns.set(n, wire.withEvents(players[0].turns.get(n), events));
   }
 

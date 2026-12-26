@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * Decides when a spectator's SC2 gets its next turn, so that a resumed match runs at 100% speed
- * without motion standing still. Delivery time is all it changes: no memory access, and nothing
+ * Decides when a spectator's SC2 gets its next turn, so that the match runs at 100% speed
+ * without motion standing still, at any turn length. Delivery time is all it changes: no memory access, and nothing
  * that the players or the simulation could notice.
  *
  * SC2 takes a turn when its turn timer allows, then shows the turn's loops. How far the loops trail
@@ -20,7 +20,21 @@ const LOW = 0.35; // of a turn length: below this reserve, refill it
 const HIGH = 0.65; // above this one, let SC2 catch up
 const HOLD = 0.55; // of a turn length
 const STAY_TURNS = 8; // pacing stays on this long after the last turn that called for it
-const DRAINING = -4; // ms per turn; measured lengths: 65 and 91 ms about -1, 78 ms -8, 143 ms -23
+/**
+ * Of a turn length, per turn: from here on SC2's catch-up quickly uses the reserve up. Measured
+ * without pacing: 91, 65 and 62 ms (1.5 to 2.4%) stand still 0 to 2% of the time; 78, 143, 100 and
+ * 150 ms (10 to 33%) 7 to 31%.
+ */
+const DRAINING = 0.05;
+
+/**
+ * The values of a normal match, for any turn length. SC2 works out itself what a turn is worth. Only
+ * the players' SC2s get a ClientTurnBuffer (at 150 ms), so a spectator's is SC2's default, 0.
+ * @param {number} loaded  the turn in which the second player had loaded; the loop budget starts after it
+ */
+function normalValues(turnMs, loaded) {
+  return { turnMs, perTurn: Math.floor(((turnMs + 1) * ONE) / 1000), buffer: 0, turn: loaded + 1 };
+}
 
 class ViewerPacer {
   /**
@@ -38,10 +52,10 @@ class ViewerPacer {
     this.slowGain = this._gainPerTurn(buffer, -1);
     /**
      * Where the catch-up uses the reserve up, one waiting turn is enough to make motion uneven.
-     * Elsewhere (65 and 91 ms) SC2 is smooth by itself and a refilled reserve would stay as delay,
-     * so only a spectator with a whole turn more to spare is paced.
+     * Elsewhere SC2 is (nearly) smooth by itself. There a spectator that keeps up often has one
+     * waiting too, and a refilled reserve would stay as delay, so it takes a whole turn more.
      */
-    this.minAhead = this.fastGain < DRAINING ? 1 : 2;
+    this.minAhead = -this.fastGain > DRAINING * turnMs ? 1 : 2;
     this.reserve = 0; // ms, estimated
     this._refill = true;
     this._slow = true; // SC2 had to do without its next turn
@@ -99,4 +113,4 @@ class ViewerPacer {
   }
 }
 
-module.exports = { ViewerPacer, STAY_TURNS };
+module.exports = { ViewerPacer, normalValues, STAY_TURNS };

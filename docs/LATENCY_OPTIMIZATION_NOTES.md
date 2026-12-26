@@ -71,18 +71,20 @@ At 150 ms turns the motion used to rush and then freeze within every turn. At 25
 - **Not saved by SC2:** after a clean quit with 1024 set, SC2 had rewritten `Variables.txt` without it, so later matches start from 0.
 - **Not tested:** two real PCs, packet loss, other frame rates, long matches, and a native Observer in the match.
 
-### Spectator pacing in resumed matches (built)
+### Spectator pacing (built)
 
 `viewerPacer.js`, used by `viewerFeed.js` on the spectator's PC. It only changes when a turn is delivered: no memory access, nothing sent to the players.
 
 **Why:** SC2 runs its loops faster while its next turn is already there. A spectator who is behind always has it, so SC2 runs ahead of its own turn timer and then stands still until the next turn is due: 7-14% of the time at 78 and 143 ms. Without the next turn SC2 runs at about 98% and gains slack again.
 
 **How:** it estimates that slack from the times of SC2's own turn frames. Below 35% of a turn it holds the next turn for 0.55 turn; above 65% it delivers at once.
-- **On** when the next turn is already here as SC2 asks for it, and for 8 turns after the last time it was. At 65 and 91 ms two turns must be waiting: SC2 is even there by itself, and pacing would only add 14-32 ms (model). A spectator who keeps up is therefore not held.
-- **Fallback:** a hold covers one turn and is over after two turn lengths whatever happens. An error or bad value turns pacing off for that match. Without values from the helper it never starts.
-- Resumed matches only, from the live mark on. Turn length, turn value and `ClientTurnBuffer` come from the helper's reply to `live`.
+- **On** when the next turn is already here as SC2 asks for it, and for 8 turns after the last time it was. Where SC2's catch-up uses up less than 5% of a turn per turn (62 ms, and 65 and 91 ms in resumed matches), two turns must be waiting: SC2 is even or nearly even there by itself, and pacing would only add delay. A spectator who keeps up is therefore not held.
+- **Fallback:** a hold covers one turn and is over after two turn lengths whatever happens. An error or bad value turns pacing off for that match. Without valid values it never starts.
+- **Start values:** turn length, what a turn is worth, `ClientTurnBuffer` and the first turn that counts. Nothing else depends on the turn length, so any length works.
+  - Normal match (`normalValues()`): the turn is worth `floor((turnMs + 1) * 4096 / 1000)`, as SC2 works it out; the buffer is 0, because only the players' SC2s get another value; the first turn is the one after both players had loaded, which `countdownLock` finds. No helper involved.
+  - Resumed match: from the live mark on, with the values in the helper's reply to `live`.
 
-**Results** (one PC, three SC2s, 2026-12-26; about 10 s per run, 137-144 FPS; the spectator was stopped for 2 s to make it fall behind, except where noted):
+**Results, resumed matches** (one PC, three SC2s, 2026-12-26; about 10 s per run, 137-144 FPS; the spectator was stopped for 2 s to make it fall behind, except where noted):
 
 | Turn, one-way delay | Frozen, unpaced (earlier runs) | Frozen, paced | After the first 1.5 s | Turns held before / after falling behind |
 |---|---|---|---|---|
@@ -93,7 +95,21 @@ At 150 ms turns the motion used to rush and then freeze within every turn. At 25
 | 143 ms, 75 ms | 12.3-13.0% | 0.17%, longest 8 ms | 0.09%, longest 6 ms | 0% / 100% |
 | 91 ms, on time, countdown off | - | 0.05%, longest 6 ms | - | 0% / - |
 
-**Limits:** 143 ms keeps a small rest, because its buffer value (1024) loses slack even while a turn is held. Normal matches are not paced.
+**Limits:** 143 ms keeps a small rest, because its buffer value (1024) loses slack even while a turn is held.
+
+**Results, normal matches** (one PC, two players and a spectator, 2026-12-26; delay checked at the sockets; same loop and loop budget as the players in every turn; no added delay for the players):
+
+| Turn, one-way delay | Spectator | Frozen, unpaced | Frozen, paced | Turns held |
+|---|---|---|---|---|
+| 62 ms, 15 ms | 0.8 to 1.7 s behind | 0.8-2.3%, longest 25 ms | 0% | 53-100% |
+| 100 ms, 65 ms | on time | 0% | 0% | 0% |
+| 100 ms, 65 ms | 0.8 s behind | 14-17%, longest 34 ms | 0% (0.12% in the first 2 s) | 100% |
+| 150 ms, 95 ms | on time | 11.3% | same, not held | 0% (recorded timings) |
+| 150 ms, 95 ms | 0.6 to 1.3 s behind | 30.5%, longest 74 ms | 10.7-12.0%, longest 40 ms | 100% |
+
+- The model in `test/viewerPacer.test.js` gives the measured unpaced values within 1 point.
+- **150 ms cannot reach 0% by timing alone.** Without a `ClientTurnBuffer` value SC2 rushes through each turn even when no other is waiting. The players' value (1024) would leave 0.3-1.8% (model), but writing it into a spectator's SC2 is a new use of that address and not approved.
+- At 62 ms a spectator with exactly one turn waiting keeps up to 2% of short stops. Pacing from one turn on would remove them, but also hold many who keep up.
 
 ### Engine details
 - `0x12608 = 1000 / session[+0xB0]`; `+0xB0` = 16 turns/s, set as a constant in the LAN config builder at `0x0157F160`.

@@ -38,6 +38,7 @@ class CountdownLock {
   constructor({ resumed }) {
     this._resumed = resumed;
     this._loaded = new Set();
+    this.loadedTurn = null; // a normal match: the turn in which the second player had loaded
     this._since = null; // the turn from which on the 3-2-1 runs
     this._stood = 0; // turns since then, without those of a pause
     this._paused = false;
@@ -68,7 +69,10 @@ class CountdownLock {
    */
   turn(n, players, turnMs) {
     if (this._since === null) {
-      if (this._starts(players)) Object.assign(this, { _since: n, _stood: 0, _paused: false });
+      if (this._starts(players)) {
+        Object.assign(this, { _since: n, _stood: 0, _paused: false });
+        if (!this._resumed) this.loadedTurn = n;
+      }
       return null;
     }
     const read = players.map((p) => readEvents(p.payload));

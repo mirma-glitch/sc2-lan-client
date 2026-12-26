@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const wire = require('../src/net/sc2Wire');
-const { ViewerPacer, STAY_TURNS } = require('../src/net/viewerPacer');
+const { ViewerPacer, normalValues, STAY_TURNS } = require('../src/net/viewerPacer');
 const { ViewerFeed } = require('../src/net/viewerFeed');
 
 // turn length: [units per turn, the spectator's ClientTurnBuffer], as the memory helper reports them
@@ -25,6 +25,16 @@ test('pacer: on only for a spectator that is behind, by a turn more where SC2 is
     assert.deepEqual(holds(pacer(turnMs), 40, needed - 1), Array(40).fill(0), `${turnMs} ms, keeping up`);
     const [first] = holds(pacer(turnMs), 1, needed);
     assert.ok(first > 0 && first < turnMs, `${turnMs} ms, behind: held for part of a turn`);
+  }
+});
+
+test('pacer: a normal match has the values SC2 works out, and is paced once it is behind', () => {
+  assert.deepEqual(normalValues(62, 174), { turnMs: 62, perTurn: 258, buffer: 0, turn: 175 });
+  assert.deepEqual([100, 150].map((turnMs) => normalValues(turnMs, 0).perTurn), [413, 618]);
+  for (const [turnMs, needed] of [[62, 2], [100, 1], [150, 1]]) {
+    const p = () => new ViewerPacer(normalValues(turnMs, 99));
+    assert.deepEqual(holds(p(), 40, needed - 1), Array(40).fill(0), `${turnMs} ms, keeping up`);
+    assert.ok(holds(p(), 1, needed)[0] > 0, `${turnMs} ms, behind`);
   }
 });
 
@@ -79,10 +89,10 @@ test('pacer: refuses values it cannot work with', () => {
  * SC2 in whole-ms frames: clock rounded down, turn timer, loop budget, catch-up. `arrives(n)`: when
  * turn n is on this PC. Measured against the real one in probes/pace.
  */
-function model(turnMs, { fps = 144, arrives, paced = true, seconds = 120, pause = [Infinity, 0] }) {
-  const [perTurn, buffer] = LENGTHS[turnMs];
+function model(turnMs, { fps = 144, arrives, paced = true, seconds = 120, pause = [Infinity, 0], normal = false }) {
+  const { perTurn, buffer } = normal ? normalValues(turnMs, 0) : values(turnMs);
   const add = Math.floor((perTurn * 4096) / 182);
-  const p = pacer(turnMs, 0);
+  const p = new ViewerPacer({ turnMs, perTurn, buffer, turn: 0 });
   let seed = 7;
   const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
   let [clock, before, budget, due, prev, loop, turn, there, still, trail, pictures] = Array(11).fill(0);
@@ -146,6 +156,36 @@ test('model: a spectator that keeps up plays every turn exactly when it would wi
   }
 });
 
+test('model: normal matches without pacing stand still as much as the real SC2 did', () => {
+  // turn length, FPS, turns early, measured with SC2 (probes/pace/norm.py)
+  for (const [turnMs, fps, turns, measured] of [[62, 80, 14, 2.2], [62, 124, 14, 0.84], [100, 132, 14, 14.6], [150, 127, 14, 30.5], [150, 117, 0.3, 11.3], [100, 114, 0.3, 0]]) {
+    const r = model(turnMs, { fps, normal: true, paced: false, arrives: late(turnMs, turns) });
+    assert.ok(Math.abs(r.frozen - measured) < 1, `${turnMs} ms, ${turns} turns early: ${r.frozen.toFixed(2)}%, measured ${measured}%`);
+  }
+});
+
+test('model: a spectator of a normal match that is behind runs evenly, at any turn length up to 100 ms', () => {
+  for (const turnMs of [62, 65, 70, 78, 85, 91, 100]) {
+    for (const fps of [60, 144, 240]) {
+      const r = model(turnMs, { fps, normal: true, arrives: late(turnMs, 14) });
+      assert.ok(r.frozen < (fps === 60 ? 0.4 : 0.1), `${turnMs} ms at ${fps} FPS: ${r.frozen.toFixed(2)}% frozen`);
+      assert.ok(Math.abs(r.turns - 120000 / turnMs) < 3, `${turnMs} ms at ${fps} FPS: no growing delay`);
+    }
+  }
+  // Longer turns also stand still for a spectator that keeps up. Pacing brings one that is behind back to that.
+  for (const turnMs of [120, 143, 150]) {
+    const [off, on, keepsUp] = [[14, false], [14, true], [0.3, false]].map(([turns, paced]) => model(turnMs, { normal: true, paced, arrives: late(turnMs, turns) }).frozen);
+    assert.ok(on < off / 2 && on < keepsUp + 0.5, `${turnMs} ms: ${off.toFixed(1)}% -> ${on.toFixed(1)}%, keeping up ${keepsUp.toFixed(1)}%`);
+  }
+});
+
+test('model: a spectator of a normal match that keeps up is not held', () => {
+  for (const turnMs of [62, 78, 100, 150]) {
+    const arrives = (n) => (n - 0.3) * turnMs + ((n * 7919) % 13);
+    assert.deepEqual(model(turnMs, { normal: true, arrives }), model(turnMs, { normal: true, arrives, paced: false }), `${turnMs} ms`);
+  }
+});
+
 test('model: after the feed ran dry, the spectator is behind and evenly paced again', () => {
   for (const turnMs of [78, 91]) {
     const arrives = (n) => (n * turnMs > 20000 && n * turnMs < 23000 ? 23000 : (n - 0.5) * turnMs);
@@ -158,10 +198,10 @@ test('model: after the feed ran dry, the spectator is behind and evenly paced ag
 
 const J = 100; // the viewer joins here; live from the next turn on
 /** A joined feed with a fake SC2 and a fake clock. `sent`: Host's turns that went out. */
-function joined(t, { live = J, turnMs = 78, pacing = {}, last = J + 40 } = {}) {
+function joined(t, { live = J, turnMs = 78, pacing = {}, last = J + 40, resumed = true, members } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const s = { ms: 1000, sent: [], frames: [], ended: [] };
-  const feed = new ViewerFeed({ turnMs, resumed: true, now: () => s.ms });
+  const feed = new ViewerFeed({ turnMs, resumed, members, now: () => s.ms });
   feed._start = { joinTurn: live };
   feed._next = live + 1;
   for (const m of feed._all()) {
@@ -330,4 +370,59 @@ test('feed: pause, resume and the 3-2-1 are turns like any other and arrive unch
   for (let n = J + 1; n <= J + 20; n++) { s.finished(n); s.pass(78); }
   assert.deepEqual(s.sent, Array.from({ length: 20 }, (_, i) => J + 1 + i));
   for (const [n, hex] of Object.entries(marks)) assert.equal(wire.parseTurn(s.frames[n - J - 1]).payload.toString('hex'), hex);
+});
+
+// --- Its start in a normal match ----------------------------------------------------------------------
+
+/** Both players' turns from J + 1 on; `loaded`: [Host's, the Guest's] turn with "loaded". */
+function normalMatch(t, { turnMs = 62, loaded = [J + 3, J + 5], last = J + 40, ...options } = {}) {
+  const s = joined(t, { turnMs, pacing: null, last: null, resumed: false, ...options });
+  const turn = (n, member, payload = '') => s.feed.push({ type: 'turn', member, turn: n, frame: wire.buildTurn({ seq: n & 0xffff, ack: 0, sender: 5, hash: 0, payload: Buffer.from(payload, 'hex') }) });
+  for (let n = J + 1; n <= last; n++) {
+    turn(n, 'host', n === loaded[0] ? '04' : '');
+    turn(n, 'guest', n === loaded[1] ? '04' : '');
+    if (options.members) turn(n, 'lead', n === J + 2 ? '04' : '');
+  }
+  return s;
+}
+
+test('feed: a normal match starts pacing by itself, from the turn after both players had loaded', (t) => {
+  for (const turnMs of [62, 100, 150]) {
+    for (const members of [undefined, ['host', 'guest', 'lead']]) {
+      t.mock.timers.reset();
+      const s = normalMatch(t, { turnMs, members });
+      for (let n = J + 1; n <= J + 3; n++) s.finished(n);
+      assert.deepEqual(s.take(), [101, 102, 103, 104], 'nothing is held before the match runs');
+      assert.equal(s.feed._pacer, null, 'one player is still loading');
+      s.finished(J + 4); // 105, with the Guest's "loaded", goes out
+      assert.deepEqual([s.feed._pacer.firstTurn, s.feed._pacer.turnMs], [J + 6, turnMs]);
+      s.finished(J + 5);
+      s.finished(J + 6);
+      assert.deepEqual(s.take(), [105, 106, 107], 'the first turn is not held');
+      s.finished(J + 7); // 107 is out already: 108 waits for the next frame of SC2, and then for the pacer
+      s.finished(J + 8);
+      assert.deepEqual(s.take(), []);
+      s.pass(Math.ceil(0.55 * turnMs));
+      assert.deepEqual(s.take(), [108]);
+    }
+  }
+});
+
+test('feed: no pacing if a player never loads, and a resumed match still waits for its own values', (t) => {
+  const alone = normalMatch(t, { loaded: [J + 3, null] });
+  for (let n = J + 1; n <= J + 30; n++) alone.finished(n);
+  assert.equal(alone.feed._pacer, null);
+  assert.equal(alone.take().length, 31);
+  t.mock.timers.reset();
+  const resumed = normalMatch(t, { resumed: true });
+  for (let n = J + 1; n <= J + 30; n++) resumed.finished(n);
+  assert.equal(resumed.feed._pacer, null);
+});
+
+test('feed: values a normal match cannot be paced with leave its turns alone', (t) => {
+  const s = normalMatch(t, { turnMs: 40 });
+  assert.equal(s.feed.turnMs, 40);
+  for (let n = J + 1; n <= J + 30; n++) s.finished(n);
+  assert.equal(s.feed._pacer, null);
+  assert.equal(s.take().length, 31);
 });
