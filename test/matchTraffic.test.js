@@ -7,6 +7,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { LocalAppDaemon } = require('../src/server');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
+const { SC2MatchRunner } = require('../src/sc2/launcher');
+const { Status } = require('../src/proto/sc2proto');
 const { GlobalRelay } = require('../src/net/globalRelay');
 const { RelayLobbyClient } = require('../src/net/relayLobby');
 
@@ -555,4 +557,92 @@ test('in a relayed match both PCs and a viewer can get TURN credentials from the
   lobby.tunnels.get(bob.guestPeerId).onStats({ mode: 'turn_fec', path: 'Relayed (TURN)', pingMs: 80, recoveredPackets: 0 });
   assert.equal(lobby._findPeerEntry(bob.guestPeerId).entry.connectionPath, 'Relayed (TURN)');
   assert.ok(lobby.chat.some((c) => /goes through a TURN relay/.test(c.text)));
+});
+
+/** Real match runners on a fake SC2, whose game clock runs until the player leaves the result screen. */
+function fakeSc2(t) {
+  const games = [];
+  t.mock.method(SC2MatchRunner.prototype, 'launchMatch', async function launchMatch({ isHost, mapName }) {
+    const game = { runner: this, open: true, status: Status.in_game, onResultScreen: true, clock: 60 };
+    game.openAtStart = games.filter((g) => g.open).map((g) => g.runner);
+    this.running = true;
+    this.client = {
+      ping: async () => ({ status: game.status }),
+      observation: async () => ({}),
+      leaveGame: async () => {},
+      quit: async () => { game.open = false; },
+      close() { this.closed = true; },
+    };
+    this._readGameClock = async () => (game.onResultScreen ? game.clock++ : game.clock);
+    games.push(game);
+    if (isHost) this.emit('created', { mapName });
+    this.emit('status', { phase: 'in_game', message: 'Match started!' });
+    this._startMatchMonitor({ mapName, autoSaveReplay: false, myPlayerId: 1 });
+  });
+  const of = (app) => games.find((g) => g.runner === app.matchRunner);
+  const start = async ({ alice, bob }) => {
+    const launching = alice._hostLaunchMatch(); // may first wait for an old SC2 to close
+    await pass(t, 2000);
+    await launching;
+    for (let i = 0; i < 300 && !(of(alice) && of(bob)); i++) await pass(t, 100);
+    await pass(t, 1000);
+  };
+  return { of, start };
+}
+
+test('a rematch closes the result screen that the guest still has open, and works', async (t) => {
+  const s = await setup(t);
+  const { alice, bob, lobby } = s;
+  const saved = [];
+  bob.configStore.addMatchRecord = (record) => saved.push(record);
+  delete bob._guestLaunchMatch; // the real one
+  const sc2 = fakeSc2(t);
+  await sc2.start(s);
+  const [aliceFirst, bobFirst] = [sc2.of(alice), sc2.of(bob)];
+  aliceFirst.status = bobFirst.status = Status.ended;
+  await pass(t, 2000);
+  aliceFirst.onResultScreen = false; // Bob stays
+  await pass(t, 6000);
+  assert.deepEqual([aliceFirst.open, bobFirst.open, lobby.status], [false, true, 'waiting']);
+
+  await sc2.start(s);
+  const second = sc2.of(bob);
+  assert.notEqual(second, bobFirst);
+  assert.equal(bobFirst.open, false);
+  assert.ok(!second.openAtStart.includes(bobFirst.runner), 'never two SC2s on one PC');
+  assert.equal(saved.length, 1, 'the first match is in the history');
+  await pass(t, 6000);
+  assert.ok(second.open && bob.matchRunner === second.runner && !bob.guestTunnel.closed);
+  assert.equal(lobby.status, 'in_game');
+});
+
+test('hosting a new lobby from the result screen: launching closes it first, and the match works', async (t) => {
+  const s = await setup(t);
+  const { alice, bob } = s;
+  delete bob._guestLaunchMatch;
+  const sc2 = fakeSc2(t);
+  await sc2.start(s);
+  const [aliceFirst, bobFirst] = [sc2.of(alice), sc2.of(bob)];
+  aliceFirst.status = bobFirst.status = Status.ended;
+  await pass(t, 2000);
+  alice._leaveLobby();
+  await pass(t, 1000);
+  await alice._hostLobby({ mapRelativePath: '' });
+  await pass(t, 500);
+  const joined = bob._joinLobby({ lobbyId: alice.lobbyHost.id, preferRole: '' });
+  await pass(t, 1000);
+  await joined;
+  alice._handleLobbyAction({ action: 'set_ready', ready: true });
+  bob._handleLobbyAction({ action: 'set_ready', ready: true });
+  await pass(t, 1000);
+  assert.ok(aliceFirst.open && bobFirst.open);
+
+  await sc2.start(s);
+  const second = sc2.of(alice);
+  assert.notEqual(second, aliceFirst);
+  assert.deepEqual([aliceFirst.open, bobFirst.open], [false, false]);
+  assert.ok(!second.openAtStart.includes(aliceFirst.runner));
+  await pass(t, 6000);
+  assert.ok(second.open && alice.matchRunner === second.runner);
+  assert.equal(alice.lobbyHost.status, 'in_game');
 });

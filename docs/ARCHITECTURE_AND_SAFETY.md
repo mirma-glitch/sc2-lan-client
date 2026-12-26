@@ -75,7 +75,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 4. **Agreement.** `launch_prepare` opens the tunnels. The players' PCs measure their connection and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
 6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms.
-7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
+7. **End.** The replay is saved to `replays/`. SC2 stays open on the result screen until the player leaves it, presses Stop, or a new match starts. Then SC2 closes and the lobby returns to waiting.
 
 If either PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on both. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
 
