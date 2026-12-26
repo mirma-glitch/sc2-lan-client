@@ -10,7 +10,8 @@ const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { describeHelperFailure } = require('../sc2/guestInputUnlock');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
-const { meshPortSets, playerPortConfig, LocalPlayerRelay } = require('./nativeMesh');
+const { meshPortSets, playerPortConfig, localPortConfig, LocalPlayerRelay } = require('./nativeMesh');
+const { TurnBarrier } = require('./turnBarrier');
 const { VirtualObserver, LobbyWatcher } = require('./virtualObserver');
 const {
   VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, TOKEN_BYTES, webSocketLink, DirectPath, ViewerStream, decodeCameraMessage,
@@ -18,6 +19,8 @@ const {
 const {
   DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator,
 } = require('../sc2/turnInterval');
+const { RESUME_PROTOCOL, MAX_COUNTDOWN_S, loopBlocker } = require('../sc2/resumeCoordinator');
+const { readReplay, resumeBlocker } = require('../replay/replayFile');
 
 const MAX_SPECTATORS = 6;
 const NO_DELAY = { medianMs: 0, p90Ms: 0 };
@@ -127,10 +130,12 @@ class LobbyHost extends EventEmitter {
 
     this.map = map ? this._buildMapMeta(map) : null;
     this.observerInterface = observerInterface ? this._buildInterfaceMeta(observerInterface) : null;
+    this.resume = null; // the replay to resume instead of starting a new match; see setResume()
+    this.resumePeer = null; // RemoteResumePlayer while it is being resumed
     this.slots = this._createInitialSlots(maxPlayers, hostName);
     this.spectators = []; // [{ peerId, name, role: 'observer'|'caster'|'referee', isHost, mapSynced, modSynced, pingMs, guestUnlockBlocked }]
     this.chat = [];
-    this.peers = new Map(); // peerId -> { ws, name, slotIndex, spectatorRole, files: { map, mod } }
+    this.peers = new Map(); // peerId -> { ws, name, slotIndex, spectatorRole, files: { map, mod, replay } }
     this.tunnels = new Map(); // peerId -> SC2Tunnel
 
     this.httpServer = null;
@@ -284,7 +289,7 @@ class LobbyHost extends EventEmitter {
       res.end(JSON.stringify(this.getSummary()));
       return;
     }
-    if (!this.lanOnly && (req.url === '/map' || req.url === '/interface')) {
+    if (!this.lanOnly && ['/map', '/interface', '/replay'].includes(req.url)) {
       res.writeHead(403);
       res.end('Files are only shared in LAN lobbies');
       return;
@@ -317,6 +322,11 @@ class LobbyHost extends EventEmitter {
         'X-Interface-FileName': encodeURIComponent(this.observerInterface.fileName),
       });
       fs.createReadStream(this.observerInterface.fullPath).pipe(res);
+      return;
+    }
+    if (req.url === '/replay' && this.resume && fs.existsSync(this.resume.fullPath)) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fs.statSync(this.resume.fullPath).size });
+      fs.createReadStream(this.resume.fullPath).pipe(res);
       return;
     }
     res.writeHead(404);
@@ -390,7 +400,7 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, resume: msg.resume, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
@@ -427,7 +437,7 @@ class LobbyHost extends EventEmitter {
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, resume: msg.resume, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._syncViewers();
@@ -446,6 +456,11 @@ class LobbyHost extends EventEmitter {
 
       if (typeof msg.type === 'string' && msg.type.startsWith('turn_')) {
         if (this.turn?.peerId === peerId) this.turn.handlePeer(msg);
+        return;
+      }
+
+      if (msg.type === 'resume_reply' || msg.type === 'resume_lost') {
+        if (this.resumePeer?.peerId === peerId) this.resumePeer.handle(msg);
         return;
       }
 
@@ -584,6 +599,7 @@ class LobbyHost extends EventEmitter {
 
       this._forgetViewer(peerId);
 
+      if (this.resumePeer?.peerId === peerId) this.resumePeer.lost(`${peer.name} disconnected`);
       if (this.turn?.peerId === peerId) this.turn.abort(`${peer.name} disconnected during launch`);
 
       const slot = this.slots.find((s) => s.peerId === peerId);
@@ -623,8 +639,8 @@ class LobbyHost extends EventEmitter {
     peer.silenceTimer.unref?.();
   }
 
-  /** `map` and `mod`: ok, missing or different. The hashes say which files were meant. */
-  _filesChecked(peerId, { map, mod, mapSha256, modSha256 }) {
+  /** `map`, `mod` and `replay`: ok, missing or different. The hashes say which files were meant. */
+  _filesChecked(peerId, { map, mod, replay, mapSha256, modSha256, replaySha256 }) {
     const { files } = this.peers.get(peerId);
     const { entry } = this._findPeerEntry(peerId);
     const before = JSON.stringify([files, entry.mapSynced, entry.modSynced]);
@@ -638,6 +654,7 @@ class LobbyHost extends EventEmitter {
       files.mod = mod;
       if (entry.modSynced !== undefined) entry.modSynced = this._hasMod(peerId);
     }
+    if (FILE_CHECKS.has(replay) && this.resume && replaySha256 === this.resume.sha256) files.replay = replay;
     if (JSON.stringify([files, entry.mapSynced, entry.modSynced]) === before) return;
     this._syncViewers();
     this._broadcastState();
@@ -651,10 +668,10 @@ class LobbyHost extends EventEmitter {
   /** What is wrong with this person's copy of the map or mod, for the launch button. */
   _fileBlocker({ peerId, name }, kind) {
     const status = this.peers.get(peerId)?.files[kind];
-    const { fileName } = kind === 'map' ? this.map : this.observerInterface;
+    const { fileName } = { map: this.map, mod: this.observerInterface, replay: this.resume }[kind];
     if (status === 'missing') return `${name} is missing ${fileName}`;
     if (status === 'different') return `${name} has a different version of ${fileName}`;
-    return `Waiting for ${name} to sync ${kind === 'map' ? 'map' : 'observer mod'}`;
+    return `Waiting for ${name} to sync ${kind === 'mod' ? 'observer mod' : kind}`;
   }
 
   setHostHelperStatus(helperStatus) {
@@ -740,6 +757,10 @@ class LobbyHost extends EventEmitter {
       if (!s.ready) {
         return { canLaunch: false, blocker: `Waiting for ${s.name} to click Ready` };
       }
+    }
+    if (this.resume) {
+      const blocker = this._resumeBlocker(activePlayerSlots);
+      if (blocker) return { canLaunch: false, blocker };
     }
     const { reasons } = this._checkLiveViewing();
     const viewers = this.spectators.filter((sp) => !reasons.has(sp.peerId));
@@ -1171,6 +1192,66 @@ class LobbyHost extends EventEmitter {
     this._broadcastState();
   }
 
+  /**
+   * Makes the next launch resume a replay at a game loop. Null: a new match again. Throws with the
+   * reason if this replay or this moment is not possible.
+   */
+  setResume(replay) {
+    if (this.status !== 'waiting') throw new Error('A match is running.');
+    if (!replay) {
+      if (!this.resume) return;
+      this.resume = null;
+      this._addSystemChat('The next match starts from the beginning again.');
+    } else {
+      let info;
+      try {
+        info = readReplay(fs.readFileSync(replay.fullPath));
+      } catch (err) {
+        throw new Error(`This replay cannot be read: ${err.message}`);
+      }
+      const why = resumeBlocker(info) || loopBlocker(replay.loop, info.loops);
+      if (why) throw new Error(`This replay cannot be resumed: ${why}.`);
+      const before = this.resume?.sha256;
+      this.resume = {
+        fileName: replay.fileName,
+        fullPath: replay.fullPath,
+        ...this._readFile(replay),
+        loop: replay.loop,
+        loops: info.loops,
+        mapFileName: info.mapFileName,
+        players: info.players.map(({ name, race }) => ({ name, race })),
+        countdownSeconds: Math.min(MAX_COUNTDOWN_S, Math.max(0, Math.round(Number(replay.countdownSeconds) || 0))),
+      };
+      if (before !== this.resume.sha256) for (const peer of this.peers.values()) peer.files.replay = null;
+      const [one, two] = info.players;
+      this._addSystemChat(`The next match resumes a replay on ${info.mapFileName}. Player 1 takes over ${one.name} (${one.race}), Player 2 takes over ${two.name} (${two.race}).`);
+    }
+    this._resetAllHumanReady();
+    this._broadcastState();
+  }
+
+  /** Why the chosen replay cannot be resumed with this lobby, or null. */
+  _resumeBlocker(playerSlots) {
+    const { mapFileName } = this.resume;
+    if (playerSlots.length !== 2 || playerSlots.some((s) => s.type !== 'human' || !s.peerId)) return 'Resuming a replay needs two human players.';
+    if (!playerSlots.some((s) => s.peerId === 'host')) return 'Resuming a replay needs the lobby host as a player.';
+    if (this.map.fileName.toLowerCase() !== mapFileName.toLowerCase()) return `Choose the replay's map: ${mapFileName}`;
+    for (const s of playerSlots) {
+      if (s.helperState !== 'ok') return `Resuming needs the memory helper on ${s.name}'s PC`;
+      if (s.peerId === 'host') continue;
+      const peer = this.peers.get(s.peerId);
+      if (peer?.resume !== RESUME_PROTOCOL) return `${s.name} uses an app version that cannot resume replays`;
+      if (peer.files.replay !== 'ok') return this._fileBlocker(s, 'replay');
+    }
+    return null;
+  }
+
+  /** Both players of a resumed match are in the game. */
+  resumeIsLive() {
+    this.status = 'in_game';
+    this._broadcastState();
+  }
+
   setObserverInterface(modObj) {
     const before = this.observerInterface?.sha256;
     this.observerInterface = modObj ? this._buildInterfaceMeta(modObj) : null;
@@ -1222,7 +1303,9 @@ class LobbyHost extends EventEmitter {
     const playerPeer = this.peers.get(player?.peerId);
     const matchHost = this._findPeerEntry(this.computeSc2MatchHost().sc2MatchHostPeerId)?.entry;
     let blocker = null;
-    if (humans.length !== 2 || !humans.some((s) => s.peerId === 'host') || !playerPeer) {
+    if (this.resume) {
+      blocker = 'a resumed match cannot be watched yet';
+    } else if (humans.length !== 2 || !humans.some((s) => s.peerId === 'host') || !playerPeer) {
       blocker = 'needs a match between the lobby host and one other player';
     } else if (this._nativeFallbackReason) {
       blocker = `an earlier launch in this lobby failed (${this._nativeFallbackReason})`;
@@ -1649,11 +1732,12 @@ class LobbyHost extends EventEmitter {
     // of the lobby's own observer slots.
     const basePort = this.baseGamePort || 5677;
     const portConfig = buildPortConfig(basePort, humanPlayerSlots.length);
+    const { resume } = this;
 
     this.status = 'launching';
     this.relayHost.keepPeers = true;
     for (const peer of this.peers.values()) if (!peer.ws.dropped) clearTimeout(peer.silenceTimer);
-    this._addSystemChat(`Launching match on ${this.map.name}...`);
+    this._addSystemChat(`${resume ? 'Resuming the replay' : 'Launching match'} on ${this.map.name}...`);
     this._broadcastState();
 
     // Only remote Human Player peers get SC2 PortSet tunnels & launch signals
@@ -1707,12 +1791,13 @@ class LobbyHost extends EventEmitter {
       : null;
     if (!needed) this._announceUnavailable();
     const { virtual } = this;
-    this.turn = this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, virtual, swapSc2Host });
+    // A resumed match sets its turn length itself, once both PCs stand at the takeover.
+    this.turn = resume ? null : this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, virtual, swapSc2Host });
 
     const launchPayload = {
       type: 'launch_prepare',
       launchId,
-      negotiateTurn: this.turn.active, // the peer must wait for turn_commit
+      negotiateTurn: Boolean(this.turn?.active), // the peer must wait for turn_commit
       turnMs: DEFAULT_TURN_MS,
       hostIp: this.hostIp,
       lobbyPort: this.port,
@@ -1732,6 +1817,9 @@ class LobbyHost extends EventEmitter {
           }
         : null,
       slots: this.slots,
+      resume: resume && {
+        fileName: resume.fileName, sha256: resume.sha256, size: resume.size, loop: resume.loop, countdownSeconds: resume.countdownSeconds,
+      },
       realtime: this.realtime,
       useTunnel: true,
       swapSc2Host,
@@ -1755,12 +1843,17 @@ class LobbyHost extends EventEmitter {
       const wanUdpPort = wanUdpBase + idx;
       const peerSc2Role = peerId === assignment.sc2MatchHostPeerId ? 'host' : 'guest';
       const lobbyHostSc2Role = peerSc2Role === 'host' ? 'guest' : 'host';
-      if (!samePc) {
+      // Resuming needs the barrier in both tunnels, so also two players on one PC get tunnels then.
+      const portsFor = (role) => (resume && samePc ? localPortConfig(portConfig, role) : portConfig);
+      if (peerId === assignment.sc2MatchHostPeerId || peerId === assignment.sc2MatchGuestPeerId) launchPayload.myPortConfig = portsFor(lobbyHostSc2Role);
+      if (!samePc || resume) {
         let announcedDirect = false;
         const tunnel = new SC2Tunnel({
           role: 'host',
           sc2Role: lobbyHostSc2Role,
-          portConfig,
+          portConfig: portsFor(lobbyHostSc2Role),
+          barrier: resume ? new TurnBarrier() : null,
+          rewriteOffer: samePc,
           clientIndex: idx,
           wanUdpPort,
           relayMode: isRelay,
@@ -1790,10 +1883,13 @@ class LobbyHost extends EventEmitter {
       }
       peer.ws.send({
         ...launchPayload,
+        myPortConfig: undefined,
+        portConfig: portsFor(peerSc2Role),
+        samePc,
         sc2Role: peerSc2Role,
         clientIndex: idx,
         wanUdpPort,
-        useTunnel: !samePc,
+        useTunnel: !samePc || Boolean(resume),
         relayMode: isRelay,
         ...(virtual ? { native: virtual.forPlayer } : {}),
       });
@@ -1909,6 +2005,18 @@ class LobbyHost extends EventEmitter {
       swapReason: assignment.swapReason,
       swapCause: assignment.swapCause || null,
       turnInterval: this.turn?.view() || null,
+      resume: this.resume
+        ? {
+            fileName: this.resume.fileName,
+            sha256: this.resume.sha256,
+            size: this.resume.size,
+            loop: this.resume.loop,
+            loops: this.resume.loops,
+            mapFileName: this.resume.mapFileName,
+            players: this.resume.players,
+            countdownSeconds: this.resume.countdownSeconds,
+          }
+        : null,
       map: this.map
         ? {
             name: this.map.name,

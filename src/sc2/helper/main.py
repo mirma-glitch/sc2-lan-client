@@ -28,6 +28,7 @@ COMMANDS = {
     "turn-interval": "turn_interval",
     "observer-gate": "observer_gate",
     "observer-attach": "observer_attach",
+    "resume-match": "resume_match",
 }
 
 

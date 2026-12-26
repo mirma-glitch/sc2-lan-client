@@ -30,6 +30,7 @@ const DEFAULT_CONFIG = {
   lobbyPort: 7780,
   baseGamePort: 5677,
   autoSaveReplay: true,
+  resumeCountdownSeconds: 3, // before a resumed match goes live; 0 = none
   defaultRace: 'Random',
   hotkeyProfile: '',
   guestNativeInput: true,

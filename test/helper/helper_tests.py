@@ -15,6 +15,7 @@ import guest_unlock  # noqa: E402
 import main  # noqa: E402
 import observer_attach  # noqa: E402
 import observer_gate  # noqa: E402
+import resume_match  # noqa: E402
 import sc2mem  # noqa: E402
 import turn_interval  # noqa: E402
 from sc2mem import HelperError  # noqa: E402
@@ -613,6 +614,166 @@ class HelperTest(unittest.TestCase):
             guest_unlock.run(type("Args", (), {"pid": os.getpid(), "build": "98745", "dry_run": True}), None)
         self.assertIn("not SC2_x64.exe", str(ctx.exception))
 
+
+GAME = BASE + PROFILE["rvaNetGame"]
+REALTIME = BASE + PROFILE["rvaActiveRealtime"]
+CHECK_KEYS = ("offLoop", "offLoopBudget", "offLoopUnits", "offReplayCheck13750", "offReplayCheck13758",
+              "offReplayCheck13764", "offReplayCheck1376C", "offTakeoverLoop")
+
+
+class FakeResumeApi(FakeApi):
+    """SC2 with a replay loaded, standing at loop 0. `ignore`: an address where writes do nothing."""
+
+    def __init__(self, image, ignore=None, **kw):
+        super().__init__(image, **kw)
+        self.ignore = ignore
+        self.mem = {SESSION_PTR: struct.pack("<Q", SESSION), TURN: struct.pack("<I", 62),
+                    SESSION + PROFILE["offTurnTimer"]: b"\0", BUFFER: bytes(4), REALTIME: b"\0"}
+        for key, value in (("offLoop", 0), ("offLoopBudget", 0), ("offLoopUnits", 182), ("offTurnFixed", 258),
+                           ("offReplayActive", 1), ("offTakeoverDone", 0), ("offReplayCheck13750", 0),
+                           ("offReplayCheck13758", 0), ("offReplayCheck13764", 0xFFFFFFFF),
+                           ("offReplayCheck1376C", 0), ("offTakeoverLoop", 0xFFFFFFFF)):
+            self.set(key, value)
+
+    def set(self, key, value):
+        self.mem[GAME + PROFILE[key]] = struct.pack("<I", value)
+
+    def get(self, key):
+        return struct.unpack("<I", self.mem[GAME + PROFILE[key]])[0]
+
+    def write(self, handle, address, data):
+        kept = self.mem.get(address)
+        super().write(handle, address, data)
+        if address == self.ignore:
+            self.mem[address] = kept
+
+    def take_over(self):
+        self.set("offReplayActive", 0)
+        self.set("offTakeoverDone", 1)
+
+
+class ResumeMatchTest(unittest.TestCase):
+    setUp = HelperTest.setUp
+
+    @contextlib.contextmanager
+    def resume(self, sleep=lambda _: None, **kw):
+        api = FakeResumeApi(self.image, **kw)
+        clock = iter(range(0, 100000))
+        with sc2mem.open_sc2(1, self.profile, True, api) as sc2:
+            yield api, resume_match.Resume(sc2, self.profile, clock=lambda: next(clock), sleep=lambda s: sleep(api))
+
+    def ask(self, resume, cmd, **args):
+        return resume.execute(json.dumps({"id": 1, "cmd": cmd, **args}))
+
+    def test_whole_sequence(self):
+        with self.resume() as (api, r):
+            self.assertTrue(self.ask(r, "arm")["ok"])
+            self.assertEqual(api.get("offTurnFixed"), 182)
+            api.set("offLoop", 9)
+            on = self.ask(r, "bulk-on", loops=128)
+            self.assertEqual((on["perTurn"], on["buffer"], on["realtime"]), (182 * 128, -65536, 1))
+            api.set("offLoop", 9 + 128)
+            self.assertTrue(self.ask(r, "wait-stop", loop=9 + 128)["ok"])
+            off = self.ask(r, "bulk-off")
+            self.assertEqual((off["perTurn"], off["buffer"], off["realtime"]), (182, 0, 0))
+            api.take_over()
+            live = self.ask(r, "live", turnMs=65)
+            self.assertEqual((live["perTurn"], live["buffer"], live["realtime"]), (265, 512, 0))
+            self.assertEqual((api.mem[TURN], api.mem[SESSION + PROFILE["offTurnTimer"]]), (struct.pack("<I", 65), b"\1"))
+            self.assertEqual(self.ask(r, "go")["realtime"], 1)
+            self.assertFalse(self.ask(r, "go")["ok"])  # only once
+            self.assertFalse(api.frozen)
+
+    def test_units_and_buffers_match_the_measured_ones(self):
+        self.assertEqual({ms: resume_match.units_per_turn(ms) for ms in PROFILE["resumeTurnMs"]},
+                         {65: 265, 78: 318, 91: 371, 143: 583})
+        self.assertEqual(sorted(resume_match.PLAYER_TURN_BUFFER), PROFILE["resumeTurnMs"])
+
+    def test_each_of_the_8_checks_blocks_every_write(self):
+        bad = {"offLoop": 0xFFFFFFF0, "offLoopBudget": 5, "offLoopUnits": 256, "offReplayCheck13764": 0, "offTakeoverLoop": 7}
+        self.assertEqual(len(CHECK_KEYS), 8)
+        to_playback = ("arm",)
+        cases = {
+            "arm": ((), {}), "bulk-on": (to_playback, {"loops": 128}),
+            "bulk-off": (("arm", "bulk-on"), {}), "live": (to_playback, {"turnMs": 91}), "go": (("arm", "live"), {}),
+        }
+        for command, (before, args) in cases.items():
+            for key in CHECK_KEYS:
+                with self.subTest(command=command, check=key), self.resume() as (api, r):
+                    for step in before:
+                        if step == "live":
+                            api.take_over()
+                        self.assertTrue(self.ask(r, step, **cases[step][1])["ok"])
+                    if command == "live":
+                        api.take_over()
+                    writes = api.write_count
+                    api.set(key, bad.get(key, 1))
+                    reply = self.ask(r, command, **args)
+                    self.assertFalse(reply["ok"])
+                    self.assertEqual(api.write_count, writes)
+                    self.assertFalse(api.frozen)
+
+    def test_arm_waits_for_the_replay_flag_but_not_past_the_first_turn(self):
+        def load(api):
+            api.set("offReplayActive", 1)
+        with self.resume(sleep=load) as (api, r):
+            api.set("offReplayActive", 0)
+            self.assertTrue(self.ask(r, "arm")["ok"])
+        with self.resume() as (api, r):
+            api.set("offReplayActive", 0)
+            api.set("offLoop", 1)
+            self.assertFalse(self.ask(r, "arm")["ok"])
+            self.assertEqual(api.write_count, 0)
+        with self.resume() as (api, r):  # never loads
+            api.set("offTurnFixed", 0)
+            self.assertIn("did not load", self.ask(r, "arm")["error"])
+
+    def test_live_only_after_the_takeover_and_bulk_only_before(self):
+        with self.resume() as (api, r):
+            self.ask(r, "arm")
+            self.assertFalse(self.ask(r, "live", turnMs=91)["ok"])
+        with self.resume() as (api, r):
+            self.ask(r, "arm")
+            api.take_over()
+            self.assertFalse(self.ask(r, "bulk-on", loops=128)["ok"])
+            self.assertEqual(api.write_count, 1)
+
+    def test_a_write_that_does_not_stay_is_undone_and_ends_everything(self):
+        with self.resume(ignore=BUFFER) as (api, r):
+            self.ask(r, "arm")
+            self.assertIn("did not stay", self.ask(r, "bulk-on", loops=128)["error"])
+            self.assertEqual((api.get("offTurnFixed"), api.mem[REALTIME]), (182, b"\0"))
+            self.assertIn("Stopped after", self.ask(r, "bulk-on", loops=128)["error"])
+            self.assertTrue(self.ask(r, "state")["ok"])
+
+    def test_failed_write_is_rolled_back(self):
+        with self.resume(fail_write=3) as (api, r):
+            self.ask(r, "arm")
+            self.assertFalse(self.ask(r, "bulk-on", loops=128)["ok"])
+            self.assertEqual((api.get("offTurnFixed"), api.mem[BUFFER], api.mem[REALTIME]), (182, bytes(4), b"\0"))
+            self.assertFalse(api.frozen)
+
+    def test_wait_stop_reports_a_stall_and_an_overshoot(self):
+        for loop in (100, 300):
+            with self.resume() as (api, r):
+                self.ask(r, "arm")
+                self.ask(r, "bulk-on", loops=128)
+                api.set("offLoop", loop)
+                self.assertIn("stopped at loop %d" % loop, self.ask(r, "wait-stop", loop=200)["error"])
+
+    def test_bad_commands(self):
+        for line in ("", "x", "[]", "{}", '{"id":1,"cmd":"write"}', '{"id":1}'):
+            with self.resume() as (api, r):
+                self.assertFalse(r.execute(line)["ok"])
+                self.assertEqual(api.write_count, 0)
+        for cmd, args in (("bulk-on", {"loops": 129}), ("bulk-on", {"loops": 1}), ("bulk-on", {}), ("bulk-on", {"loops": "128"}),
+                          ("bulk-on", {"loops": True}), ("live", {"turnMs": 62}), ("arm", {"address": 1})):
+            with self.resume() as (api, r):
+                if cmd != "arm":
+                    self.ask(r, "arm")
+                writes = api.write_count
+                self.assertFalse(self.ask(r, cmd, **args)["ok"], (cmd, args))
+                self.assertEqual(api.write_count, writes)
 
 if __name__ == "__main__":
     unittest.main()

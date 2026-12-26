@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -12,6 +13,8 @@ const { RelayLobbyClient, RELAY_RESUME_PROTOCOL } = require('./net/relayLobby');
 const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
 const { PortMapper } = require('./net/portMapper');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
+const { TurnBarrier } = require('./net/turnBarrier');
+const { RemoteResumePlayer, answerResumeCall } = require('./net/resumeLink');
 const { LobbyHost } = require('./net/lobbyHost');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
@@ -32,6 +35,7 @@ const {
   getLocalNetworkInterfaces,
   detectPublicIp,
   listReplays,
+  getReplaysDir,
   getHotkeysDir,
   listHotkeys,
   getInterfacesDir,
@@ -42,6 +46,9 @@ const {
   SC2MatchRunner,
   resolveSc2Version,
 } = require('./sc2/launcher');
+const { ResumePlayer } = require('./sc2/resumePlayer');
+const { LOOPS_PER_SECOND } = require('./replay/replayFile');
+const { ResumeCoordinator, RESUME_PROTOCOL } = require('./sc2/resumeCoordinator');
 const { probeGuestInputHelper, DEFAULT_UNLOCK_LOG_PATH } = require('./sc2/guestInputUnlock');
 const {
   DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, checkTurnCapability,
@@ -1005,6 +1012,7 @@ class LocalAppDaemon {
           nativeObserver: NATIVE_OBSERVER_PROTOCOL,
           viewerStream: VIEWER_STREAM_PROTOCOL,
           leadObserver: LEAD_OBSERVER_PROTOCOL,
+          resume: RESUME_PROTOCOL,
           relayResume: RELAY_RESUME_PROTOCOL,
           guestHelperStatus: this.guestHelperStatus,
           guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
@@ -1071,11 +1079,13 @@ class LocalAppDaemon {
         } else if (msg.type === 'state') {
           const prevSha = this.guestLobbyState?.map?.sha256;
           const prevModSha = this.guestLobbyState?.observerInterface?.sha256;
+          const prevReplaySha = this.guestLobbyState?.resume?.sha256;
           this._setGuestLobbyState(ws, msg.state);
           this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           this._syncGuestFiles({
             map: Boolean(msg.state.map && msg.state.map.sha256 !== prevSha),
             mod: Boolean(msg.state.observerInterface && msg.state.observerInterface.sha256 !== prevModSha),
+            replay: Boolean(msg.state.resume && msg.state.resume.sha256 !== prevReplaySha),
           });
         } else if (msg.type === 'auth_error') {
           if (!settled) {
@@ -1096,6 +1106,10 @@ class LocalAppDaemon {
           this._guestCommitTurn(msg);
         } else if (msg.type === 'launch_abort') {
           this._guestAbortLaunch(msg);
+        } else if (msg.type === 'resume_call') {
+          this._guestResumeCall(msg);
+        } else if (msg.type === 'resume_abort') {
+          this._guestAbortLaunch(msg);
         } else if (msg.type === 'observer_path') {
           this.liveViewer.openPath(msg);
         } else if (msg.type === 'observer_signal') {
@@ -1111,10 +1125,14 @@ class LocalAppDaemon {
           this._stopGuestTunnels();
           this._setConnectionPath(null);
           this._guestTurn = { launchId: msg.launchId, prepareMsg: null, turnMs: DEFAULT_TURN_MS, aborted: false, native: null };
-          this._setMatchStatus('preparing', `Host is launching ${msg.map.name}...`);
+          this._setMatchStatus('preparing', `Host is ${msg.resume ? 'resuming the replay on' : 'launching'} ${msg.map.name}...`);
           // Pre-warm Direct UDP hole-punching while Host creates the game!
           if (msg.useTunnel && msg.portConfig) {
             this._ensureGuestTunnel(msg).catch(() => {});
+          }
+          if (msg.resume) { // the lobby host leads through every step from here on
+            this._guestTurn.prepareMsg = msg;
+            return;
           }
           if (msg.negotiateTurn) {
             // SC2 starts on this PC only after the lobby host has sent the final turn length.
@@ -1203,8 +1221,9 @@ class LocalAppDaemon {
   }
 
   /** Gets the lobby's files ready: LAN lobbies download what is missing, Global ones only check. */
-  _syncGuestFiles({ map = true, mod = true } = {}) {
+  _syncGuestFiles({ map = true, mod = true, replay = true } = {}) {
     const state = this.guestLobbyState;
+    if (replay) this._syncGuestReplay(state.resume).catch((err) => console.warn(`[SC2 LAN Client] Could not get the replay: ${err.message}`));
     if (!map && !mod) return;
     if (this._checksOwnFiles()) {
       try {
@@ -1311,6 +1330,26 @@ class LocalAppDaemon {
     return destPath;
   }
 
+  /** The replay to resume: a copy on this PC, whatever its name, or in LAN lobbies the host's. */
+  async _syncGuestReplay(meta) {
+    this.guestSyncedReplayPath = null;
+    if (!/^[0-9a-f]{16}$/.test(meta?.sha256 || '')) return; // it becomes part of a file name
+    const own = listReplays(PROJECT_ROOT).map((r) => ({ ...r, fileName: r.name }));
+    let { status, file } = findFileByHash(own, meta);
+    if (!file && !this._checksOwnFiles() && this.guestRemoteBaseUrl && !this.guestWs?.isRelay) {
+      const resp = await fetch(`${this.guestRemoteBaseUrl}/replay`, { signal: AbortSignal.timeout(30000) });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = Buffer.from(await resp.arrayBuffer());
+      if (!crypto.createHash('sha256').update(data).digest('hex').startsWith(meta.sha256)) throw new Error('it arrived with other contents');
+      const fullPath = path.join(getReplaysDir(PROJECT_ROOT), `resume-${meta.sha256}.SC2Replay`);
+      fs.writeFileSync(fullPath, data);
+      [status, file] = ['ok', { fullPath }];
+    }
+    if (this.guestLobbyState?.resume?.sha256 !== meta.sha256) return; // another one was chosen meanwhile
+    this.guestSyncedReplayPath = file?.fullPath || null;
+    this._sendToHost({ type: 'files_checked', replay: status, replaySha256: meta.sha256 });
+  }
+
   _startGuestLobbyPing(ws) {
     if (this.guestPingTimer) {
       clearInterval(this.guestPingTimer);
@@ -1370,6 +1409,12 @@ class LocalAppDaemon {
     const cleanup = [];
     if (keepWatching) this.liveViewer.disconnected();
     else this.liveViewer.close();
+    if (this.matchRunner?.live === false) { // a ResumePlayer: needs the lobby until its match is live
+      const player = this.matchRunner;
+      this.matchRunner = null;
+      cleanup.push(player.stop());
+      this._setMatchStatus('idle', 'Launch stopped');
+    }
     // Without the lobby host nobody can confirm that both PCs use the same turn length.
     if (isScaledTurn(this._guestTurn?.turnMs) && this.guestLobbyState?.turnInterval?.phase !== 'verified') {
       this._guestAbortLaunch({ launchId: this._guestTurn.launchId, reason: 'Lost the lobby connection during launch' });
@@ -1409,6 +1454,7 @@ class LocalAppDaemon {
     this.guestRemoteBaseUrl = null;
     this.guestSyncedMapPath = null;
     this.guestSyncedModPath = null;
+    this.guestSyncedReplayPath = null;
     this.guestPingMs = null;
     this.globalPublishStatus = null;
     this.lastUnlockResult = null;
@@ -1444,6 +1490,8 @@ class LocalAppDaemon {
         const found = maps.find((m) => m.relativePath === body.mapRelativePath);
         if (!found) throw new Error('Selected map not found.');
         this.lobbyHost.setMap(found);
+      } else if (action === 'set_resume') {
+        this._setResume(body);
       } else if (action === 'set_interface') {
         const name = String(body.observerInterfaceName || '').trim();
         if (!name) {
@@ -1489,6 +1537,25 @@ class LocalAppDaemon {
     throw new Error('Not currently in a lobby.');
   }
 
+  /** The replay and the moment the next match starts from. No replay name: a new match again. */
+  _setResume({ replayName, seconds, countdownSeconds }) {
+    if (!replayName) {
+      this.lobbyHost.setResume(null);
+      return;
+    }
+    const config = this.configStore.get();
+    const replay = listReplays(PROJECT_ROOT).find((r) => r.name === replayName);
+    if (!replay) throw new Error('Selected replay not found.');
+    const countdown = countdownSeconds === undefined ? config.resumeCountdownSeconds : Number(countdownSeconds);
+    this.lobbyHost.setResume({
+      fileName: replay.name,
+      fullPath: replay.fullPath,
+      loop: Math.round(Number(seconds) * LOOPS_PER_SECOND),
+      countdownSeconds: countdown,
+    });
+    if (countdown !== config.resumeCountdownSeconds) this.configStore.update({ resumeCountdownSeconds: this.lobbyHost.resume.countdownSeconds });
+  }
+
   // --- Match Launch Orchestration ---
 
   async _hostLaunchMatch() {
@@ -1501,6 +1568,10 @@ class LocalAppDaemon {
 
     const launchPayload = this.lobbyHost.prepareLaunch();
     this._setConnectionPath(null);
+    if (launchPayload.resume) {
+      this._hostResumeMatch(launchPayload, { sc2Root, config }); // the UI follows the rest over WS
+      return;
+    }
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this.matchRunner = runner;
     this.activeIsSc2Guest = Boolean(launchPayload.swapSc2Host);
@@ -1609,6 +1680,131 @@ class LocalAppDaemon {
         turnMs: launchPayload.turnMs,
         native: launchPayload.native,
       });
+  }
+
+  // --- Resuming a replay (src/sc2/resumeCoordinator.js leads, a ResumePlayer on each PC follows) ---
+
+  _createResumePlayer({ sc2Root, config, tunnel, portConfig, replayPath, mapPath, isSc2Host, targetLoop, map, slots, sendUnlock }) {
+    const player = new ResumePlayer({
+      createRunner: () => new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config }),
+      tunnel,
+      portConfig,
+      replayPath,
+      mapPath,
+      mapName: map.name,
+      playerId: isSc2Host ? 1 : 2,
+      playerName: config.playerName,
+      targetLoop,
+      unlockInput: config.guestNativeInput !== false,
+    });
+    this.matchRunner = player;
+    this.activeIsSc2Guest = !isSc2Host;
+    this.lastUnlockResult = null;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: this.activeIsSc2Guest });
+    player.on('unlock_result', (res) => {
+      this.lastUnlockResult = res;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
+      sendUnlock(res);
+    });
+    player.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    player.on('ended', (info) => {
+      if (this.matchRunner === player) this._onMatchEnded(map.name, slots, info);
+    });
+    return player;
+  }
+
+  _hostResumeMatch(launchPayload, { sc2Root, config }) {
+    const lobby = this.lobbyHost;
+    const { launchId, resume, map, slots } = launchPayload;
+    const other = slots.find((s) => s.type === 'human' && s.peerId !== 'host');
+    const { ws } = lobby.peers.get(other.peerId);
+    const tunnel = lobby.tunnels.get(other.peerId);
+    const player = this._createResumePlayer({
+      sc2Root, config, tunnel, map, slots,
+      portConfig: launchPayload.myPortConfig,
+      replayPath: lobby.resume.fullPath,
+      mapPath: lobby.map.fullPath,
+      isSc2Host: !launchPayload.swapSc2Host,
+      targetLoop: resume.loop,
+      sendUnlock: (res) => lobby.setHostUnlockResult(res),
+    });
+    const remote = new RemoteResumePlayer({ launchId, name: other.name, send: (m) => ws.send(m), onLost: (err) => coordinator.cancel(err) });
+    remote.peerId = other.peerId;
+    lobby.resumePeer = remote;
+    const coordinator = new ResumeCoordinator({
+      players: [player, remote],
+      loadOrder: launchPayload.swapSc2Host ? [remote, player] : [player, remote],
+      targetLoop: resume.loop,
+      countdownSeconds: resume.countdownSeconds,
+      measureRtt: async () => summarizeRtt((await tunnel.measureRtt()) || []),
+      log: (line) => console.log(`[SC2 LAN Client] ${line}`),
+    });
+    player.on('lost', (err) => coordinator.cancel(err));
+    player.on('cancelled', (err) => coordinator.cancel(err));
+    const done = () => {
+      remote.close();
+      if (lobby.resumePeer === remote) lobby.resumePeer = null;
+    };
+    player.on('ended', () => {
+      done();
+      if (this.lobbyHost === lobby) lobby.resetToWaiting('Match finished. Returned to lobby.');
+    });
+
+    coordinator.run().then(() => {
+      done(); // each PC now watches its own SC2, as in a normal match
+      if (this.matchRunner === player) lobby.resumeIsLive();
+    }, (err) => {
+      done();
+      const reason = err.message || 'unknown error';
+      ws.send({ type: 'resume_abort', launchId, reason });
+      player.abortLaunch().catch(() => {});
+      if (this.matchRunner !== player) return; // stopped by the user
+      this.matchRunner = null;
+      this.lastUnlockResult = null;
+      this.activeIsSc2Guest = false;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+      this._setMatchStatus('error', `The replay was not resumed: ${reason}`);
+      if (this.lobbyHost === lobby) lobby.resetToWaiting(`The replay was not resumed: ${reason}`);
+    });
+  }
+
+  /** One step for the lobby host. The first one creates this PC's player. */
+  async _guestResumeCall(msg) {
+    const turn = this._guestTurn;
+    if (!turn || turn.aborted || turn.launchId !== msg.launchId || !turn.prepareMsg?.resume) return;
+    turn.player ??= this._guestResumePlayer(turn.prepareMsg);
+    turn.player.catch(() => {}); // reported by the call below
+    const player = { call: async (step, args) => (await turn.player).call(step, args) };
+    await answerResumeCall(player, msg, (reply) => this._sendToHost(reply));
+  }
+
+  async _guestResumePlayer(msg) {
+    const { launchId, map, slots, resume } = msg;
+    const fatal = (message) => Object.assign(new Error(message), { fatal: true });
+    const capability = this._checkTurnCapability();
+    if (!capability.ok) throw fatal(capability.reason);
+    if (!this.guestSyncedReplayPath || this.guestLobbyState?.resume?.sha256 !== resume.sha256) throw fatal(`${resume.fileName} is not on this PC`);
+    const config = this.configStore.get();
+    const mapPath = await this._guestMapPath(map);
+    const tunnel = await this._ensureGuestTunnel(msg);
+    if (this._guestTurn?.launchId !== launchId || this._guestTurn.aborted || !tunnel) throw fatal('Launch was cancelled');
+    const player = this._createResumePlayer({
+      sc2Root: config.sc2Root || detectSC2Root(),
+      config, tunnel, map, slots, mapPath,
+      portConfig: msg.portConfig,
+      replayPath: this.guestSyncedReplayPath,
+      isSc2Host: msg.sc2Role === 'host',
+      targetLoop: resume.loop,
+      sendUnlock: (res) => this._sendToHost({ type: 'unlock_result', ...res }),
+    });
+    const lost = (err) => {
+      this._sendToHost({ type: 'resume_lost', launchId, reason: err.message });
+      this._guestAbortLaunch({ launchId, reason: err.message });
+    };
+    player.on('lost', lost);
+    player.on('cancelled', lost);
+    player.on('ended', () => this._stopGuestTunnels());
+    return player;
   }
 
   // --- Turn length (both PCs must use the same one; see src/sc2/turnInterval.js) ---
@@ -1727,6 +1923,8 @@ class LocalAppDaemon {
       relayMode: isRelay,
       lanCandidates: isRelay, // both may be behind the same router
       ...this._guestNetwork(),
+      barrier: launchMsg.resume ? new TurnBarrier() : null,
+      rewriteOffer: Boolean(launchMsg.samePc),
       extraTcp: launchMsg.native?.extraTcp, // our SC2's link to the lobby host's Virtual Observer
       sendControl: (m) => {
         if (this.guestWs && this.guestWs.readyState === 1) {

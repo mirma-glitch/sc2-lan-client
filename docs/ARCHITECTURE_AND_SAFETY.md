@@ -27,7 +27,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | File | Responsibility |
 |---|---|
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
-| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info` and, in LAN lobbies only, `/map` and `/interface` |
+| [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info` and, in LAN lobbies only, `/map`, `/interface` and `/replay` |
 | [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay; reconnects with the same ID; asks the Worker for TURN credentials |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | IPv4 / IPv6 hole punching, choice of the path, TURN fallback, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
@@ -44,6 +44,10 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
 | [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native observing, saves replays |
 | [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | Turn tiers, `TurnCoordinator` (launch agreement between the two players' PCs), start of the long-running helpers |
+| [src/sc2/resumeCoordinator.js](../src/sc2/resumeCoordinator.js) | On the lobby host: leads both players from a replay to the live match; gates, retries, countdown |
+| [src/sc2/resumePlayer.js](../src/sc2/resumePlayer.js), [resumeHelper.js](../src/sc2/resumeHelper.js) | One player's SC2 in that sequence, and its resident memory helper |
+| [src/net/turnBarrier.js](../src/net/turnBarrier.js), [resumeLink.js](../src/net/resumeLink.js) | Holds back SC2's turns in a tunnel and compares their hashes; carries the steps over the lobby connection |
+| [src/replay/replayFile.js](../src/replay/replayFile.js) | Reads map, players and length of an `.SC2Replay`; makes the copy SC2 can be stepped through |
 | [src/sc2/guestInputUnlock.js](../src/sc2/guestInputUnlock.js) | Guest unlock, its watchdog and log, startup helper probe |
 | [src/sc2/pythonRuntime.js](../src/sc2/pythonRuntime.js) | Installs and verifies portable Python |
 | [src/sc2/helperRunner.js](../src/sc2/helperRunner.js) | Runs one helper subcommand: JSON lines, timeout, abort |
@@ -62,6 +66,7 @@ Helper subcommands:
 | `probe` | Every PC, at app start | Can the helper run here? |
 | `guest-unlock` | SC2 Guest | 3D input; `--dry-run` only reads |
 | `turn-interval` | Both players, scaled turns only | Set the turn length |
+| `resume-match` | Both players, resumed match only | Playback speed, turn length and start of the live match; takes commands until then |
 | `observer-gate` | SC2 match host, with a Virtual Observer only | Hold the start until all three are ready |
 | `observer-attach` | Observer | Observer role, view, sound and input; stays until that SC2 exits |
 
@@ -75,9 +80,22 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 4. **Agreement.** `launch_prepare` opens the tunnels. The players' PCs measure their connection and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
 6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms.
-7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting.
+7. **End.** The replay is saved to `replays/`, SC2 closes, and the lobby returns to waiting. SC2 gets `RequestQuit` and is ended by force if it is still there 1.5 s later; no step before that can wait longer than 10 s, so exclusive fullscreen never stays on a dead game.
 
 If either PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on both. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
+
+### Resuming a replay
+
+The host chooses a replay and a moment. Player 1 takes over the replay's player 1, Player 2 the other. Needed: two people (the lobby host is one of them), the replay's map in the lobby, the same replay file on both PCs (LAN lobbies send it, Global ones do not), a working helper on both, and a replay of build 98745. The moment is at least 20 s into the replay and 5 s before its end.
+
+1. Both PCs start SC2 and load a copy of the replay with its realtime flag off. The original is not changed. `resume-match` sets one loop per turn before the first loop.
+2. **Playback:** 8 single loops, then turns of 128 loops, the rest, and 8 single loops. Before SC2 is changed, both tunnels hold back every turn after an agreed one (`stopTurn`). They let them go only after both SC2s are back to normal.
+3. **Gate 1:** same loop, nothing left over, at least 4 turns compared, all hashes equal. Turns up to loop 8 are not compared: the one before loop 0 differs in every match.
+4. Both must have sent the same number of turns; then `TakeOver` and 8 loops. **Gate 2** compares again.
+5. The input unlock runs and its watchdog starts on both PCs, then the turn length is set (65, 78, 91 or 143 ms by ping). The game stands still until the countdown (0-10 s, `resumeCountdownSeconds`, default 3) is over.
+6. Both start; the lobby host waits one way of the ping so that they start together. From here on it is a normal match.
+
+Before step 6, any mismatch, failed check or write closes both SC2s and starts again, 3 tries at most. It never goes on. A resumed match has no spectators yet, and SC2 cannot save a replay of it.
 
 ### SC2 settings
 
@@ -183,6 +201,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 |---|---|---|
 | `guest-unlock` | Up to 16 bytes, `.data`; rolled back if it fails partway | Yes |
 | `turn-interval` | 4 bytes, heap, once before match init; at 150 ms turns also 4 bytes, `.data`, once after it ([pacing](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)) | Yes |
+| `resume-match` | Loops per turn, turn buffer, realtime byte; before live play also turn length and turn timer: `.data` and heap, each up to 4 bytes. All 8 state checks of `profiles.json` must pass before every write; old values are checked, new ones read back, a partly failed write is undone, and after a failure it writes nothing more | Yes |
 | `observer-gate` | 3 bytes, `.data` and heap, plus the `turn-interval` writes | Yes |
 | `observer-attach` | Role, API state, `-listen` value (or a render flag), then the Guest unlock | Unlock and turn length only: suspending could miss the role window of a few ms |
 

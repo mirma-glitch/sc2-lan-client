@@ -21,6 +21,13 @@ function playerPortConfig(portConfig) {
   return { ...portConfig, clientPorts: [meshPortSets(portConfig).guest] };
 }
 
+/** Both players on one PC: what `role`'s SC2 gets in JoinGame when something stands between the two. */
+function localPortConfig(portConfig, role) {
+  const block = portConfig.sharedPort + 10;
+  if (role === 'host') return { ...portConfig, clientPorts: [{ gamePort: block, basePort: block + 1 }] };
+  return { ...portConfig, serverPorts: { gamePort: block + 2, basePort: block + 3 }, clientPorts: [meshPortSets(portConfig).guest] };
+}
+
 /**
  * Both players on one PC, with a Virtual Observer. There is no tunnel between them then, so this
  * passes their UDP and the Guest's TCP link through ports of its own, to see when the Guest has joined.
@@ -31,19 +38,17 @@ class LocalPlayerRelay {
    * @param {(connId: number, chunk: Buffer) => void} hooks.onGuestTcp  TCP from the Guest to Host
    */
   constructor(portConfig, { onHostUdp, onGuestTcp }) {
-    const block = portConfig.sharedPort + 10;
     this._portConfig = portConfig;
     this._sets = meshPortSets(portConfig);
-    this._asGuest = { gamePort: block, basePort: block + 1 };
-    this._asHost = { gamePort: block + 2, basePort: block + 3 };
+    [this._asGuest] = localPortConfig(portConfig, 'host').clientPorts;
+    this._asHost = localPortConfig(portConfig, 'guest').serverPorts;
     this._hooks = { onHostUdp, onGuestTcp };
     this._open = new Set(); // everything to close
     this._stopped = false;
   }
 
   portConfigFor(role) {
-    if (role === 'host') return { ...this._portConfig, clientPorts: [this._asGuest] };
-    return { ...this._portConfig, serverPorts: this._asHost, clientPorts: [this._sets.guest] };
+    return localPortConfig(this._portConfig, role);
   }
 
   async start() {
@@ -122,4 +127,4 @@ class LocalPlayerRelay {
   }
 }
 
-module.exports = { meshPortSets, playerPortConfig, LocalPlayerRelay };
+module.exports = { meshPortSets, playerPortConfig, localPortConfig, LocalPlayerRelay };

@@ -290,6 +290,20 @@ function encodeRequestJoinGame({
   return Buffer.concat(parts);
 }
 
+/**
+ * Requests 23 (WarmstartGame) and 24 (TakeOver) are in SC2_x64.exe but not in the public protocol.
+ * They resume a replay as a live match; see "Rehost from replay" in HANDOFF.md.
+ */
+function encodeRequestWarmstartGame({ replayData, playerId, disableFog = false, isHost, mapData }) {
+  return Buffer.concat([
+    fieldBytes(1, replayData),
+    fieldVarint(2, playerId),
+    fieldBool(3, disableFog),
+    fieldBool(4, isHost),
+    fieldBytes(5, mapData),
+  ]);
+}
+
 function encodeRequest(payload, id) {
   const parts = [];
   if (payload.createGame) {
@@ -311,6 +325,12 @@ function encodeRequest(payload, id) {
     parts.push(fieldMessage(10, Buffer.concat(obsParts)));
   } else if (payload.saveReplay) {
     parts.push(fieldMessage(15, Buffer.alloc(0)));
+  } else if (payload.step) {
+    parts.push(fieldMessage(12, fieldVarint(1, payload.step.count)));
+  } else if (payload.warmstartGame) {
+    parts.push(fieldMessage(23, encodeRequestWarmstartGame(payload.warmstartGame)));
+  } else if (payload.takeOver) {
+    parts.push(fieldMessage(24, Buffer.alloc(0)));
   } else if (payload.ping) {
     parts.push(fieldMessage(19, Buffer.alloc(0)));
   }
@@ -468,6 +488,20 @@ function decodeResponseSaveReplay(buf) {
   return out;
 }
 
+function decodeResponseStep(buf) {
+  return { gameLoop: parseFields(buf).find((f) => f.fieldNumber === 1)?.value ?? null };
+}
+
+/** WarmstartGame and TakeOver answer in the same way. */
+function decodeResponseError(buf) {
+  const out = {};
+  for (const f of parseFields(buf)) {
+    if (f.fieldNumber === 1) out.error = f.value;
+    else if (f.fieldNumber === 2) out.errorDetails = f.value.toString('utf8');
+  }
+  return out;
+}
+
 function decodeResponse(buf) {
   const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
   const out = { errors: [] };
@@ -490,6 +524,15 @@ function decodeResponse(buf) {
         break;
       case 10:
         out.observation = decodeResponseObservation(f.value);
+        break;
+      case 12:
+        out.step = decodeResponseStep(f.value);
+        break;
+      case 23:
+        out.warmstartGame = decodeResponseError(f.value);
+        break;
+      case 24:
+        out.takeOver = decodeResponseError(f.value);
         break;
       case 15:
         out.saveReplay = decodeResponseSaveReplay(f.value);

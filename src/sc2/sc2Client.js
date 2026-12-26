@@ -137,20 +137,37 @@ class SC2Client extends EventEmitter {
     return this.request({ gameInfo: true }, 15000);
   }
 
-  observation(opts = {}) {
-    return this.request({ observation: opts }, 15000);
+  observation(opts = {}, timeoutMs = 15000) {
+    return this.request({ observation: opts }, timeoutMs);
   }
 
-  saveReplay() {
-    return this.request({ saveReplay: true }, 30000);
+  saveReplay(timeoutMs = 30000) {
+    return this.request({ saveReplay: true }, timeoutMs);
   }
 
-  leaveGame() {
-    return this.request({ leaveGame: true }, 15000);
+  leaveGame(timeoutMs = 15000) {
+    return this.request({ leaveGame: true }, timeoutMs);
   }
 
-  quit() {
-    return this.request({ quit: true }, 10000);
+  quit(timeoutMs = 10000) {
+    return this.request({ quit: true }, timeoutMs);
+  }
+
+  // Resuming a replay (src/sc2/resumePlayer.js)
+
+  /** Loads a replay as the start of a match. Only once per SC2 process: later ones can crash it. */
+  warmstartGame(opts) {
+    return this.request({ warmstartGame: opts }, 60000);
+  }
+
+  /** Playback becomes a match at the end of the next loop. */
+  takeOver() {
+    return this.request({ takeOver: true }, 15000);
+  }
+
+  /** Answers once the loops have been played, so it waits for the other player too. */
+  step(count) {
+    return this.request({ step: { count } }, 100000);
   }
 
   close() {

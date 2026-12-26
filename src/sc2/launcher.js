@@ -12,6 +12,14 @@ const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, 
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
+// Once a match has ended, SC2 has to be gone within seconds: in exclusive fullscreen a leftover SC2 is
+// a black screen that covers everything else.
+const RESULT_MS = 3000;
+const SAVE_REPLAY_MS = 10000;
+const QUIT_MS = 2000; // to answer the quit request
+const QUIT_EXIT_MS = 1500; // from then on, to be gone
+const LEAVE_MS = 3000;
+const API_LOST_MS = 5000; // SC2 closes its API shortly before it exits
 const FORCE_CLOSE_MS = 20000; // a second request within this time kills SC2
 
 function findFreePort(startPort = 5000, host = '0.0.0.0') {
@@ -165,27 +173,8 @@ class SC2MatchRunner extends EventEmitter {
     ];
   }
 
-  /**
-   * @param {object} opts
-   * @param {{role:'host'|'guest'|'observer', portConfig:object}|null} [opts.native]  This SC2's
-   *   part in a match with a native Observer. Needs a peer on the same `turnMs`.
-   */
-  async launchMatch({
-    isHost,
-    mapFullPath,
-    mapName,
-    slots,
-    mySlot,
-    hostIp,
-    portConfig,
-    realtime = true,
-    disableFog = false,
-    autoSaveReplay = true,
-    observerInterfaceName = '',
-    observerInterfacePath = '',
-    turnMs = DEFAULT_TURN_MS,
-    native = null,
-  }) {
+  /** Starts SC2 and connects to its API. @param {() => void} [beforeStart]  once its settings folder is known */
+  async _startSc2(beforeStart = () => {}) {
     if (this.running) {
       throw new Error('A StarCraft II match is already running.');
     }
@@ -197,10 +186,9 @@ class SC2MatchRunner extends EventEmitter {
     const wsPort = await findFreePort(5000 + Math.floor(Math.random() * 200));
     if (this._endedEmitted) throw new Error('Launch was cancelled');
 
-    this.nativeObserver = native?.role === 'observer';
     const env = this._prepareSettings();
     this._applyHotkeys();
-    if (this.nativeObserver) this._applyObserverInterface(observerInterfaceName, observerInterfacePath);
+    beforeStart();
     const args = this._launchArgs(wsPort);
 
     this.emit('status', { phase: 'spawning', message: `Launching SC2_x64.exe (API port ${wsPort})...` });
@@ -245,6 +233,51 @@ class SC2MatchRunner extends EventEmitter {
     this.emit('status', {
       phase: 'connected',
       message: `Connected to SC2 ${pingResp.ping?.gameVersion || ''} (Base ${baseBuild || '?'})`,
+    });
+    return { exePath, baseBuild };
+  }
+
+  /** The SC2_x64.exe in use, once it answers. */
+  get exePath() {
+    return this._activeExePath;
+  }
+
+  /** For resumePlayer.js, which loads the match by itself: a started SC2 with nothing in it yet. */
+  async startForResume() {
+    const { baseBuild } = await this._startSc2();
+    if (this._endedEmitted) throw new Error('Launch was cancelled');
+    return { pid: this.proc.pid, baseBuild, client: this.client };
+  }
+
+  /** The resumed match is live: from here on it ends like any other. SC2 cannot save a replay of it. */
+  monitorResumed({ mapName, myPlayerId }) {
+    this._startMatchMonitor({ mapName, autoSaveReplay: false, myPlayerId });
+  }
+
+  /**
+   * @param {object} opts
+   * @param {{role:'host'|'guest'|'observer', portConfig:object}|null} [opts.native]  This SC2's
+   *   part in a match with a native Observer. Needs a peer on the same `turnMs`.
+   */
+  async launchMatch({
+    isHost,
+    mapFullPath,
+    mapName,
+    slots,
+    mySlot,
+    hostIp,
+    portConfig,
+    realtime = true,
+    disableFog = false,
+    autoSaveReplay = true,
+    observerInterfaceName = '',
+    observerInterfacePath = '',
+    turnMs = DEFAULT_TURN_MS,
+    native = null,
+  }) {
+    const { exePath, baseBuild } = await this._startSc2(() => {
+      this.nativeObserver = native?.role === 'observer';
+      if (this.nativeObserver) this._applyObserverInterface(observerInterfaceName, observerInterfacePath);
     });
 
     this._closesFreely = Boolean(native?.lobbyOpen); // a viewer: no player waits for this SC2
@@ -524,7 +557,7 @@ class SC2MatchRunner extends EventEmitter {
           // Fetch playerResult once after the match has already ended
           let results = [];
           try {
-            const obsResp = await this.client.observation({});
+            const obsResp = await this.client.observation({}, RESULT_MS);
             results = obsResp.observation?.playerResult || [];
           } catch {
             // ignore
@@ -533,7 +566,7 @@ class SC2MatchRunner extends EventEmitter {
           let replayPath = null;
           if (autoSaveReplay) {
             try {
-              const repResp = await this.client.saveReplay();
+              const repResp = await this.client.saveReplay(SAVE_REPLAY_MS);
               if (repResp.saveReplay?.data?.length) {
                 const dir = getReplaysDir(this.projectRoot);
                 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -546,14 +579,7 @@ class SC2MatchRunner extends EventEmitter {
             }
           }
 
-          // Gracefully quit SC2_x64.exe and ensure the OS process closes so no black screen remains.
-          try {
-            await this.client.quit();
-          } catch {
-            // ignore if SC2 already closed
-          }
-
-          await this._waitForExitOrKill(700);
+          await this._quitOrKill();
           this._cleanup(true);
           this.emit('ended', {
             reason: 'match_completed',
@@ -564,8 +590,12 @@ class SC2MatchRunner extends EventEmitter {
           return;
         }
       } catch {
-        // SC2 may have been closed by the user
-        return;
+        if (this._endedEmitted) return;
+        if (!this.client || this.client.closed) { // 'exit' reports the end; without one, SC2 hangs
+          await this._waitForExitOrKill(API_LOST_MS);
+          return;
+        }
+        // Only slow to answer: keep watching, or the end of the match would be missed.
       }
 
       if (this.running && !this._endedEmitted) {
@@ -576,9 +606,19 @@ class SC2MatchRunner extends EventEmitter {
     this.pollTimer = setTimeout(pollOnce, 750);
   }
 
-  _waitForExitOrKill(timeoutMs = 700) {
+  /** Asks SC2 to quit, and ends the process if it does not. Always settles within a few seconds. */
+  async _quitOrKill() {
+    try {
+      await this.client?.quit(QUIT_MS);
+    } catch {
+      // closing already, or not answering
+    }
+    await this._waitForExitOrKill(QUIT_EXIT_MS);
+  }
+
+  _waitForExitOrKill(timeoutMs = QUIT_EXIT_MS) {
     const proc = this.proc;
-    if (!proc || proc.exitCode !== null || proc.killed) {
+    if (!proc || (proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -642,17 +682,12 @@ class SC2MatchRunner extends EventEmitter {
     this._endedEmitted = true;
     if (this.client && !this.client.closed) {
       try {
-        await this.client.leaveGame();
-      } catch {
-        // ignore
-      }
-      try {
-        await this.client.quit();
+        await this.client.leaveGame(LEAVE_MS);
       } catch {
         // ignore
       }
     }
-    await this._waitForExitOrKill(500);
+    await this._quitOrKill();
     this._cleanup(true);
     return undefined;
   }

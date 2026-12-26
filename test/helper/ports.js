@@ -12,7 +12,7 @@ const FIRST = 20000;
 const BLOCK = 1000;
 const FILES = [
   'nativeMesh', 'virtualObserver', 'sc2Tunnel', 'sc2proto', 'guestInputUnlock',
-  'milestone1', 'mapFiles', 'matchTraffic', 'ownLobby', 'globalRelay',
+  'milestone1', 'mapFiles', 'matchTraffic', 'ownLobby', 'globalRelay', 'resumeLobby',
 ];
 
 /** First port of the calling file's block: `portBlock(__filename)`. */

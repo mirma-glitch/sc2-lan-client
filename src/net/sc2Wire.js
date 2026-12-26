@@ -523,6 +523,9 @@ class FrameSplitter {
   /** Bytes held back as an incomplete frame. */
   get pending() { return this._held.length; }
 
+  /** Those bytes. Valid until the next push(). */
+  get unread() { return this._held; }
+
   /**
    * Returns the frames completed by `chunk`, as copies. On bytes that cannot be framed it throws,
    * now and on every later call; `error.frames` has the good frames that came before them.

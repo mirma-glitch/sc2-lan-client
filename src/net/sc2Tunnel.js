@@ -7,6 +7,7 @@ const dgram = require('dgram');
 const { discoverStunEndpoint } = require('./stun');
 const { connectTurn } = require('./turnClient');
 const { isPublicIpv4 } = require('./portMapper');
+const { parseOffer, withOfferPort } = require('./sc2Wire');
 
 const MAGIC_HELLO = Buffer.from('SC2H'); // 4B: Bidirectional UDP hole-punch hello
 const MAGIC_ACK = Buffer.from('SC2A');   // 4B: Bidirectional UDP hole-punch ACK
@@ -116,6 +117,8 @@ class SC2Tunnel {
     onRemoteUdp = () => {}, // every UDP packet from the remote SC2
     onTcpData = () => {}, // (connId, chunk, inbound) for every piece of TCP data
     extraTcp = null, // more TCP links, one or a list: { bind } listens here, { target } is where the peer's end leads
+    barrier = null, // TurnBarrier on the players' own link; may hold back what our SC2 sends
+    rewriteOffer = false, // both players on one PC: our SC2 has to connect to this tunnel, not to Host itself
     onStream = null, // stream only: no SC2 on either side, just sendStream() to the peer's onStream(bytes)
     token = null, // Buffer that ends every UDP packet; packets without it are ignored. Both peers need the same
     mapPort = null, // (port) => Promise<{ ip, port, release }|null>: opens a UDP port on this PC's router
@@ -144,6 +147,8 @@ class SC2Tunnel {
     this.onRemoteUdp = onRemoteUdp;
     this.onTcpData = onTcpData;
     this.extraTcp = [extraTcp || []].flat().slice(0, EXTRA_CONNS.length);
+    this.barrier = barrier;
+    this.rewriteOffer = rewriteOffer;
     this.onStream = onStream;
     this.token = token;
     this.lastHeardAt = 0;
@@ -298,13 +303,38 @@ class SC2Tunnel {
     sock.on('data', (chunk) => {
       if (this.closed) return;
       this.onTcpData(connId, chunk, false);
-      this._sendTcpChunk(connId, chunk);
+      if (!this._watched(connId)) this._sendTcpChunk(connId, chunk);
+      else for (const part of this.barrier.outgoing(connId, chunk)) this._sendTcpChunk(connId, part);
     });
     const onEnd = () => {
+      this.barrier?.close(connId);
       if (this.tcpSockets.delete(connId)) this._sendTcpClose(connId);
     };
     sock.on('close', onEnd);
     sock.on('error', onEnd);
+  }
+
+  _watched(connId) {
+    return Boolean(this.barrier) && !EXTRA_CONNS.includes(connId[0]);
+  }
+
+  /** Sends what the barrier has held back, and holds nothing back from now on. */
+  releaseBarrier() {
+    for (const [connId, bytes] of this.barrier.release()) this._sendTcpChunk(connId, bytes);
+  }
+
+  /** For a new pair of SC2s: what the last pair sent, or held back, is over. */
+  resetBarrier() {
+    this.barrier.reset();
+  }
+
+  /** A UDP packet of the other SC2, for ours. */
+  _deliverUdp(msg) {
+    this.onRemoteUdp(msg);
+    const out = this.rewriteOffer && parseOffer(msg) ? withOfferPort(msg, this.bindTcpPort) : msg;
+    try {
+      this.localUdp.send(out, 0, out.length, this.targetUdpPort, '127.0.0.1');
+    } catch { /* ignore */ }
   }
 
   _sendTcpClose(connId) {
@@ -657,11 +687,8 @@ class SC2Tunnel {
       fresh.sort((a, b) => a.seq - b.seq);
     }
     for (const item of fresh) {
-      this.onRemoteUdp(item.payload);
       this.totalUdpReceived++;
-      try {
-        this.localUdp.send(item.payload, 0, item.payload.length, this.targetUdpPort, '127.0.0.1');
-      } catch { /* ignore */ }
+      this._deliverUdp(item.payload);
     }
 
     // Prune seenSeq ring window
@@ -1150,6 +1177,7 @@ class SC2Tunnel {
     const sock = this.tcpSockets.get(connId);
     if (sock && !sock.destroyed) {
       this.onTcpData(connId, dataBuf, true);
+      if (this._watched(connId)) this.barrier.incoming(connId, dataBuf);
       sock.write(dataBuf);
     }
   }
@@ -1216,11 +1244,7 @@ class SC2Tunnel {
     }
 
     if (msg.type === 'tunnel_udp' && msg.data && this.localUdp) {
-      const buf = Buffer.from(msg.data, 'base64');
-      this.onRemoteUdp(buf);
-      try {
-        this.localUdp.send(buf, 0, buf.length, this.targetUdpPort, '127.0.0.1');
-      } catch { /* ignore */ }
+      this._deliverUdp(Buffer.from(msg.data, 'base64'));
       return;
     }
 

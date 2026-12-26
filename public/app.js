@@ -620,6 +620,8 @@ function renderRoom() {
     }
   }
 
+  renderResume(lobby, isHost);
+
   const bothBlockedEl = document.getElementById('room-sac-both-banner');
   if (bothBlockedEl) {
     bothBlockedEl.classList.toggle('hidden', !lobby.bothUnlockBlocked);
@@ -886,6 +888,40 @@ function renderRoom() {
     )
     .join('');
   chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+function formatGameTime(loops) {
+  const s = Math.round(loops / 22.4);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/** The replay the next match resumes: the host's controls, and what everyone sees. */
+function renderResume(lobby, isHost) {
+  const { resume } = lobby;
+  document.getElementById('room-resume-controls').classList.toggle('hidden', !isHost);
+  document.getElementById('btn-resume-clear').classList.toggle('hidden', !resume);
+  if (isHost) {
+    const replaySel = document.getElementById('room-resume-replay');
+    const timeEl = document.getElementById('room-resume-time');
+    const countdownSel = document.getElementById('room-resume-countdown');
+    const chosen = replaySel.value || resume?.fileName || '';
+    const options = '<option value="">None</option>' + (state.env?.replays || [])
+      .map((r) => `<option value="${escapeHtml(r.name)}">${escapeHtml(r.name.replace(/\.SC2Replay$/i, ''))}</option>`)
+      .join('');
+    if (replaySel.dataset.options !== options) { // keeps an open list open
+      replaySel.innerHTML = options;
+      replaySel.dataset.options = options;
+      replaySel.value = chosen;
+      if (resume && !timeEl.value) timeEl.value = formatGameTime(resume.loop);
+      countdownSel.value = String(resume?.countdownSeconds ?? state.config?.resumeCountdownSeconds ?? 3);
+    }
+  }
+  document.getElementById('room-resume-banner').classList.toggle('hidden', !resume);
+  if (!resume) return;
+  const [one, two] = resume.players;
+  document.getElementById('room-resume-text').textContent = `Resuming ${resume.fileName} at ${formatGameTime(resume.loop)} of ${formatGameTime(resume.loops)}. `
+    + `Player 1 takes over ${one.name} (${one.race}), Player 2 takes over ${two.name} (${two.race}).`
+    + (resume.countdownSeconds ? ` ${resume.countdownSeconds} s countdown.` : '');
 }
 
 function renderMaps() {
@@ -1198,6 +1234,27 @@ document.getElementById('room-map-select').addEventListener('change', async (e) 
   } catch (err) {
     toast(err.message, 'error');
   }
+});
+
+document.getElementById('btn-resume-set').addEventListener('click', async () => {
+  try {
+    const replayName = document.getElementById('room-resume-replay').value;
+    const time = /^(\d{1,3}):([0-5]\d)$/.exec(document.getElementById('room-resume-time').value.trim());
+    if (!replayName) throw new Error('Choose a replay first.');
+    if (!time) throw new Error('Enter the moment as minutes:seconds, for example 6:30.');
+    await api('/api/lobby/action', {
+      action: 'set_resume',
+      replayName,
+      seconds: Number(time[1]) * 60 + Number(time[2]),
+      countdownSeconds: Number(document.getElementById('room-resume-countdown').value),
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-resume-clear').addEventListener('click', () => {
+  api('/api/lobby/action', { action: 'set_resume', replayName: '' }).catch((e) => toast(e.message, 'error'));
 });
 
 document.getElementById('room-interface-select')?.addEventListener('change', async (e) => {
