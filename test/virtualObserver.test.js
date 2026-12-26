@@ -10,6 +10,9 @@ const { LocalPlayerRelay } = require('../src/net/nativeMesh');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { buildPortConfig } = require('../src/sc2/launcher');
 const fixtures = require('./fixtures/wire/frames.json');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 const { OP, LEAVE_REASON } = wire;
 const F = Object.fromEntries(Object.entries(fixtures.frames).map(([k, hex]) => [k, Buffer.from(hex, 'hex')]));
@@ -288,6 +291,12 @@ test('load progress goes to both links, each value once, with one counter per li
       [[0, '058200000006'], [1, '05820000000f']]);
   }
   assert.deepEqual(m.guest.of(OP.LOAD_ACK).map((f) => [wire.seqOf(f), wire.ackOf(f)]), [[1, 1], [2, 2], [2, 2]]);
+  // A resumed match also sends texts here: answered, never repeated, and the link goes on.
+  const text = Buffer.from('Humanstart takeover');
+  m.guest.raw(Buffer.concat([wire.buildLoad({ seq: 2, ack: 0, sender: m.guest.sender, value: Buffer.from('058200000000', 'hex') }).subarray(0, 11), Buffer.from([text.length + 3, 0, 4, 3]), text]));
+  load(m.guest, 3, '058200000010');
+  await until(() => m.host.of(OP.LOAD).length === 3 && m.guest.of(OP.LOAD_ACK).length === 5, 'the text and the next load');
+  assert.equal(wire.parseLoad(m.host.of(OP.LOAD)[2]).value.toString('hex'), '058200000010');
 });
 
 // --- Playing ---
@@ -632,7 +641,7 @@ test('LobbyWatcher: needs the offer and the Guest\'s join request, in any order 
 });
 
 test('one PC: the relay passes both ways, shows Host\'s offer and the Guest\'s TCP, and names its own port', async (t) => {
-  const cfg = buildPortConfig(6560, 2);
+  const cfg = buildPortConfig(PORT + 560, 2);
   const seen = { udp: [], tcp: [] };
   const relay = new LocalPlayerRelay(cfg, { onHostUdp: (m) => seen.udp.push(m), onGuestTcp: (id, d) => seen.tcp.push([id, d.toString()]) });
   await relay.start();
@@ -687,7 +696,7 @@ async function tunnels(t, base, { relayMode, hostExtra, guestExtra, hooks = {} }
 }
 
 test('tunnel: the extra TCP link reaches the observer, beside the players\' own link', async (t) => {
-  for (const [relayMode, base] of [[false, 6600], [true, 6700]]) {
+  for (const [relayMode, base] of [[false, PORT + 600], [true, PORT + 700]]) {
     const seen = [];
     const vo = (cfg) => cfg.clientPorts[0].basePort + 2;
     const { pair, cfgs } = await tunnels(t, base, {
@@ -727,16 +736,16 @@ test('tunnel: the extra TCP link reaches the observer, beside the players\' own 
 });
 
 test('tunnel: an unexpected extra link is closed, and a busy extra port leaves the players connected', async (t) => {
-  const { cfgs } = await tunnels(t, 6800, { relayMode: false, guestExtra: (c) => ({ bind: c.clientPorts[0].basePort + 2 }) });
+  const { cfgs } = await tunnels(t, PORT + 800, { relayMode: false, guestExtra: (c) => ({ bind: c.clientPorts[0].basePort + 2 }) });
   const s = net.connect(cfgs[1].clientPorts[0].basePort + 2, '127.0.0.1');
   s.on('error', () => {});
   await new Promise((r) => { s.on('close', r); });
 
   const warn = t.mock.method(console, 'warn', () => {});
   const busy = net.createServer();
-  await new Promise((r) => { busy.listen(6890, '127.0.0.1', r); });
+  await new Promise((r) => { busy.listen(PORT + 890, '127.0.0.1', r); });
   t.after(() => busy.close());
-  const { pair } = await tunnels(t, 6860, { relayMode: false, guestExtra: () => ({ bind: 6890 }) });
+  const { pair } = await tunnels(t, PORT + 860, { relayMode: false, guestExtra: () => ({ bind: PORT + 890 }) });
   assert.equal(pair[1].failed, false);
   assert.equal(pair[1].tcpServer.listening, true);
   assert.equal(warn.mock.callCount(), 1);
@@ -807,7 +816,7 @@ test('lead: a flood of moves, or none, does not change when turns are answered',
 
 test('tunnel: two extra links, one per observer', async (t) => {
   const port = (c, i) => c.clientPorts[0].basePort + 2 + 2 * i;
-  const { cfgs } = await tunnels(t, 6900, {
+  const { cfgs } = await tunnels(t, PORT + 900, {
     relayMode: false, hostExtra: (c) => [{ target: port(c, 0) }, { target: port(c, 1) }], guestExtra: (c) => [{ bind: port(c, 0) }, { bind: port(c, 1) }],
   });
   for (const i of [0, 1]) {

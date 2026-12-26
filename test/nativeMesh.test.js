@@ -15,6 +15,9 @@ const { StreamReader, streamBytes } = require('../src/net/observerStream');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { SC2MatchRunner, buildPortConfig } = require('../src/sc2/launcher');
 const { LocalAppDaemon } = require('../src/server');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 const rtt = (medianMs, p90Ms = medianMs) => ({ medianMs, p90Ms });
 const tick = (ms = 5) => new Promise((r) => { setTimeout(r, ms); });
@@ -116,7 +119,7 @@ test('the helper starters pass the turn length and check the final status', asyn
 // --- Network ---
 
 test('port sets: the observer has its own, and the players\' SC2s do not get it', () => {
-  const cfg = buildPortConfig(6100, 2);
+  const cfg = buildPortConfig(PORT + 100, 2);
   const sets = meshPortSets(cfg);
   const all = Object.values(sets).flatMap((s) => [s.gamePort, s.basePort]);
   assert.equal(new Set(all).size, 6);
@@ -135,10 +138,10 @@ function udp(port) {
 
 test('player tunnel: TCP and UDP survive 5% loss; a failed bind gives no RTT', async (t) => {
   // Two PCs on one: each has its own copy of the ports, the tunnels only meet over "WAN" UDP.
-  const pcs = { host: { cfg: buildPortConfig(6320, 2) }, guest: { cfg: buildPortConfig(6340, 2) } };
+  const pcs = { host: { cfg: buildPortConfig(PORT + 320, 2) }, guest: { cfg: buildPortConfig(PORT + 340, 2) } };
   let seed = 1;
   const random = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; };
-  for (const [mine, other, wanUdpPort] of [['host', 'guest', 6370], ['guest', 'host', 6371]]) {
+  for (const [mine, other, wanUdpPort] of [['host', 'guest', PORT + 370], ['guest', 'host', PORT + 371]]) {
     const tun = new SC2Tunnel({
       role: mine, portConfig: pcs[mine].cfg, wanUdpPort, relayMode: true, lanCandidates: true,
       // "LAN" is loopback here, so that no firewall is involved.
@@ -176,7 +179,7 @@ test('player tunnel: TCP and UDP survive 5% loss; a failed bind gives no RTT', a
   assert.equal(b.got[0].port, at.host.guest.gamePort, 'looks like it came from the other SC2');
   assert.ok((await pcs.guest.tunnel.measureRtt()).length >= 6);
 
-  const taken = new SC2Tunnel({ role: 'host', portConfig: pcs.host.cfg, wanUdpPort: 6372, relayMode: true, sendControl: () => {} });
+  const taken = new SC2Tunnel({ role: 'host', portConfig: pcs.host.cfg, wanUdpPort: PORT + 372, relayMode: true, sendControl: () => {} });
   await assert.rejects(taken.start());
   assert.equal((await taken.measureRtt())?.length || 0, 0);
   taken.stop();
@@ -244,10 +247,10 @@ const readyAgain = async ({ host, p }) => {
 };
 
 test('LobbyHost: a launch with a spectator has a Virtual Observer, and the match end releases it', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7890, base: 6400 });
+  const l = await lobby(t, { lobbyPort: PORT + 890, base: PORT + 400 });
   const { host, p, o } = l;
-  const voPort = 6400 + 6;
-  const relayTcp = 6400 + 13;
+  const voPort = PORT + 400 + 6;
+  const relayTcp = PORT + 400 + 13;
   const payload = await admit(l);
   const first = host.virtual.observer;
   assert.equal(payload.native.role, 'host');
@@ -298,7 +301,7 @@ test('LobbyHost: a launch with a spectator has a Virtual Observer, and the match
 });
 
 test('LobbyHost: a new launch, an abort and closing the lobby release the observer at once', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7891, base: 6420 });
+  const l = await lobby(t, { lobbyPort: PORT + 891, base: PORT + 420 });
   const { host, p } = l;
   await admit(l);
   let { observer } = host.virtual;
@@ -340,7 +343,7 @@ test('LobbyHost: a new launch, an abort and closing the lobby release the observ
 });
 
 test('LobbyHost: viewers join at the start or later, end alone, and get the whole match', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7893, base: 6480 });
+  const l = await lobby(t, { lobbyPort: PORT + 893, base: PORT + 480 });
   const { host, p, o } = l;
   assert.equal(host.getState().spectators[0].view.mode, 'live', 'shown before the launch');
   const listen = (who) => {
@@ -367,7 +370,7 @@ test('LobbyHost: viewers join at the start or later, end alone, and get the whol
   observer.emit('started');
 
   // One comes during the match, without the map at first.
-  const late = listen(await wsFor(7893, { name: 'Late', preferRole: 'caster', hasMap: false }));
+  const late = listen(await wsFor(PORT + 893, { name: 'Late', preferRole: 'caster', hasMap: false }));
   t.after(() => late.ws.close());
   await until(() => host.spectators.length === 2, 'late');
   assert.deepEqual(host.spectators[1].view, { mode: 'checking', reason: 'getting the map' });
@@ -405,7 +408,7 @@ test('LobbyHost: viewers join at the start or later, end alone, and get the whol
 });
 
 test('LobbyHost: a spectator from the relay gets a direct path or UNAVAILABLE, never match data by relay', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7894, base: 6500 });
+  const l = await lobby(t, { lobbyPort: PORT + 894, base: PORT + 500 });
   const { host } = l;
   const [spec] = host.spectators;
   const peer = host.peers.get(spec.peerId);
@@ -442,7 +445,7 @@ test('LobbyHost: a spectator from the relay gets a direct path or UNAVAILABLE, n
 });
 
 test('LobbyHost: a path that fails during the launch gives UNAVAILABLE, told once', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7889, base: 6620 });
+  const l = await lobby(t, { lobbyPort: PORT + 889, base: PORT + 620 });
   const { host, p } = l;
   const [spec] = host.spectators;
   const sent = [];
@@ -459,7 +462,7 @@ test('LobbyHost: a path that fails during the launch gives UNAVAILABLE, told onc
 });
 
 test('LobbyHost: without a second player a spectator waits, unless they could not watch anyway', async (t) => {
-  const { host, p } = await lobby(t, { lobbyPort: 7888, base: 6640 });
+  const { host, p } = await lobby(t, { lobbyPort: PORT + 888, base: PORT + 640 });
   p.ws.close();
   await until(() => host.slots[1].type === 'open', 'player gone');
   const shown = () => host.getState().spectators[0].view;
@@ -470,9 +473,9 @@ test('LobbyHost: without a second player a spectator waits, unless they could no
 });
 
 test('LobbyHost: a taken observer port means no observer, not a failed launch', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7892, base: 6440 });
+  const l = await lobby(t, { lobbyPort: PORT + 892, base: PORT + 440 });
   const busy = net.createServer();
-  await new Promise((r) => { busy.listen(6446, '127.0.0.1', r); });
+  await new Promise((r) => { busy.listen(PORT + 446, '127.0.0.1', r); });
   t.after(() => busy.close());
   const { host, p } = l;
   const payload = host.prepareLaunch();
@@ -492,7 +495,7 @@ test('LobbyHost: who prevents the Virtual Observer, and why', async (t) => {
     [{ observer: { viewerStream: undefined } }, /older app version/],
     [{ observer: { guestHelperStatus: { helperState: 'blocked_sac' } } }, /helper is not available on their PC/],
   ]) {
-    const { host, p, o } = await lobby(t, { lobbyPort: 7900 + n, base: 6460 + 20 * n, ...opts });
+    const { host, p, o } = await lobby(t, { lobbyPort: PORT + 900 + n, base: PORT + 460 + 20 * n, ...opts });
     n += 1;
     const payload = host.prepareLaunch();
     assert.equal(host.virtual, null);
@@ -504,7 +507,7 @@ test('LobbyHost: who prevents the Virtual Observer, and why', async (t) => {
     assert.equal(o.last('launch_prepare') || o.last('observer_launch'), undefined);
     assert.equal(p.last('launch_prepare').native, undefined);
   }
-  const { host } = await lobby(t, { lobbyPort: 7910, base: 6520 });
+  const { host } = await lobby(t, { lobbyPort: PORT + 910, base: PORT + 520 });
   host.spectators.push({ ...host.spectators[0], peerId: 'second' });
   host.peers.set('second', host.peers.get(host.spectators[0].peerId));
   assert.deepEqual([host._checkLiveViewing().needed, host._checkLiveViewing().reasons.size], [true, 0], 'any number of viewers');
@@ -514,8 +517,8 @@ test('LobbyHost: who prevents the Virtual Observer, and why', async (t) => {
 });
 
 test('LobbyHost: players on two PCs, with either one as Match Host', async (t) => {
-  for (const [swap, base] of [[false, 6540], [true, 6580]]) {
-    const { host, p } = await lobby(t, { lobbyPort: 7911 + Number(swap), base });
+  for (const [swap, base] of [[false, PORT + 540], [true, PORT + 580]]) {
+    const { host, p } = await lobby(t, { lobbyPort: PORT + 911 + Number(swap), base });
     const peer = host.peers.get(host.slots[1].peerId);
     const { ws } = peer;
     peer.ws = { remoteAddress: '192.168.0.9', send: (m) => ws.send(m) };
@@ -554,7 +557,7 @@ test('LobbyHost: players on two PCs, with either one as Match Host', async (t) =
 });
 
 test('app as spectator: opens the live view, keeps it when the lobby closes, and closes it on leaving', async (t) => {
-  const l = await lobby(t, { lobbyPort: 7895, base: 6600, lanOnly: true });
+  const l = await lobby(t, { lobbyPort: PORT + 895, base: PORT + 600, lanOnly: true });
   const { host } = l;
   const daemon = new LocalAppDaemon();
   const runners = [];
@@ -576,7 +579,7 @@ test('app as spectator: opens the live view, keeps it when the lobby closes, and
     await until(() => daemon.liveViewer.session?.runner.options, 'SC2 started');
     await until(() => daemon.liveViewer.session.feed._relayed.length, 'stream arrives');
   };
-  await join(7895);
+  await join(PORT + 895);
   await start(l);
   assert.equal(daemon.matchRunner, runners[0]);
   assert.deepEqual([runners[0].options.native.role, runners[0].options.turnMs], ['observer', 62]);
@@ -588,8 +591,8 @@ test('app as spectator: opens the live view, keeps it when the lobby closes, and
   await until(() => host.spectators.length === 1 && host._viewers.size === 1, 'gone at the host');
   assert.equal(host.virtual.observer.stopped, false, 'the match does not notice');
 
-  const second = await lobby(t, { lobbyPort: 7896, base: 6620, lanOnly: true });
-  await join(7896);
+  const second = await lobby(t, { lobbyPort: PORT + 896, base: PORT + 620, lanOnly: true });
+  await join(PORT + 896);
   await start(second);
   second.host.close();
   await until(() => daemon.role === null, 'lobby closed');
@@ -645,15 +648,15 @@ test('SC2MatchRunner: a native Observer is never sent an API request to stop', a
 
 test('LobbyHost: with a Caster there is a Lead Observer; losing the Caster disturbs nobody, coming back resumes', async (t) => {
   const { encodeCameraMessage } = require('../src/net/observerStream');
-  const l = await lobby(t, { lobbyPort: 7920, base: 6620, observer: { name: 'Cast', preferRole: 'caster' } });
+  const l = await lobby(t, { lobbyPort: PORT + 920, base: PORT + 620, observer: { name: 'Cast', preferRole: 'caster' } });
   const { host, p, o } = l;
-  const fan = await wsFor(7920, { name: 'Fan', preferRole: 'observer' });
+  const fan = await wsFor(PORT + 920, { name: 'Fan', preferRole: 'observer' });
   t.after(() => fan.ws.close());
   await until(() => host.spectators.length === 2, 'fan');
   const payload = await admit(l);
   const { observer, lead } = host.virtual;
-  assert.deepEqual([lead.name, lead.ready, lead.listenPort, lead.hostPort], ['LeadObs', null, 6626, 6622]);
-  assert.deepEqual([observer.name, observer.ready.toString('hex'), observer.listenPort], ['Observer', '00230100', 6628]);
+  assert.deepEqual([lead.name, lead.ready, lead.listenPort, lead.hostPort], ['LeadObs', null, PORT + 626, PORT + 622]);
+  assert.deepEqual([observer.name, observer.ready.toString('hex'), observer.listenPort], ['Observer', '00230100', PORT + 628]);
 
   // LeadObs joins first; the other one once LeadObs is in.
   const joins = [];
@@ -704,7 +707,7 @@ test('LobbyHost: with a Caster there is a Lead Observer; losing the Caster distu
   assert.match(host.chat.at(-1).text + host.chat.at(-2).text, /Nobody steers/);
 
   // Another Caster, or the same one again.
-  const again = await wsFor(7920, { name: 'Cast', preferRole: 'caster' });
+  const again = await wsFor(PORT + 920, { name: 'Cast', preferRole: 'caster' });
   t.after(() => again.ws.close());
   await until(() => again.last('observer_steer')?.on, 'steers again');
   move(again, 4);
@@ -725,21 +728,21 @@ test('LobbyHost: with a Caster there is a Lead Observer; losing the Caster distu
   host.resetToWaiting('Match finished');
   assert.deepEqual([lead.stopped, observer.stopped], [false, false], 'the other SC2 may still need both');
   observer.emit('closed');
-  assert.deepEqual([lead.stopped, observer.stopped, await canListen(6626), await canListen(6628)], [true, true, true, true]);
+  assert.deepEqual([lead.stopped, observer.stopped, await canListen(PORT + 626), await canListen(PORT + 628)], [true, true, true, true]);
   assert.equal(p.last('launch_abort'), undefined);
 });
 
 test('LobbyHost: without support, or after a failure, the match goes on without a Lead Observer', async (t) => {
   for (const [i, who] of [[0, 'player'], [1, 'observer']]) {
-    const l = await lobby(t, { lobbyPort: 7921 + i, base: 6640 + 20 * i, observer: { preferRole: 'caster' }, ...{ [who]: { ...(who === 'observer' ? { preferRole: 'caster' } : {}), leadObserver: undefined } } });
+    const l = await lobby(t, { lobbyPort: PORT + 921 + i, base: PORT + 640 + 20 * i, observer: { preferRole: 'caster' }, ...{ [who]: { ...(who === 'observer' ? { preferRole: 'caster' } : {}), leadObserver: undefined } } });
     await admit(l);
     assert.equal(l.host.virtual.lead, null);
-    assert.equal(l.host.virtual.observer.listenPort, 6640 + 20 * i + 6);
+    assert.equal(l.host.virtual.observer.listenPort, PORT + 640 + 20 * i + 6);
     await until(() => l.o.last('observer_launch'), 'the live view itself works');
     assert.equal(l.o.last('observer_launch').lead, false);
     assert.ok(l.host.chat.some((c) => /camera cannot be shared.*older app version/.test(c.text)));
   }
-  const l = await lobby(t, { lobbyPort: 7923, base: 6690, observer: { preferRole: 'caster' } });
+  const l = await lobby(t, { lobbyPort: PORT + 923, base: PORT + 690, observer: { preferRole: 'caster' } });
   const { host } = l;
   await admit(l);
   const aborted = new Promise((r) => { host.once('turn_abort', r); });
@@ -755,7 +758,7 @@ test('LobbyHost: without support, or after a failure, the match goes on without 
 
 test('LobbyHost: a relayed Caster\'s camera is taken from the direct path only', async (t) => {
   const { encodeCameraMessage } = require('../src/net/observerStream');
-  const l = await lobby(t, { lobbyPort: 7924, base: 6710, observer: { preferRole: 'caster' } });
+  const l = await lobby(t, { lobbyPort: PORT + 924, base: PORT + 710, observer: { preferRole: 'caster' } });
   const { host } = l;
   const [spec] = host.spectators;
   const peer = host.peers.get(spec.peerId);

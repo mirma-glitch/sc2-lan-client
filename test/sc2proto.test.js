@@ -23,6 +23,9 @@ const { DirectoryClient } = require('../src/net/directoryClient');
 const { SC2Tunnel, encodeBinaryTcpFrame, decodeBinaryTcpFrame } = require('../src/net/sc2Tunnel');
 const net = require('node:net');
 const dgram = require('node:dgram');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 test('protobuf varint round-trip', () => {
   for (const num of [0, 1, 127, 128, 300, 5677, 98745, 2147483647]) {
@@ -137,6 +140,7 @@ test('LobbyHost supports guest WebSocket join, chat, race change, map download, 
     },
     sc2Version: 'Base98745',
     maxPlayers: 2,
+    lobbyPort: PORT,
   });
 
   const port = await host.start();
@@ -227,14 +231,14 @@ test('Global Directory Server + DirectoryClient auto-discovers hosted games with
 test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest', async () => {
   // Use distinct port blocks to simulate two separate PCs' localhosts in one test
   const hostPortConfig = {
-    sharedPort: 16100,
-    serverPorts: { gamePort: 16101, basePort: 16102 }, // Host SC2 listens here
-    clientPorts: [{ gamePort: 16103, basePort: 16104 }], // Host tunnel binds here
+    sharedPort: PORT + 100,
+    serverPorts: { gamePort: PORT + 101, basePort: PORT + 102 }, // Host SC2 listens here
+    clientPorts: [{ gamePort: PORT + 103, basePort: PORT + 104 }], // Host tunnel binds here
   };
   const guestPortConfig = {
-    sharedPort: 16200,
-    serverPorts: { gamePort: 16201, basePort: 16202 }, // Guest tunnel binds here
-    clientPorts: [{ gamePort: 16203, basePort: 16204 }], // Guest SC2 listens here
+    sharedPort: PORT + 200,
+    serverPorts: { gamePort: PORT + 201, basePort: PORT + 202 }, // Guest tunnel binds here
+    clientPorts: [{ gamePort: PORT + 203, basePort: PORT + 204 }], // Guest SC2 listens here
   };
 
   let hostTunnel, guestTunnel;
@@ -243,7 +247,7 @@ test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest'
   hostTunnel = new SC2Tunnel({
     role: 'host',
     portConfig: hostPortConfig,
-    wanUdpPort: 16305,
+    wanUdpPort: PORT + 305,
     sendControl: (m) => {
       if (m.type === 'tunnel_udp') wsUdpFallbackCount++;
       setImmediate(() => guestTunnel.handleMessage(m));
@@ -258,7 +262,7 @@ test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest'
     role: 'guest',
     portConfig: guestPortConfig,
     remoteHostIp: '127.0.0.1',
-    wanUdpPort: 16305,
+    wanUdpPort: PORT + 305,
     sendControl: (m) => {
       if (m.type === 'tunnel_udp') wsUdpFallbackCount++;
       setImmediate(() => hostTunnel.handleMessage(m));
@@ -270,18 +274,18 @@ test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest'
     },
   });
 
-  // Mock Host SC2 TCP server on 16102 and UDP socket on 16101
+  // Mock Host SC2 TCP server on PORT + 102 and UDP socket on PORT + 101
   const mockHostTcp = net.createServer((s) => s.on('data', (d) => s.write(Buffer.concat([Buffer.from('ECHO:'), d]))));
-  await new Promise((r) => mockHostTcp.listen(16102, '127.0.0.1', r));
+  await new Promise((r) => mockHostTcp.listen(PORT + 102, '127.0.0.1', r));
 
   const mockHostUdp = dgram.createSocket('udp4');
-  await new Promise((r) => mockHostUdp.bind(16101, '127.0.0.1', r));
+  await new Promise((r) => mockHostUdp.bind(PORT + 101, '127.0.0.1', r));
   mockHostUdp.on('message', (msg, rinfo) => {
     mockHostUdp.send(Buffer.concat([Buffer.from('UDP:'), msg]), rinfo.port, '127.0.0.1');
   });
 
   const mockGuestUdp = dgram.createSocket('udp4');
-  await new Promise((r) => mockGuestUdp.bind(16203, '127.0.0.1', r));
+  await new Promise((r) => mockGuestUdp.bind(PORT + 203, '127.0.0.1', r));
 
   try {
     await hostTunnel.start();
@@ -291,9 +295,9 @@ test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest'
     assert.equal(hostTunnel.directUdpReady, true, 'Host direct UDP should be punched');
     assert.equal(guestTunnel.directUdpReady, true, 'Guest direct UDP should be punched');
 
-    // 1. Test TCP: Guest SC2 connects to Guest Tunnel (16202) -> reaches Host SC2 (16102) -> echoes back
+    // 1. Test TCP: Guest SC2 connects to Guest Tunnel (PORT + 202) -> reaches Host SC2 (PORT + 102) -> echoes back
     const tcpReply = await new Promise((resolve, reject) => {
-      const sock = net.createConnection({ host: '127.0.0.1', port: 16202 });
+      const sock = net.createConnection({ host: '127.0.0.1', port: PORT + 202 });
       sock.on('connect', () => sock.write('HELLO_SC2'));
       sock.on('data', (d) => {
         sock.destroy();
@@ -303,14 +307,14 @@ test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest'
     });
     assert.equal(tcpReply, 'ECHO:HELLO_SC2');
 
-    // 2. Test UDP: Guest SC2 (16203) sends to Guest Tunnel (16201) -> reaches Host SC2 (16101) -> replies back to Guest SC2 (16203)
+    // 2. Test UDP: Guest SC2 (PORT + 203) sends to Guest Tunnel (PORT + 201) -> reaches Host SC2 (PORT + 101) -> replies back to Guest SC2 (PORT + 203)
     const udpReply = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('UDP tunnel timed out')), 3000);
       mockGuestUdp.once('message', (msg) => {
         clearTimeout(timer);
         resolve(msg.toString('utf8'));
       });
-      mockGuestUdp.send(Buffer.from('PING_LOCKSTEP'), 16201, '127.0.0.1');
+      mockGuestUdp.send(Buffer.from('PING_LOCKSTEP'), PORT + 201, '127.0.0.1');
     });
     assert.equal(udpReply, 'UDP:PING_LOCKSTEP');
     assert.equal(wsUdpFallbackCount, 0, 'UDP packets must travel via direct raw UDP, not TCP WebSocket fallback');
@@ -333,9 +337,9 @@ test('SC2Tunnel bridges both TCP and UDP packets cleanly between Host and Guest'
       return origWanSend(buf, off, len, port, ip);
     };
 
-    mockGuestUdp.send(Buffer.from('FRAME_A_DROPPED'), 16201, '127.0.0.1');
+    mockGuestUdp.send(Buffer.from('FRAME_A_DROPPED'), PORT + 201, '127.0.0.1');
     await new Promise((r) => setTimeout(r, 30));
-    mockGuestUdp.send(Buffer.from('FRAME_B_RECOVER'), 16201, '127.0.0.1');
+    mockGuestUdp.send(Buffer.from('FRAME_B_RECOVER'), PORT + 201, '127.0.0.1');
     await new Promise((r) => setTimeout(r, 80));
 
     assert.deepEqual(received, ['FRAME_A_DROPPED', 'FRAME_B_RECOVER']);

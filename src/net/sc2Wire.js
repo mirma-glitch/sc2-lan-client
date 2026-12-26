@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 /**
  * Codec for SC2's own LAN frames over TCP (build Base98745). Pure: no sockets, files or timers.
@@ -21,7 +22,9 @@ const LEAVE_REASON = Object.freeze({ LEFT: 0, DROPPED: 12 });
 const SHORT = 11; // header only
 const TURN_HEADER = 15;
 const HELLO_BYTES = 37;
-const LOAD_BYTES = 17;
+const LOAD_FIXED = 12; // load frame without its body; the last of these bytes is the body's size
+const LOAD_VALUE = 6; // that size byte and the 5 bytes of a progress body
+const LOAD_TEXT_HEAD = 4; // the size byte and 3 more before a text
 const LEAVE_BYTES = 15;
 const JOIN_NAME_AT = 47;
 const JOIN_FIXED = 64; // join frame without its name
@@ -36,7 +39,7 @@ const CAMERA_EVENT = 0x31;
 const FIXED_LENGTH = new Map([
   [OP.HELLO, HELLO_BYTES], [OP.HELLO_REPLY, 31], [OP.SESSION_ACK, SHORT], [OP.TURN_ACK, SHORT],
   [OP.LOAD_ACK, SHORT], [OP.KEEPALIVE, SHORT], [OP.KEEPALIVE_REPLY, SHORT],
-  [OP.LOAD, LOAD_BYTES], [OP.LEAVE, LEAVE_BYTES],
+  [OP.LEAVE, LEAVE_BYTES],
 ]);
 const SHORT_OPS = new Set([OP.SESSION_ACK, OP.TURN_ACK, OP.LOAD_ACK, OP.KEEPALIVE, OP.KEEPALIVE_REPLY]);
 /** Frames that can come straight after a lobby (09) or member-joined (0a) frame. */
@@ -260,36 +263,106 @@ function parseRoster(b) {
   };
 }
 
+/** In a resumed lobby SC2 ignores the player name it was given and calls itself this. */
+const resumedName = (apiPort) => `foo${apiPort}`;
+const isResumedName = (name) => /^foo[1-9][0-9]{0,4}$/.test(name);
+
 /**
  * Copy of the roster turn with the identity of the viewer whose join frame is given. The names must
- * be equal, so that no length changes.
+ * be equal, except in a resumed lobby: there each viewer's own name (resumedName) is put in.
  */
 function rewriteRoster(rosterFrame, joinFrame) {
   const r = parseRoster(rosterFrame);
   const j = parseJoin(joinFrame);
   if (!r || !j) throw new RangeError('need a roster turn and a join frame');
-  if (r.name !== j.name) throw new RangeError('roster and join frame have different names');
-  const b = Buffer.from(rosterFrame);
+  if (r.name !== j.name && !isResumedName(j.name)) throw new RangeError('roster and join frame have different names');
+  const name = Buffer.from(j.name);
+  const b = Buffer.concat([
+    rosterFrame.subarray(0, ROSTER_NAME_AT), name, rosterFrame.subarray(rosterFrame.length - (ROSTER_FIXED - ROSTER_NAME_AT)),
+  ]);
+  b[ROSTER_NAME_AT - 1] = name.length;
   putBits(b, at(18, 6), 32, j.identity1);
   putBits(b, at(22, 6), 32, j.identity2);
   j.afterName.copy(b, b.length - (ROSTER_FIXED - ROSTER_NAME_AT));
   return b;
 }
 
-// --- Load progress (0e) and leaving (12) --------------------------------------------------------
+// --- Lobby seed ---------------------------------------------------------------------------------
+
+/**
+ * The lobby's random seed is part of the lobby frame (09), and every member brings a seed of its
+ * own: the `afterName` bytes of its join frame and roster turn. Each join changes the lobby's seed.
+ */
+const SEED_BYTES = 5;
+const SEED_TAIL = Buffer.from('000000000003', 'hex'); // follows the seed in every captured 09
+
+/** Where the seed starts in a lobby frame, or -1. Its distance from the end varies by a byte. */
+function lobbySeedAt(b) {
+  if (!b.length || opcode(b) !== OP.LOBBY) return -1;
+  for (let i = Math.max(SHORT, b.length - 18); i + SEED_BYTES + SEED_TAIL.length <= b.length; i++) {
+    const tail = i + SEED_BYTES;
+    if (!(b[i] & 1) && (b[tail - 1] & 0xfe) === 2 && b.subarray(tail, tail + SEED_TAIL.length).equals(SEED_TAIL)) return i;
+  }
+  return -1;
+}
+
+/** The seed in a lobby frame, or null. */
+function parseLobbySeed(lobbyFrame) {
+  const i = lobbySeedAt(lobbyFrame);
+  return i < 0 ? null : ((lobbyFrame[i] >> 1) * 2 ** 25 + lobbyFrame.readUIntBE(i + 1, 3) * 2 + (lobbyFrame[i + 4] & 1)) >>> 0;
+}
+
+/** Copy of a lobby frame with another seed. */
+function withLobbySeed(lobbyFrame, seed) {
+  const i = lobbySeedAt(lobbyFrame);
+  if (i < 0) throw new RangeError('no seed in this lobby frame');
+  const b = Buffer.from(lobbyFrame);
+  putField(b, at(i, 1), 7, Math.floor(seed / 2 ** 25), 'seed');
+  putBits(b, at(i + 1, 0), 24, Math.floor(seed / 2));
+  putBits(b, at(i + 4, 0), 1, seed % 2);
+  return b;
+}
+
+/** A member's seed from the 5 bytes after its name (`afterName`). */
+function memberSeed(afterName) {
+  if (afterName.length !== SEED_BYTES) throw new RangeError(`a member's seed is packed in ${SEED_BYTES} bytes`);
+  return bitsAt(afterName, 4, 32);
+}
+
+/** The lobby's seed after a member has joined: SC2 continues a CRC-32 over the member's seed. */
+function nextLobbySeed(joining, lobbySeed) {
+  const b = Buffer.alloc(4);
+  b.writeUInt32LE(joining);
+  return zlib.crc32(b, lobbySeed);
+}
+
+// --- Load channel (0e) and leaving (12) ---------------------------------------------------------
 
 /** `value`: the 6 progress bytes, copied from a player. */
 function buildLoad({ seq, ack, sender, value }) {
-  if (value.length !== 6) throw new RangeError('load value must be 6 bytes');
-  const b = Buffer.alloc(LOAD_BYTES);
+  if (value.length !== LOAD_VALUE || value[0] !== LOAD_VALUE - 1) throw new RangeError('load value must be 6 bytes, the first one 5');
+  const b = Buffer.alloc(SHORT + LOAD_VALUE);
   putHeader(b, OP.LOAD, { seq, ack, sender });
   b.set(value, SHORT);
   return b;
 }
 
+/**
+ * The load channel carries progress and, when a replay is resumed, short texts ("Starting from
+ * frame 6000"). Exactly one of `value` (the 6 progress bytes) and `text` is set. Both kinds must be
+ * acknowledged; only progress is passed on to other members.
+ */
 function parseLoad(b) {
-  if (b.length !== LOAD_BYTES || opcode(b) !== OP.LOAD) return null;
-  return { seq: seqOf(b), ack: ackOf(b), sender: senderOf(b), value: b.subarray(SHORT) };
+  if (b.length < LOAD_FIXED + 1 || opcode(b) !== OP.LOAD || b.length !== LOAD_FIXED + b[SHORT]) return null;
+  const body = b.subarray(SHORT);
+  const progress = body.length === LOAD_VALUE && body[1] !== 0; // a text has 0 there
+  return {
+    seq: seqOf(b),
+    ack: ackOf(b),
+    sender: senderOf(b),
+    value: progress ? body : null,
+    text: progress ? null : body.toString('utf8', LOAD_TEXT_HEAD),
+  };
 }
 
 /**
@@ -422,6 +495,9 @@ function frameLength(b) {
   if (op === OP.JOIN) {
     if (b.length < JOIN_NAME_AT) return 0;
     n = JOIN_FIXED + joinNameLength(b);
+  } else if (op === OP.LOAD) {
+    if (b.length < LOAD_FIXED) return 0;
+    n = LOAD_FIXED + b[SHORT];
   } else if (op === OP.TURN) {
     const h = turnHeader(b);
     if (!h) return 0;
@@ -478,7 +554,8 @@ module.exports = {
   opcode, seqOf, ackOf, senderOf, next, newer, unwrap,
   buildShort,
   turnHeader, parseTurn, buildTurn, eventKind, sharedEnding,
-  buildHello, parseHello, buildJoin, parseJoin, parseRoster, rewriteRoster,
+  buildHello, parseHello, buildJoin, parseJoin, parseRoster, resumedName, rewriteRoster,
+  parseLobbySeed, withLobbySeed, memberSeed, nextLobbySeed,
   buildLoad, parseLoad, buildLeave, parseLeave,
   encodeCamera, decodeCamera, plainCamera, lastCamera,
   frameLength, FrameSplitter,

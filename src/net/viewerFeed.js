@@ -212,7 +212,8 @@ class ViewerFeed extends EventEmitter {
         else if (op === OP.JOIN && member.name === 'host') this._welcome(frame);
         else if (op === OP.TURN) this._viewerFinished(frame);
         else if (op === OP.LOAD) {
-          const { value } = wire.parseLoad(frame);
+          const value = wire.parseLoad(frame)?.value;
+          if (!value) return; // a text about a resumed match: acknowledged, not repeated
           const key = value.toString('hex');
           if (!loads.has(key)) link.sendLoad(value);
           loads.add(key);

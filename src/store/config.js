@@ -18,7 +18,7 @@ const DEFAULT_CONFIG = {
   playerName: os.userInfo().username || 'Commander',
   sc2Root: '',
   sc2Version: '',
-  displayMode: 2, // 0 = Windowed, 1 = Fullscreen, 2 = Windowed Fullscreen
+  displayMode: 2, // 0 = Windowed, 1 = Windowed Fullscreen, 2 = Fullscreen (exclusive)
   windowWidth: 1280,
   windowHeight: 720,
   preferredIp: '',

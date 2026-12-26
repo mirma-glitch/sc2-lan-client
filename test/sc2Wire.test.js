@@ -327,3 +327,76 @@ test('offer: session value and TCP port are read and the port can be replaced', 
   assert.equal(wire.parseOffer(Buffer.alloc(100, 1)), null);
   assert.throws(() => wire.withOfferPort(Buffer.alloc(4), 1), RangeError);
 });
+
+// --- Resumed matches ----------------------------------------------------------------------------
+
+const resumed = require('./fixtures/wire/resumed.json');
+const bytes = (s) => Buffer.from(s, 'hex');
+
+test('load channel: texts of any length are framed, however the bytes are cut', () => {
+  for (const [name, text] of [['startingFromFrame', 'Starting from frame 6000'], ['humanstartTakeover', 'Humanstart takeover']]) {
+    const stream = bytes(resumed.streams[name]);
+    const whole = new wire.FrameSplitter().push(stream);
+    assert.equal(whole.length, 3, name);
+    assert.deepEqual(Buffer.concat(whole), stream, 'nothing lost or left over');
+    const load = wire.parseLoad(whole[1]);
+    assert.deepEqual([load.text, load.value], [text, null]);
+    for (let size = 1; size < 20; size++) {
+      const splitter = new wire.FrameSplitter();
+      const frames = [];
+      for (let i = 0; i < stream.length; i += size) frames.push(...splitter.push(stream.subarray(i, i + size)));
+      assert.deepEqual([frames, splitter.pending], [whole, 0], `${name} in pieces of ${size}`);
+    }
+  }
+});
+
+test('load channel: every body size keeps the stream in step; progress and text are told apart', () => {
+  for (const size of [1, 4, 5, 6, 100, 255]) {
+    const body = Buffer.alloc(size);
+    const frame = Buffer.concat([F.load.subarray(0, 11), Buffer.from([size]), body]);
+    const splitter = new wire.FrameSplitter();
+    assert.deepEqual(splitter.push(Buffer.concat([frame, F.turnEmpty])), [frame, F.turnEmpty], `body of ${size}`);
+    assert.equal(wire.parseLoad(frame).value, null, 'not progress');
+    assert.equal(wire.parseLoad(frame.subarray(0, -1)), null, 'truncated');
+    assert.equal(wire.parseLoad(Buffer.concat([frame, Buffer.alloc(1)])), null, 'too long');
+  }
+  assert.equal(wire.parseLoad(F.load).text, null);
+  assert.equal(wire.parseLoad(F.load).value.length, 6);
+  assert.throws(() => wire.buildLoad({ ...wire.parseLoad(F.load), value: Buffer.alloc(6) }), RangeError);
+});
+
+test('lobby seed: each join continues a CRC-32 over the member\'s own seed', () => {
+  for (const [before, afterName, after] of resumed.seedChains) {
+    assert.equal(wire.nextLobbySeed(wire.memberSeed(bytes(afterName)), before), after);
+  }
+  assert.throws(() => wire.memberSeed(Buffer.alloc(4)), RangeError);
+});
+
+test('lobby seed: a resumed lobby\'s seed for the next member follows from what the Guest got', () => {
+  const [toGuest, guestRoster, toObserver] = ['toGuest', 'guestRoster', 'toObserver'].map((k) => bytes(resumed.lobby[k]));
+  const guest = wire.parseRoster(guestRoster);
+  assert.equal(guest.name, wire.resumedName(guest.name.slice(3)));
+  const next = wire.nextLobbySeed(wire.memberSeed(guest.afterName), wire.parseLobbySeed(toGuest));
+  assert.equal(next, wire.parseLobbySeed(toObserver));
+  assert.deepEqual(wire.withLobbySeed(toObserver, next), toObserver, 'packed as SC2 packs it');
+  for (const seed of [0, 1, 0x80000000, 0xffffffff]) assert.equal(wire.parseLobbySeed(wire.withLobbySeed(toGuest, seed)), seed);
+  assert.equal(wire.parseLobbySeed(F.turnEmpty), null);
+  assert.throws(() => wire.withLobbySeed(F.turnEmpty, 1), RangeError);
+  assert.throws(() => wire.withLobbySeed(toGuest, 2 ** 32), RangeError);
+});
+
+test('roster: in a resumed lobby the viewer\'s own foo<port> name is put in', () => {
+  const name = wire.resumedName(5663);
+  assert.equal(name, 'foo5663');
+  const join = wire.buildJoin({ sender: 0x1234, identity2: 0x5678, port: 5743, name });
+  for (const source of [F.roster, bytes(resumed.lobby.guestRoster), bytes(resumed.roster)]) {
+    const frame = wire.rewriteRoster(source, join);
+    const [was, now, mine] = [wire.parseRoster(source), wire.parseRoster(frame), wire.parseJoin(join)];
+    assert.deepEqual([now.name, now.identity1, now.identity2, now.afterName], [name, mine.identity1, mine.identity2, mine.afterName]);
+    assert.deepEqual([now.seq, now.ack, now.sender, now.hash, now.port], [was.seq, was.ack, was.sender, was.hash, was.port]);
+    assert.deepEqual(new wire.FrameSplitter().push(Buffer.concat([frame, F.turnEmpty])), [frame, F.turnEmpty]);
+  }
+  for (const other of ['foo', 'foo0', 'foo5663x', 'Someone']) {
+    assert.throws(() => wire.rewriteRoster(F.roster, wire.buildJoin({ sender: 1, identity2: 2, port: 3, name: other })), /different names/);
+  }
+});

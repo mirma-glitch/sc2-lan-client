@@ -190,11 +190,16 @@ test('feed: joins at the match start with the viewer\'s own identity, then follo
   feed.push(turn('guest', J + 6));
   await until(() => feed.playing, 'the clock starts');
 
-  const value = Buffer.from('010203040506', 'hex');
+  const value = Buffer.from('058203040506', 'hex');
   for (const who of ['host', 'guest']) sc2.send(who, wire.buildLoad({ seq: 0, ack: 0, sender: sc2.id, value }));
   sc2.send('host', wire.buildShort(OP.KEEPALIVE, { seq: 5, ack: 3, sender: sc2.id }));
   await until(() => sc2.of('host', OP.KEEPALIVE_REPLY).length && sc2.of('guest', OP.LOAD).length, 'answers');
   assert.deepEqual(wire.parseLoad(sc2.of('host', OP.LOAD)[0]).value, value);
+  const text = Buffer.concat([wire.buildLoad({ seq: 1, ack: 0, sender: sc2.id, value }).subarray(0, 11), Buffer.from([5, 0, 1, 3]), Buffer.from('ok')]);
+  const acks = sc2.of('host', OP.LOAD_ACK).length;
+  sc2.send('host', text); // of a resumed match: answered, not sent back
+  await until(() => sc2.of('host', OP.LOAD_ACK).length === acks + 1, 'the text is acknowledged');
+  assert.equal(sc2.of('host', OP.LOAD).length, 1);
   assert.deepEqual(events, []);
 });
 
@@ -249,7 +254,8 @@ test('feed: a player who vanished: their connection closes, and the one still th
 test('feed: an end without a result is reported, before or after joining, and bad data stops it', async (t) => {
   const a = await viewer(t, [...opening(), ...play(J + 1, J + 5), { type: 'end' }]);
   await until(() => a.events.length, 'finished');
-  assert.deepEqual([a.events, a.sc2.mine], [[{ cut: true }], J + 6]);
+  await until(() => a.sc2.mine === J + 6, 'the last turn, still on its way when the feed is finished');
+  assert.deepEqual(a.events, [{ cut: true }]);
 
   const b = new ViewerFeed({ turnMs: 62 });
   t.after(() => b.stop());

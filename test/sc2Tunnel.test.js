@@ -7,6 +7,9 @@ const assert = require('node:assert/strict');
 
 const { SC2Tunnel, RUDP_WINDOW, RUDP_FEC_DEPTH } = require('../src/net/sc2Tunnel');
 const { buildPortConfig, findFreePort } = require('../src/sc2/launcher');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 /**
  * Creates a bidirectional UDP impairment proxy that injects fixed one-way latency
@@ -74,8 +77,8 @@ test('SC2Tunnel SC2T/SC2F/SC2K maintains 16+ Hz pipelined throughput under 250ms
   assert.ok(RUDP_WINDOW >= 32, 'RUDP sliding window must support 32+ frames in flight');
   assert.ok(RUDP_FEC_DEPTH >= 2, 'SC2T FEC depth must be >= 2x');
 
-  const hostBasePort = await findFreePort(6200);
-  const guestBasePort = await findFreePort(6300);
+  const hostBasePort = await findFreePort(PORT + 200);
+  const guestBasePort = await findFreePort(PORT + 300);
   const hostPortConfig = buildPortConfig(hostBasePort, 2);
   const guestPortConfig = buildPortConfig(guestBasePort, 2);
   const wanUdpPort = hostBasePort + 20;

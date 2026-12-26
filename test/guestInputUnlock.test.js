@@ -25,6 +25,9 @@ const {
 } = require('../src/sc2/guestInputUnlock');
 const { PythonRuntimeError } = require('../src/sc2/pythonRuntime');
 const { LobbyHost } = require('../src/net/lobbyHost');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 test('getBuildProfile returns verified Base98745 profile and null for unknown builds', () => {
   const p = getBuildProfile(98745);
@@ -34,6 +37,15 @@ test('getBuildProfile returns verified Base98745 profile and null for unknown bu
     ['0x03B6F0C8', '0x03B6F0D8', '0x03B6F0E8', '0x03B6F0F8', '0x03B6F108']);
   assert.equal(p.rvaShadow, '0x0405604C');
   assert.equal(p.rvaPrimary, '0x03B6ECB0');
+  // Approved by the user on 2026-12-26 for resuming replays. Any change needs a new approval.
+  const { resumeViewerTurnBuffer, ...resume } = Object.fromEntries(Object.entries(p).slice(Object.keys(p).indexOf('rvaActiveRealtime')));
+  assert.deepEqual(resume, {
+    rvaActiveRealtime: '0x043C6AF1', offTurnTimer: '0x139E8', offReplayActive: '0x1374C', offTakeoverDone: '0x13754', // written
+    offLoop: '0x82BD4', offLoopBudget: '0x136AC', offLoopUnits: '0x136A4', offReplayCheck13750: '0x13750', // only read
+    offReplayCheck13758: '0x13758', offReplayCheck13764: '0x13764', offReplayCheck1376C: '0x1376C', offTakeoverLoop: '0x979E8',
+    resumeLoopUnits: 182, resumeBulkTurnBuffer: -65536, resumeTurnMs: [65, 78, 91, 143], resumeApiState: 6,
+  });
+  assert.deepEqual(resumeViewerTurnBuffer, { 91: 1472 });
   assert.equal(getBuildProfile(12345), null);
   assert.equal(getBuildProfile(null), null);
 });
@@ -117,8 +129,8 @@ test('LobbyHost computes sc2MatchHostPeerId cleanly across all 4 SAC & slot-swap
       name: 'Swap Matrix Test',
       hostName: 'LobbyHost',
       hostIp: '127.0.0.1',
-      lobbyPort: 7880,
-      baseGamePort: 5870,
+      lobbyPort: PORT,
+      baseGamePort: PORT + 100,
       map: { name: 'Arena', fileName: 'Arena.SC2Map', relativePath: 'Arena.SC2Map', fullPath: fakeMap, size: 3 },
       maxPlayers: 2,
       hostHelperStatus,
@@ -463,8 +475,8 @@ test('LobbyHost tracks unlock_result state transitions (pending -> failed -> app
     name: 'Ready Gate Test',
     hostName: 'HostA',
     hostIp: '127.0.0.1',
-    lobbyPort: 7895,
-    baseGamePort: 5890,
+    lobbyPort: PORT + 200,
+    baseGamePort: PORT + 300,
     map: { name: 'GateMap', fileName: 'GateMap.SC2Map', relativePath: 'GateMap.SC2Map', fullPath: fakeMap, size: 7 },
     maxPlayers: 2,
     hostHelperStatus: { canRunHelper: true, helperState: 'ok', checked: true },

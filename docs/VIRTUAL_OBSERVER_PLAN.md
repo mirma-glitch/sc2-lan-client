@@ -119,9 +119,10 @@ function buildTurn({ seq, ack, sender, hash, payload = Buffer.alloc(0) }) {
 /** Length of the frame at the start of `b`; 0: more bytes needed; -1: variable, sized by the caller. */
 function frameLength(b) {
   const op = opcode(b);
-  const fixed = { 0x00: 37, 0x01: 31, 0x02: 11, 0x03: 11, 0x04: 11, 0x05: 11, 0x06: 11, 0x0e: 17, 0x12: 15 }[op];
+  const fixed = { 0x00: 37, 0x01: 31, 0x02: 11, 0x03: 11, 0x04: 11, 0x05: 11, 0x06: 11, 0x12: 15 }[op];
   let n = fixed;
   if (op === 0x07) n = b.length > 46 ? 64 + bitsAt(b, at(45, 3), 8) : 0; // name length: 8 bits at (45,3)
+  else if (op === 0x0e) n = b.length > 11 ? 12 + b[11] : 0;
   else if (op === 0x0b) {
     if (b.length < 15) return 0;
     const h = turnHeader(b);
@@ -168,7 +169,7 @@ Counters are separate per link and per class.
 | `12` | session | 15 | "Member X is out after turn N". **X need not be the sender**, see below |
 | `0b` | turn | 15 + payload | Turn |
 | `03` | turn | 11 | Turn acknowledgement when no turn follows, for example while loading |
-| `0e` | load | 17 | Load progress; 6 bytes at offset 11 |
+| `0e` | load | 12 + byte 11 | Load progress: 17 bytes, 6 of them at offset 11. A resumed match also sends texts of other lengths; acknowledge them, do not repeat them |
 | `04` | load | 11 | Acknowledges load progress |
 
 - **`02`, `03`, `04`:** sequence and acknowledgement are both "next number I expect from you" [captured].

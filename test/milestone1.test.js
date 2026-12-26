@@ -7,6 +7,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { listObserverInterfaces } = require('../src/sc2/detector');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 function connectWs(port) {
   return new Promise((resolve, reject) => {
@@ -48,8 +51,8 @@ test('Milestone 1: Lobby password auth, /interface sync, spectators, Referee rol
     name: 'Pro Series Bo3',
     hostName: 'HostP1',
     hostIp: '127.0.0.1',
-    lobbyPort: 7860,
-    baseGamePort: 5800,
+    lobbyPort: PORT,
+    baseGamePort: PORT + 100,
     password: 'secret-pass',
     lanOnly: true,
     map: {

@@ -7,6 +7,9 @@ const path = require('path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { LocalAppDaemon } = require('../src/server');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 const MESSAGE = 'You are already hosting this lobby.';
 const PUBLIC_IP = '203.0.113.10';
@@ -39,7 +42,7 @@ async function assertUntouched(app, lobby) {
 }
 
 test('joining your own lobby is refused and leaves it untouched', async (t) => {
-  const app = await hostingApp(t, 7970);
+  const app = await hostingApp(t, PORT);
   const lobby = app.lobbyHost;
   lobby.hostIp = PUBLIC_IP; // as in a Global lobby
   const { id, port } = lobby;
@@ -57,7 +60,7 @@ test('joining your own lobby is refused and leaves it untouched', async (t) => {
 });
 
 test('POST /api/lobby/join answers with the message, also for a double click', async (t) => {
-  const app = await hostingApp(t, 7972);
+  const app = await hostingApp(t, PORT + 2);
   const lobby = app.lobbyHost;
   const server = http.createServer((req, res) => app._handleHttp(req, res));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -81,7 +84,7 @@ test('other lobbies can still be joined while hosting', async (t) => {
     ['another PC on the same port', (port) => ({ hostIp: '198.51.100.7', lobbyPort: port })],
   ]) {
     await t.test(name, async (st) => {
-      const app = await hostingApp(st, 7974);
+      const app = await hostingApp(st, PORT + 4);
       const { id, port } = app.lobbyHost;
       const target = request(port);
       await app._joinLobby(target);

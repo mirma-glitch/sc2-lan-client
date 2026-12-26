@@ -9,6 +9,9 @@ const assert = require('node:assert/strict');
 const detector = require('../src/sc2/detector');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { LocalAppDaemon } = require('../src/server');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 const { hashFileSha256, findFileByHash, listMaps, listMapFiles, pickDefaultMap, listObserverInterfaceFiles } = detector;
 
@@ -129,7 +132,7 @@ test('a file is found by content among all copies, also behind one with the same
 });
 
 test('/map and /interface: served in LAN lobbies, 403 in Global ones', async (t) => {
-  for (const [lanOnly, lobbyPort] of [[true, 7930], [false, 7931]]) {
+  for (const [lanOnly, lobbyPort] of [[true, PORT], [false, PORT + 1]]) {
     const { host } = makeHost(t, { lanOnly, mod: true, lobbyPort });
     host.relayHost.start = () => {}; // no network
     const port = await host.start();
@@ -145,7 +148,7 @@ test('/map and /interface: served in LAN lobbies, 403 in Global ones', async (t)
 });
 
 test('LAN guest: downloads from the host, then uses its own copy', async (t) => {
-  const { host } = makeHost(t, { lanOnly: true, lobbyPort: 7932 });
+  const { host } = makeHost(t, { lanOnly: true, lobbyPort: PORT + 2 });
   const port = await host.start();
   const { daemon, sc2Root, sent } = makeGuest(t, host.getState(), { baseUrl: `http://127.0.0.1:${port}` });
   const fetches = t.mock.method(globalThis, 'fetch');

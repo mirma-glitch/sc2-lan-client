@@ -28,6 +28,23 @@
     "rvaGameStateRender": "0x043C5661",
     "offLocalPeer": "0x9980",
     "offPeerState": "0x10",
-    "offPeerObserve": "0x194"
+    "offPeerObserve": "0x194",
+    "rvaActiveRealtime": "0x043C6AF1",
+    "offTurnTimer": "0x139E8",
+    "offReplayActive": "0x1374C",
+    "offTakeoverDone": "0x13754",
+    "offLoop": "0x82BD4",
+    "offLoopBudget": "0x136AC",
+    "offLoopUnits": "0x136A4",
+    "offReplayCheck13750": "0x13750",
+    "offReplayCheck13758": "0x13758",
+    "offReplayCheck13764": "0x13764",
+    "offReplayCheck1376C": "0x1376C",
+    "offTakeoverLoop": "0x979E8",
+    "resumeLoopUnits": 182,
+    "resumeBulkTurnBuffer": -65536,
+    "resumeTurnMs": [65, 78, 91, 143],
+    "resumeViewerTurnBuffer": { "91": 1472 },
+    "resumeApiState": 6
   }
 }

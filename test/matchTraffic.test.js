@@ -9,6 +9,9 @@ const { LocalAppDaemon } = require('../src/server');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { GlobalRelay } = require('../src/net/globalRelay');
 const { RelayLobbyClient } = require('../src/net/relayLobby');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 // Nothing here reaches the network: a fake Worker answers every WebSocket and HTTP request, and the
 // tunnels never open a socket. Only the lobby host's own port is real.
@@ -118,7 +121,7 @@ async function pass(t, ms, step = 100) {
 function makeApp(t, { sc2Root, name, worker }) {
   const app = new LocalAppDaemon();
   const config = {
-    sc2Root, playerName: name, relayUrl: `https://${RELAY}`, hostMode: 'public', customPublicIp: '203.0.113.10', preferredIp: '127.0.0.1', lobbyPort: 7960, baseGamePort: 6900,
+    sc2Root, playerName: name, relayUrl: `https://${RELAY}`, hostMode: 'public', customPublicIp: '203.0.113.10', preferredIp: '127.0.0.1', lobbyPort: PORT, baseGamePort: PORT + 100,
   };
   app.configStore = { get: () => config, addMatchRecord() {} };
   app.globalRelay = new GlobalRelay(undefined, { relayUrl: config.relayUrl });

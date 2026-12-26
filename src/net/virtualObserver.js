@@ -337,7 +337,8 @@ class VirtualObserver extends EventEmitter {
         this._receiveTurn(who, frame);
         return;
       case OP.LOAD: {
-        const { value } = wire.parseLoad(frame);
+        const value = wire.parseLoad(frame)?.value;
+        if (!value) return; // a text about a resumed match: acknowledged, not repeated
         const key = value.toString('hex');
         if (this._loads.has(key)) return;
         this._loads.add(key);

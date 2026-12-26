@@ -12,6 +12,9 @@ const {
   isValidPort,
   validateIncomingBeacon,
 } = require('../src/net/globalRelay');
+const { portBlock } = require('./helper/ports');
+
+const PORT = portBlock(__filename);
 
 test('GlobalRelay uses 30s heartbeat, 90s prune TTL, and 15s discover reply cooldown', () => {
   assert.equal(HEARTBEAT_INTERVAL_MS, 30000);
@@ -183,7 +186,7 @@ test('LAN-mode lobby is announced over UDP only; Global mode still uses director
     preferredIp: '127.0.0.1', // also keeps UPnP off
     customPublicIp: '8.8.8.8',
     relayUrl: 'https://relay.test',
-    lobbyPort: 7990,
+    lobbyPort: PORT,
   };
   daemon.configStore.get = () => config;
   daemon.globalRelay.relayUrl = config.relayUrl;
