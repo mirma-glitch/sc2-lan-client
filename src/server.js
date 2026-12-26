@@ -1108,6 +1108,7 @@ class LocalAppDaemon {
           this.liveViewer.stopped(msg);
         } else if (msg.type === 'launch_prepare') {
           this.liveViewer.leave('A new match is starting');
+          this._closeLastResult(); // starting SC2 waits for it, the next messages must not
           this._stopGuestTunnels();
           this._setConnectionPath(null);
           this._guestTurn = { launchId: msg.launchId, prepareMsg: null, turnMs: DEFAULT_TURN_MS, aborted: false, native: null };
@@ -1491,7 +1492,18 @@ class LocalAppDaemon {
 
   // --- Match Launch Orchestration ---
 
+  /** Closes SC2 if it still shows the last result, so that a new match never runs next to it. */
+  async _closeLastResult() {
+    if (this.matchRunner?.matchOver) {
+      const runner = this.matchRunner;
+      this.matchRunner = null; // its 'ended' then only goes into the history
+      this._closingResult = runner.stop().catch(() => {});
+    }
+    await this._closingResult;
+  }
+
   async _hostLaunchMatch() {
+    if (this.lobbyHost?.getLaunchReadiness().canLaunch) await this._closeLastResult();
     if (this.role !== 'host' || !this.lobbyHost) {
       throw new Error('Only the lobby host can launch the match.');
     }
@@ -1514,8 +1526,9 @@ class LocalAppDaemon {
     });
     runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
     runner.on('ended', (info) => {
-      this._onMatchEnded(launchPayload.map.name, launchPayload.slots, info);
-      this.lobbyHost?.resetToWaiting('Match finished. Returned to lobby.');
+      const current = this.matchRunner === runner; // false: a new match has replaced it
+      this._onMatchEnded(launchPayload.map.name, launchPayload.slots, info, current);
+      if (current) this.lobbyHost?.resetToWaiting('Match finished. Returned to lobby.');
     });
     runner.on('error', (err) => {
       this._setMatchStatus('error', err.message || 'SC2 launch error');
@@ -1794,6 +1807,7 @@ class LocalAppDaemon {
       ...launchMsg.slots.filter((s) => s !== mySlot),
     ];
 
+    await this._closeLastResult();
     await this._ensureGuestTunnel(launchMsg);
     this._assertGuestLaunch(launchMsg);
 
@@ -1820,8 +1834,9 @@ class LocalAppDaemon {
       }
     });
     runner.on('ended', (info) => {
-      this._stopGuestTunnels();
-      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info);
+      const current = this.matchRunner === runner; // false: a new match has replaced it
+      if (current) this._stopGuestTunnels();
+      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info, current);
     });
     runner.on('error', (err) => {
       this._stopGuestTunnels();
@@ -1857,6 +1872,7 @@ class LocalAppDaemon {
         race: config.defaultRace || 'Random',
       };
 
+    await this._closeLastResult();
     // Reuse pre-warmed direct UDP tunnel (or start it now if not already running)
     await this._ensureGuestTunnel(launchMsg);
     this._assertGuestLaunch(launchMsg);
@@ -1879,8 +1895,9 @@ class LocalAppDaemon {
     });
     runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
     runner.on('ended', (info) => {
-      this._stopGuestTunnels();
-      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info);
+      const current = this.matchRunner === runner; // false: a new match has replaced it
+      if (current) this._stopGuestTunnels();
+      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info, current);
     });
     runner.on('error', (err) => {
       this._stopGuestTunnels();
@@ -1950,12 +1967,14 @@ class LocalAppDaemon {
     this.liveViewer.launch(msg);
   }
 
-  _onMatchEnded(mapName, slots, info) {
-    this.matchRunner = null;
-    this._guestTurn = null;
-    this.lastUnlockResult = null;
-    this.activeIsSc2Guest = false;
-    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+  _onMatchEnded(mapName, slots, info, current = true) {
+    if (current) {
+      this.matchRunner = null;
+      this._guestTurn = null;
+      this.lastUnlockResult = null;
+      this.activeIsSc2Guest = false;
+      this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+    }
     const myResult = (info.results || []).find((r) => r.playerId === info.myPlayerId);
     const outcome = myResult?.resultName || (info.reason === 'process_exit' ? 'Closed' : 'Completed');
 
@@ -1968,8 +1987,8 @@ class LocalAppDaemon {
       replayPath: info.replayPath || null,
     });
 
-    this._setMatchStatus('idle', `Match ended (${outcome})`);
-    if (this.role === 'guest') this._askHost();
+    if (current) this._setMatchStatus('idle', `Match ended (${outcome})`);
+    if (current && this.role === 'guest') this._askHost();
     this._broadcastUi(this._getFullSnapshot());
   }
 

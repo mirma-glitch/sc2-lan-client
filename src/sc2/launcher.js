@@ -553,7 +553,9 @@ class SC2MatchRunner extends EventEmitter {
           // Let the player see the result screen. Once they leave it, quit SC2_x64.exe and ensure the
           // OS process closes: started through the API it has no menus, so only a black screen remains.
           const myResult = results.find((r) => r.playerId === myPlayerId)?.resultName || 'Match over';
-          this.emit('status', { phase: 'ended', message: `${myResult}! Leave the match in StarCraft II to return to the lobby.` });
+          if (!this._stopRequested) {
+            this.emit('status', { phase: 'ended', message: `${myResult}! Leave the match in StarCraft II to return to the lobby.` });
+          }
           this._resultOpen = true;
           await this._waitUntilResultClosed();
           try {
@@ -564,13 +566,16 @@ class SC2MatchRunner extends EventEmitter {
 
           await this._waitForExitOrKill(700);
           this._cleanup(true);
-          this.emit('ended', {
-            reason: 'match_completed',
-            results,
-            myPlayerId,
-            replayPath,
-          });
-          this.emit('result_closed');
+          try {
+            this.emit('ended', {
+              reason: 'match_completed',
+              results,
+              myPlayerId,
+              replayPath,
+            });
+          } finally {
+            this.emit('result_closed');
+          }
           return;
         }
       } catch {
@@ -592,9 +597,9 @@ class SC2MatchRunner extends EventEmitter {
    * game clock runs on behind the result screen, and stops for good when the player leaves it.
    */
   async _waitUntilResultClosed() {
-    const shownAt = Date.now();
     let clock = null;
-    let movedAt = shownAt;
+    let ran = false; // a clock that never moves is not this match's, or not readable
+    let changedAt = Date.now();
     while (this.running && !this._stopRequested && this.client && !this.client.closed) {
       try {
         const { status } = await this.client.ping();
@@ -604,10 +609,11 @@ class SC2MatchRunner extends EventEmitter {
       }
       const now = await this._readGameClock();
       if (now !== null && now !== clock) {
+        ran = clock !== null;
         clock = now;
-        movedAt = Date.now();
+        changedAt = Date.now();
       }
-      if (Date.now() - movedAt > (clock === null ? RESULT_SHOWN_MS : CLOCK_STOPPED_MS)) return;
+      if (Date.now() - changedAt > (ran && now !== null ? CLOCK_STOPPED_MS : RESULT_SHOWN_MS)) return;
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
@@ -680,6 +686,11 @@ class SC2MatchRunner extends EventEmitter {
     this._askedToCloseAt = Date.now();
     execFile('taskkill', ['/PID', String(this.proc.pid)], { windowsHide: true, timeout: 5000 }, () => {}); // no /F
     return true;
+  }
+
+  /** The match has ended, but SC2 is still open. */
+  get matchOver() {
+    return this.running && this._endedEmitted;
   }
 
   async stop() {
