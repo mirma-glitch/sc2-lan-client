@@ -43,7 +43,7 @@ def _swap(sc2, address, old, new):
     return unpack_u32(sc2.read(address, 4)) == new
 
 
-def _set_role(sc2, profile):
+def set_role(sc2, profile):
     """True once the role is set, False while there is no local peer yet."""
     try:
         session = sc2.pointer(sc2.module_base + profile["rvaNetSession"])
@@ -61,9 +61,11 @@ def _set_role(sc2, profile):
     return True
 
 
-class _View:
-    def __init__(self, sc2, profile):
-        self._sc2, self._profile = sc2, profile
+class View:
+    """`playing`: the API state this SC2 is in before the view opens, 6 instead of 5 in a resumed match."""
+
+    def __init__(self, sc2, profile, playing=STATE_IN_GAME):
+        self._sc2, self._profile, self._playing = sc2, profile, playing
         self._state = sc2.module_base + profile["rvaApiState"]
         self._listen = sc2.module_base + profile["rvaListenValue"]
         self._listen_was = None
@@ -73,7 +75,7 @@ class _View:
         return unpack_u32(self._sc2.read(self._state, 4))
 
     def attach(self):
-        if not _swap(self._sc2, self._state, STATE_IN_GAME, STATE_OBSERVING):
+        if not _swap(self._sc2, self._state, self._playing, STATE_OBSERVING):
             _refuse("attach_failed", "The observer view could not be opened")
         value = unpack_u32(self._sc2.read(self._listen, 4))
         try:
@@ -91,8 +93,8 @@ class _View:
         """Names what it had to put back, or None. Raises on a value it does not know."""
         fixed = None
         state = self.state()
-        if state == STATE_IN_GAME:
-            _swap(self._sc2, self._state, STATE_IN_GAME, STATE_OBSERVING)
+        if state in (STATE_IN_GAME, self._playing):
+            _swap(self._sc2, self._state, state, STATE_OBSERVING)
             fixed = "state"
         elif state != STATE_OBSERVING:
             _refuse("view_closed", "SC2 left the observer view (state %d)" % state, state=state)
@@ -106,7 +108,7 @@ class _View:
         return fixed
 
 
-def _unlock(sc2, profile):
+def unlock_input(sc2, profile):
     """Never fatal unless SC2 is left half unlocked: the Observer then still has the minimap."""
     try:
         if sc2.u8(profile["rvaStartLatch"]) != 1:
@@ -120,14 +122,14 @@ def _unlock(sc2, profile):
 
 def observe(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep, priority=lambda high: None):
     turn = TurnStep(sc2, profile, turn_ms, emit)
-    view = _View(sc2, profile)
+    view = View(sc2, profile)
     if view.state() == STATE_IN_GAME:
         _refuse("role_missed", "This SC2 is already in a match")
 
     priority(True)
     emit("armed", pid=sc2.pid)
     start = clock()
-    while not _set_role(sc2, profile):  # no sleep: the window is 3-4 ms
+    while not set_role(sc2, profile):  # no sleep: the window is 3-4 ms
         if clock() - start > PEER_SECONDS:
             _refuse("timeout", "SC2 did not join within %d s" % PEER_SECONDS)
     emit("role")
@@ -150,7 +152,7 @@ def observe(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep,
     emit("attached", sound=view.sound)
 
     try:
-        _watch(sc2, profile, view, attached, emit, clock, sleep)
+        watch_view(sc2, profile, view, emit, clock, sleep, attached)
         return {"status": "left", "pid": sc2.pid}
     except HelperError as err:
         if err.code != EXIT_WIN32 or err.fields.get("rolledBack") is False:
@@ -158,14 +160,15 @@ def observe(sc2, profile, turn_ms, emit, clock=time.monotonic, sleep=time.sleep,
     return {"status": "exited", "pid": sc2.pid}  # SC2's memory is gone
 
 
-def _watch(sc2, profile, view, attached, emit, clock, sleep):
-    next_unlock, last = attached + UNLOCK_DELAY_SECONDS, None
+def watch_view(sc2, profile, view, emit, clock, sleep, attached=None, first_unlock=True):
+    delay = UNLOCK_DELAY_SECONDS if first_unlock else UNLOCK_CHECK_SECONDS
+    next_unlock, last = (clock() if attached is None else attached) + delay, None
     while sc2.u32(profile["rvaLobbyState"]) != 0:  # 0: left the match
         fixed = view.watch()
         if fixed:
             emit("rewritten", what=fixed)
         if clock() >= next_unlock:
-            result = _unlock(sc2, profile)
+            result = unlock_input(sc2, profile)
             if result["status"] != last or result["status"] == "unlocked":
                 emit("unlock", **result)
             last = result["status"]

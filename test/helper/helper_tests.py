@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "src", "sc2", "helper"))
 import guest_unlock  # noqa: E402
 import main  # noqa: E402
 import observer_attach  # noqa: E402
+import resume_view  # noqa: E402
 import observer_gate  # noqa: E402
 import resume_match  # noqa: E402
 import sc2mem  # noqa: E402
@@ -617,6 +618,8 @@ class HelperTest(unittest.TestCase):
 
 GAME = BASE + PROFILE["rvaNetGame"]
 REALTIME = BASE + PROFILE["rvaActiveRealtime"]
+API_STATE = BASE + PROFILE["rvaApiState"]
+LISTEN = BASE + PROFILE["rvaListenValue"]
 CHECK_KEYS = ("offLoop", "offLoopBudget", "offLoopUnits", "offReplayCheck13750", "offReplayCheck13758",
               "offReplayCheck13764", "offReplayCheck1376C", "offTakeoverLoop")
 
@@ -774,6 +777,122 @@ class ResumeMatchTest(unittest.TestCase):
                 writes = api.write_count
                 self.assertFalse(self.ask(r, cmd, **args)["ok"], (cmd, args))
                 self.assertEqual(api.write_count, writes)
+
+class FakeViewApi(FakeResumeApi):
+    """The observer role is the one write to running SC2: suspending it could cost the few ms there are."""
+
+    def write(self, handle, address, data):
+        if address != ROLE:
+            return super().write(handle, address, data)
+        self.mem[ROLE] = data
+
+
+class ResumeViewTest(unittest.TestCase):
+    setUp = HelperTest.setUp
+    STEPS = {  # command: (steps before it, its arguments)
+        "arm": ((), {}), "run": (("arm",), {}), "pace": (("arm", "run"), {"loops": 128}),
+        "stop-replay": (("arm", "run"), {"loop": 1345}), "live": (("arm", "run", "stop-replay"), {"turnMs": 91}),
+    }
+
+    @contextlib.contextmanager
+    def viewer(self, unlock=None, **kw):
+        api = FakeViewApi(self.image, **kw)
+        api.mem.update({
+            SESSION + PROFILE["offLocalPeer"]: struct.pack("<Q", PEER), PEER + PROFILE["offPeerState"]: bytes(4), ROLE: bytes(4),
+            API_STATE: struct.pack("<I", 6), LISTEN: struct.pack("<I", 0x39), RENDER: b"\0",
+        })
+        clock, events = iter(range(0, 100000)), []
+        real = resume_view.unlock_input  # by hand: the portable Python cannot load unittest.mock
+        resume_view.unlock_input = unlock or (lambda *_: {"ok": True, "status": "unlocked"})
+        self.addCleanup(setattr, resume_view, "unlock_input", real)
+        with sc2mem.open_sc2(1, self.profile, True, api) as sc2:
+            yield api, resume_view.ResumeView(sc2, self.profile, lambda name, **f: events.append(name),
+                                              clock=lambda: next(clock), sleep=lambda _: None), events
+
+    def ask(self, view, cmd, api=None):
+        args = self.STEPS[cmd][1] if cmd in self.STEPS else {}
+        if cmd == "stop-replay" and api:
+            api.set("offLoop", args["loop"])
+        return view.execute(json.dumps({"id": 1, "cmd": cmd, **args}))
+
+    def test_whole_sequence(self):
+        with self.viewer() as (api, v, events):
+            def ask(cmd, **args):
+                reply = v.execute(json.dumps({"id": 1, "cmd": cmd, **args}))
+                self.assertTrue(reply["ok"], reply)
+                self.assertFalse(api.frozen)
+                return reply
+            ask("arm")
+            self.assertEqual((events, api.mem[ROLE], api.get("offTurnFixed")), (["armed", "role"], struct.pack("<I", 1), 182))
+            self.assertEqual(ask("run")["realtime"], 1)
+            on = ask("pace", loops=128)
+            self.assertEqual((on["perTurn"], on["buffer"]), (182 * 128, -65536))
+            api.set("offLoop", 1344)
+            ask("wait-stop", loop=1344)
+            off = ask("pace", loops=1)
+            self.assertEqual((off["perTurn"], off["buffer"]), (182, 0))
+            api.set("offLoop", 1345)
+            ask("stop-replay", loop=1345)
+            self.assertEqual((api.get("offReplayActive"), api.get("offTakeoverDone")), (0, 1))
+            api.set("offLoop", 1352)
+            ask("wait-stop", loop=1352)
+            live = ask("live", turnMs=91)
+            self.assertEqual((live["perTurn"], live["buffer"], live["realtime"], live["sound"]), (371, 1472, 1, True))
+            self.assertEqual((api.mem[TURN], api.mem[SESSION + PROFILE["offTurnTimer"]]), (struct.pack("<I", 91), b"\1"))
+            self.assertEqual(api.mem[API_STATE], struct.pack("<I", 3))
+            self.assertTrue(v.watching)
+
+    def test_each_of_the_8_checks_blocks_every_write(self):
+        bad = {"offLoop": 0xFFFFFFF0, "offLoopBudget": 5, "offLoopUnits": 256, "offReplayCheck13764": 0, "offTakeoverLoop": 7}
+        for command, (before, _) in self.STEPS.items():
+            for key in CHECK_KEYS:
+                with self.subTest(command=command, check=key), self.viewer() as (api, v, _events):
+                    for step in before:
+                        self.assertTrue(self.ask(v, step, api)["ok"])
+                    if command == "stop-replay":
+                        api.set("offLoop", 1345)
+                    writes = dict(api.mem)
+                    api.set(key, bad.get(key, 1))
+                    writes[GAME + PROFILE[key]] = api.mem[GAME + PROFILE[key]]
+                    if command == "arm":  # the role comes before the match, which has nothing to check yet
+                        writes[ROLE] = struct.pack("<I", 1)
+                    self.assertFalse(v.execute(json.dumps({"id": 1, "cmd": command, **self.STEPS[command][1]}))["ok"])
+                    self.assertEqual(api.mem, writes)
+                    self.assertFalse(api.frozen)
+
+    def test_wrong_moments_are_refused(self):
+        with self.viewer() as (api, v, _):  # still in bulk
+            for step in ("arm", "run", "pace"):
+                self.ask(v, step)
+            self.assertIn("still running in bulk", self.ask(v, "stop-replay", api)["error"])
+        with self.viewer() as (api, v, _):  # not on the takeover loop
+            for step in ("arm", "run"):
+                self.ask(v, step)
+            self.assertFalse(self.ask(v, "stop-replay")["ok"])
+            self.assertEqual(api.get("offReplayActive"), 1)
+        with self.viewer() as (api, v, _):  # an API state other than "in replay"
+            for step in ("arm", "run", "stop-replay"):
+                self.ask(v, step, api)
+            api.mem[API_STATE] = struct.pack("<I", 5)
+            self.assertIn("API state 5", self.ask(v, "live")["error"])
+            self.assertEqual(api.mem[TURN], struct.pack("<I", 62))
+
+    def test_a_failed_input_unlock_does_not_stop_the_view(self):
+        tries = []
+
+        def unlock(*_):
+            tries.append(1)
+            return {"ok": False, "status": "failed"}
+        with self.viewer(unlock) as (api, v, events):
+            for step in ("arm", "run", "stop-replay"):
+                self.ask(v, step, api)
+            self.assertTrue(self.ask(v, "live")["ok"])
+            self.assertEqual((len(tries), events[-1]), (resume_view.UNLOCK_TRIES, "unlock"))
+
+    def test_only_the_buffer_for_91_ms_is_a_measured_one(self):
+        self.assertEqual({ms: resume_view.viewer_buffer(PROFILE, ms) for ms in PROFILE["resumeTurnMs"]},
+                         {65: 512, 78: resume_match.PLAYER_TURN_BUFFER[78], 91: 1472, 143: 1024})
+
 
 if __name__ == "__main__":
     unittest.main()

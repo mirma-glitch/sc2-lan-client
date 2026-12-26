@@ -16,7 +16,8 @@ class LiveViewer {
    * @param {object} o
    * @param {(msg: object) => void} o.send  to the lobby host
    * @param {() => object} o.createRunner  a new SC2MatchRunner
-   * @param {(launch: object) => Promise<{ mapFullPath: string, observerInterfacePath?: string }>} o.prepareFiles
+   * @param {() => object} o.createResumeViewer  a new ResumeViewer, for resumed matches
+   * @param {(launch: object) => Promise<{ mapFullPath: string, observerInterfacePath?: string, replayPath?: string }>} o.prepareFiles
    * @param {(view: object|null) => void} o.onView  { state: waiting|live|ended, behindMs, lead: null|'follow'|'steer' } or null
    * @param {(runner: object|null, message: string, failed: boolean) => void} o.onRunner  a view opened (runner) or closed
    * @param {(pingMs: number) => void} [o.onPing]  measured on the UDP path of a relay lobby
@@ -24,8 +25,8 @@ class LiveViewer {
    * @param {() => object} [o.network]  the DirectPath's `network`
    * @param {() => { send: Function, queued: Function }|null} o.directLink  the lobby connection, if it is not a relay
    */
-  constructor({ send, createRunner, prepareFiles, onView, onRunner, onPing = () => {}, onPath = () => {}, network = () => ({}), directLink = () => null }) {
-    Object.assign(this, { send, createRunner, prepareFiles, onView, onRunner, onPing, onPath, network, directLink });
+  constructor({ send, createRunner, createResumeViewer = null, prepareFiles, onView, onRunner, onPing = () => {}, onPath = () => {}, network = () => ({}), directLink = () => null }) {
+    Object.assign(this, { send, createRunner, createResumeViewer, prepareFiles, onView, onRunner, onPing, onPath, network, directLink });
     this.session = null; // { id, feed, runner, lead, camera }
     this.path = null;
     this._socketReader = new StreamReader();
@@ -70,6 +71,7 @@ class LiveViewer {
   disconnected() {
     this._closePath();
     this._socketReader = new StreamReader();
+    if (this.session?.resume && !this.session.runner.complete) this._failed(this.session, new Error('the lobby closed before the match was resumed'));
     this.session?.feed.push({ type: 'end' });
   }
 
@@ -82,9 +84,9 @@ class LiveViewer {
 
   async launch(msg) {
     this._close('A new match is starting');
-    const feed = new ViewerFeed({ turnMs: msg.turnMs, members: ['host', 'guest', ...(msg.lead ? ['lead'] : [])] });
+    const feed = new ViewerFeed({ turnMs: msg.turnMs, members: ['host', 'guest', ...(msg.lead ? ['lead'] : [])], resumed: Boolean(msg.resume) });
     const session = {
-      id: msg.stream, feed, runner: this.createRunner(), ended: false, lead: Boolean(msg.lead), camera: null,
+      id: msg.stream, feed, runner: msg.resume ? this.createResumeViewer() : this.createRunner(), ended: false, lead: Boolean(msg.lead), camera: null, resume: msg.resume || null,
     };
     const { runner } = session;
     const current = () => this.session === session;
@@ -113,9 +115,22 @@ class LiveViewer {
 
     try {
       const portConfig = await feed.open();
-      const { mapFullPath, observerInterfacePath } = await this.prepareFiles(msg);
+      for (const mark of msg.marks || []) this.mark({ stream: msg.stream, mark });
+      const { mapFullPath, observerInterfacePath, replayPath } = await this.prepareFiles(msg);
       if (!current()) return;
       this.send({ type: 'observer_ready', stream: session.id });
+      if (session.resume) {
+        await runner.watch({
+          feed, portConfig, replayPath, observerInterfacePath,
+          playerName: NAME,
+          mapPath: mapFullPath,
+          mapName: msg.map.name,
+          targetLoop: session.resume.loop,
+          observerInterfaceName: msg.observerInterface?.name || '',
+        });
+        if (current()) this._publish();
+        return;
+      }
       await runner.launchMatch({
         isHost: false,
         mapFullPath,
@@ -130,6 +145,17 @@ class LiveViewer {
         observerInterfaceName: msg.observerInterface?.name || '',
         observerInterfacePath,
       });
+    } catch (err) {
+      this._failed(session, err);
+    }
+  }
+
+  /** A resumed match: from which turn on the players' turns are worth something else. */
+  mark({ stream, mark }) {
+    const { session } = this;
+    if (session?.id !== stream || !session.resume) return;
+    try {
+      session.runner.mark(mark);
     } catch (err) {
       this._failed(session, err);
     }
@@ -196,7 +222,8 @@ class LiveViewer {
   _publish() {
     const { session } = this;
     if (!session) return;
-    const state = session.ended ? 'ended' : session.feed.playing ? 'live' : 'waiting';
+    const live = session.resume ? session.runner.live : session.feed.playing;
+    const state = session.ended ? 'ended' : live ? 'live' : 'waiting';
     const lead = session.lead ? (session.feed.steersLead ? 'steer' : 'follow') : null;
     this.onView({ state, behindMs: session.feed.behindMs, lead });
   }

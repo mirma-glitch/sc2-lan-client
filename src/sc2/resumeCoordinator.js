@@ -52,6 +52,10 @@ class RetryError extends Error {}
  *
  * Until `go`, SC2 only moves when told to, so both PCs can always be compared at a standstill. If
  * anything is not as expected, both SC2s are closed and a new try starts; nothing is patched up.
+ *
+ * `onMark` gets each point at which a turn starts to be worth something else, for the viewers:
+ * { kind: 'bulk'|'bulkEnd'|'takeover'|'live', turn, loop }, where `turn` is the first one after it and
+ * `loop` where both SC2s stand. `onRetry` says that all of that is void. Neither is waited for.
  */
 class ResumeCoordinator {
   /**
@@ -59,8 +63,8 @@ class ResumeCoordinator {
    * @param {{ call: Function }[]} opts.loadOrder  the same two, the SC2 Match Host first
    * @param {() => Promise<object|null>} opts.measureRtt  see summarizeRtt()
    */
-  constructor({ players, loadOrder = players, targetLoop, countdownSeconds = 3, measureRtt = async () => null, log = () => {}, wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) }) {
-    Object.assign(this, { players, loadOrder, targetLoop, countdownSeconds, measureRtt, log, _wait: wait });
+  constructor({ players, loadOrder = players, targetLoop, countdownSeconds = 3, measureRtt = async () => null, onMark = () => {}, onRetry = () => {}, log = () => {}, wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) }) {
+    Object.assign(this, { players, loadOrder, targetLoop, countdownSeconds, measureRtt, onMark, onRetry, log, _wait: wait });
     this.turnMs = null;
     this._cancelled = null;
     this._cancel = null;
@@ -79,6 +83,7 @@ class ResumeCoordinator {
         if (this._cancelled || err.fatal || this._live) throw err;
         if (tryNo >= MAX_TRIES) throw new Error(`The two PCs did not get in sync in ${MAX_TRIES} tries. Last reason: ${err.message}`);
         await this._both('reset');
+        this._tell(this.onRetry);
       }
     }
   }
@@ -87,6 +92,15 @@ class ResumeCoordinator {
     if (this._cancelled) return;
     this._cancelled = error;
     this._cancel(error);
+  }
+
+  /** Viewers must never be able to stop the players. */
+  _tell(listener, ...args) {
+    try {
+      listener(...args);
+    } catch (err) {
+      this.log(`Resume, viewers: ${err.message}`);
+    }
   }
 
   _race(promise) {
@@ -112,7 +126,8 @@ class ResumeCoordinator {
     for (const player of this.loadOrder) await this._one(player, 'load');
     await this._both('join');
     await this._gate('after the playback', await this._playback());
-    await this._takeOver();
+    const { loop, sent: turn } = await this._takeOver();
+    this._tell(this.onMark, { kind: 'live', turn, loop, turnMs: this.turnMs });
     await this._both('unlock');
     await this._both('setLive', { turnMs: this.turnMs });
     await this._countdown();
@@ -160,6 +175,7 @@ class ResumeCoordinator {
       if (odd) throw new RetryError(`the two games differ ${when} (${odd} of ${turns.length} turns)`);
     }
     this.log(`Resume: in sync ${when}, loop ${reports[0].loop}`);
+    return reports[0];
   }
 
   // --- Playback ---
@@ -190,7 +206,10 @@ class ResumeCoordinator {
     if (a.left) throw new RetryError('the playback did not stop cleanly');
     const loop = a.loop + loops * turns;
     // The newest turn both have sent is not played yet, so it is the first of them.
-    await this._both('hold', { stopTurn: Math.min(a.sent, b.sent) + turns - 1 });
+    const turn = Math.min(a.sent, b.sent);
+    await this._both('hold', { stopTurn: turn + turns - 1 });
+    this._tell(this.onMark, { kind: 'bulk', turn, loop: a.loop, loops });
+    this._tell(this.onMark, { kind: 'bulkEnd', turn: turn + turns, loop });
     await this._both('bulkOn', { loops });
     await this._both('waitStop', { loop });
     await this._both('bulkOff');
@@ -202,10 +221,11 @@ class ResumeCoordinator {
   async _takeOver() {
     await this._align();
     const [a] = await this._settle();
+    this._tell(this.onMark, { kind: 'takeover', turn: a.sent, loop: a.loop });
     await this._both('takeOver');
     // It counts from the next loop on. Steps of 1, then the rest, give gate 2 enough turns.
     for (const count of [1, 1, 6]) await this._both('step', { count });
-    await this._gate('after the takeover', a.sent + 1);
+    return this._gate('after the takeover', a.sent + 1);
   }
 
   /** The games would split if one SC2 had already sent a turn more than the other. */

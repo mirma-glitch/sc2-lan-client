@@ -1,6 +1,6 @@
 # Architecture and Safety
 
-App `v2.2.1` | SC2 `Base98745` (`5.0.17.98745`) | Node.js 22+, Windows x64, zero `npm` dependencies, plus signed portable Python 3.14.11 for the memory helper.
+App `v2.2.1` | SC2 `Base98745` (`5.0.17.98745`) | Node.js 22.2+, Windows x64, zero `npm` dependencies, plus signed portable Python 3.14.11 for the memory helper.
 
 ## 1. Overview
 
@@ -46,6 +46,8 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | Turn tiers, `TurnCoordinator` (launch agreement between the two players' PCs), start of the long-running helpers |
 | [src/sc2/resumeCoordinator.js](../src/sc2/resumeCoordinator.js) | On the lobby host: leads both players from a replay to the live match; gates, retries, countdown |
 | [src/sc2/resumePlayer.js](../src/sc2/resumePlayer.js), [resumeHelper.js](../src/sc2/resumeHelper.js) | One player's SC2 in that sequence, and its resident memory helper |
+| [src/sc2/resumeViewer.js](../src/sc2/resumeViewer.js), [src/net/resumeRecorder.js](../src/net/resumeRecorder.js) | A spectator's SC2 in a resumed match; records the players' link for it |
+| [src/nodeGuard.js](../src/nodeGuard.js) | Checks the Node.js version before anything else loads; offers the update |
 | [src/net/turnBarrier.js](../src/net/turnBarrier.js), [resumeLink.js](../src/net/resumeLink.js) | Holds back SC2's turns in a tunnel and compares their hashes; carries the steps over the lobby connection |
 | [src/replay/replayFile.js](../src/replay/replayFile.js) | Reads map, players and length of an `.SC2Replay`; makes the copy SC2 can be stepped through |
 | [src/sc2/guestInputUnlock.js](../src/sc2/guestInputUnlock.js) | Guest unlock, its watchdog and log, startup helper probe |
@@ -67,6 +69,7 @@ Helper subcommands:
 | `guest-unlock` | SC2 Guest | 3D input; `--dry-run` only reads |
 | `turn-interval` | Both players, scaled turns only | Set the turn length |
 | `resume-match` | Both players, resumed match only | Playback speed, turn length and start of the live match; takes commands until then |
+| `resume-view` | Spectator, resumed match only | Observer role, playback up to each mark, end of the replay, view, input and turn length; stays until that SC2 exits |
 | `observer-gate` | SC2 match host, with a Virtual Observer only | Hold the start until all three are ready |
 | `observer-attach` | Observer | Observer role, view, sound and input; stays until that SC2 exits |
 
@@ -95,7 +98,17 @@ The host chooses a replay and a moment. Player 1 takes over the replay's player 
 5. The input unlock runs and its watchdog starts on both PCs, then the turn length is set (65, 78, 91 or 143 ms by ping). The game stands still until the countdown (0-10 s, `resumeCountdownSeconds`, default 3) is over.
 6. Both start; the lobby host waits one way of the ping so that they start together. From here on it is a normal match.
 
-Before step 6, any mismatch, failed check or write closes both SC2s and starts again, 3 tries at most. It never goes on. A resumed match has no spectators yet, and SC2 cannot save a replay of it.
+Before step 6, any mismatch, failed check or write closes both SC2s and starts again, 3 tries at most. It never goes on. SC2 cannot save a replay of a resumed match.
+
+**Watching a resumed match.** Spectators are in no match with the players, who never wait for them.
+
+1. The lobby host's tunnel records the players' link into the usual match history (`resumeRecorder`). The third member that SC2 expects is made up there, with the lobby seed calculated.
+2. The history does not say what a turn is worth. The coordinator sends that separately as marks (`resume_mark`): bulk start and end, takeover, live. Each names a turn and the loop it starts at.
+3. The spectator's PC needs the same replay and map. Its SC2 loads the replay as `player_id` 0, which shows both players' vision from the first frame.
+4. It is fed turns only up to the next mark. Once it stands on that loop, `resume-view` makes the change, after the same 8 checks. One loop after the takeover it ends SC2's playback of the replay; at the live mark it opens the observer view and sets the live turn length.
+5. From then on it is a normal live view. Someone who comes late or loads slowly stays that far behind.
+
+If the players start again, the viewers do too. An app without this feature shows its spectator the reason and does not block the launch.
 
 ### SC2 settings
 
@@ -202,10 +215,11 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 | `guest-unlock` | Up to 16 bytes, `.data`; rolled back if it fails partway | Yes |
 | `turn-interval` | 4 bytes, heap, once before match init; at 150 ms turns also 4 bytes, `.data`, once after it ([pacing](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)) | Yes |
 | `resume-match` | Loops per turn, turn buffer, realtime byte; before live play also turn length and turn timer: `.data` and heap, each up to 4 bytes. All 8 state checks of `profiles.json` must pass before every write; old values are checked, new ones read back, a partly failed write is undone, and after a failure it writes nothing more | Yes |
+| `resume-view` | The observer role; loops per turn, turn buffer, realtime byte; replay flag off and takeover flag on; API state 6 to 3, `-listen` value (or a render flag), Guest unlock; turn length and turn timer. Same rules as `resume-match` | All but the role |
 | `observer-gate` | 3 bytes, `.data` and heap, plus the `turn-interval` writes | Yes |
 | `observer-attach` | Role, API state, `-listen` value (or a render flag), then the Guest unlock | Unlock and turn length only: suspending could miss the role window of a few ms |
 
-`observer-attach` stays resident and repeats its view and input writes if the engine undoes them. The other subcommands exit when done.
+`observer-attach` and, once live, `resume-view` stay resident and repeat their view and input writes if the engine undoes them. The other subcommands exit when done.
 
 ### Fair play
 - The writes do not touch fog of war, vision, units, resources or random numbers.

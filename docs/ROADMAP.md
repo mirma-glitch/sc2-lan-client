@@ -44,7 +44,7 @@ The public `/api/lobbies` list shows each host's public IP to anyone. Option: le
 ### Referee tools and disconnect recovery
 - Bo1 / Bo3 / Bo5 / Bo7 series score, map changes between games, and replays grouped by series.
 - Referee announcements in the game chat, coordinated abort, and pause if a clean method exists.
-- **Rehost from replay, Phase 3:** let spectators watch a resumed match. Resuming 1v1 itself is built (`HANDOFF.md`, `docs/ARCHITECTURE_AND_SAFETY.md` §3).
+- **Rehost from replay:** SC2's own 3-2-1 at the takeover instead of the app's countdown. Works in a probe with 4 bytes on the wire (`HANDOFF.md`, "Native 3-2-1 countdown"). Resuming and watching are built.
 
 ### Connection quality
 - **LAN direct mode:** skip the tunnel when both PCs are on the same physical network.

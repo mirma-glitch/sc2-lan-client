@@ -9,13 +9,17 @@ const REPLY_MS = 10000;
 const CLOSE_MS = 3000;
 
 /**
- * One resident `resume-match` helper for one SC2: ask() sends a command and resolves with its
+ * One resident `resume-match` or `resume-view` helper for one SC2: ask() sends a command and resolves with its
  * reply, or rejects. The helper ends with its stdin, so also when this process dies.
  */
 class ResumeHelper {
-  /** @param {(loop: number) => void} [onProgress]  the loop reached during `wait-stop` */
-  constructor({ pid, baseBuild, onProgress = () => {}, pythonExe = null, spawnFn = spawn }) {
-    Object.assign(this, { pid, baseBuild, onProgress, _pythonExe: pythonExe, _spawn: spawnFn });
+  /**
+   * @param {(loop: number) => void} [onProgress]  the loop reached during `wait-stop`
+   * @param {(event: object) => void} [onEvent]  the helper's other events
+   * @param {(result: object|null, reason: string) => void} [onEnd]  the helper has ended by itself
+   */
+  constructor({ pid, baseBuild, command = 'resume-match', onProgress = () => {}, onEvent = () => {}, onEnd = () => {}, pythonExe = null, spawnFn = spawn }) {
+    Object.assign(this, { pid, baseBuild, command, onProgress, onEvent, onEnd, _pythonExe: pythonExe, _spawn: spawnFn });
     this._child = null;
     this._nextId = 1;
     this._waiting = new Map();
@@ -25,7 +29,7 @@ class ResumeHelper {
   async start() {
     const pythonExe = this._pythonExe || (await ensurePythonRuntime()).pythonExe;
     if (this._ended) throw this._ended;
-    const child = this._spawn(pythonExe, ['-I', '-S', '-B', HELPER_MAIN, 'resume-match', '--pid', String(this.pid), '--build', String(this.baseBuild)], {
+    const child = this._spawn(pythonExe, ['-I', '-S', '-B', HELPER_MAIN, this.command, '--pid', String(this.pid), '--build', String(this.baseBuild)], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -42,9 +46,14 @@ class ResumeHelper {
       else if (msg.event === 'ready') this._settle('ready', msg);
       else if (msg.event === 'progress') this.onProgress(msg.loop);
       else if (msg.event === 'reply') this._settle(msg.id, msg);
+      else this.onEvent(msg);
     });
     child.on('error', (err) => this._end(err.message));
-    child.on('close', () => this._end(result?.error || stderr.trim() || 'the resume helper ended'));
+    child.on('close', () => {
+      const byItself = !this._ended;
+      this._end(result?.error || stderr.trim() || 'the resume helper ended');
+      if (byItself) this.onEnd(result, this._ended.message);
+    });
     await ready;
   }
 

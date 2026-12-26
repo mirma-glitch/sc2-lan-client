@@ -22,7 +22,7 @@ Up to 6 spectators can join a lobby. They take no player slot and need no Ready,
 
 Each spectator watches in their own SC2: with sound, full frame rate, free camera and SC2's own observer panels. Any number of the 6 spectators can do so.
 
-Their SC2 is not connected to the players. A [Virtual Observer](VIRTUAL_OBSERVER_PLAN.md) in the lobby host's app takes the match's observer slot and records every turn. It sends that record to each viewer's app, which plays it into the viewer's SC2.
+Their SC2 is not connected to the players. A [Virtual Observer](VIRTUAL_OBSERVER_PLAN.md) in the lobby host's app takes the match's observer slot and records every turn. It sends that record to each viewer's app, which plays it into the viewer's SC2. In a match resumed from a replay there is no Virtual Observer; the players' link is recorded instead ([how](ARCHITECTURE_AND_SAFETY.md#resuming-a-replay)).
 
 ### Who gets it
 - The match is the lobby host against one other human player, no earlier launch with an observer failed in this lobby, and both players run a compatible app version.

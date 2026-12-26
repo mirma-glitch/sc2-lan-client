@@ -243,8 +243,11 @@ class SC2MatchRunner extends EventEmitter {
   }
 
   /** For resumePlayer.js, which loads the match by itself: a started SC2 with nothing in it yet. */
-  async startForResume() {
-    const { baseBuild } = await this._startSc2();
+  async startForResume({ observer = false, observerInterfaceName = '', observerInterfacePath = '' } = {}) {
+    const { baseBuild } = await this._startSc2(() => {
+      this.nativeObserver = observer;
+      if (observer) this._applyObserverInterface(observerInterfaceName, observerInterfacePath);
+    });
     if (this._endedEmitted) throw new Error('Launch was cancelled');
     return { pid: this.proc.pid, baseBuild, client: this.client };
   }

@@ -41,11 +41,11 @@ function makeHost(t, opts = {}) {
   return { host, file };
 }
 
-function join(host, name, { preferRole, helperState = 'ok', resume = 1 } = {}) {
+function join(host, name, { preferRole, helperState = 'ok', resume = 1, resumeViewer = 1 } = {}) {
   const ws = Object.assign(new EventEmitter(), { remoteAddress: '10.0.0.2', sent: [], send(m) { this.sent.push(m); }, close() {} });
   host._handleWsConnection(ws);
   const say = (msg) => ws.emit('message', JSON.stringify(msg));
-  say({ type: 'hello', name, preferRole, hasMap: true, turnScaling: 1, nativeObserver: 2, viewerStream: 1, leadObserver: 1, resume, guestHelperStatus: { helperState } });
+  say({ type: 'hello', name, preferRole, hasMap: true, turnScaling: 1, nativeObserver: 2, viewerStream: 1, leadObserver: 1, resume, resumeViewer, guestHelperStatus: { helperState } });
   return { ws, say, peerId: ws.sent.find((m) => m.type === 'welcome').peerId };
 }
 
@@ -103,14 +103,17 @@ test('lobby: what a resumed match needs, each with its reason', (t) => {
   assert.throws(() => host.prepareLaunch(), /Choose the replay's map/);
 });
 
-test('lobby: a resumed match has a barrier in its tunnel, no turn negotiation and no viewers', (t) => {
+test('lobby: a resumed match has a barrier in its tunnel, no turn negotiation and no third member', (t) => {
   const { host, file } = makeHost(t, { baseGamePort: PORT + 100 });
   host.setResume({ ...file('a.SC2Replay', makeReplay()), loop: 6000, countdownSeconds: 0 });
   const alex = join(host, 'Alex');
   const sam = join(host, 'Sam', { preferRole: 'observer' });
-  for (const p of [alex, sam]) p.say({ type: 'files_checked', replay: 'ok', replaySha256: host.resume.sha256 });
+  const old = join(host, 'Old', { preferRole: 'observer', resumeViewer: null });
+  for (const p of [alex, sam, old]) p.say({ type: 'files_checked', replay: 'ok', replaySha256: host.resume.sha256 });
   allReady(host, alex);
-  assert.match(host.getState().spectators[0].view.reason, /cannot be watched yet/);
+  const views = () => host.getState().spectators.map((x) => x.view);
+  assert.equal(views()[0].mode, 'live');
+  assert.match(views()[1].reason, /app version cannot show resumed matches/);
   const payload = host.prepareLaunch();
   t.after(() => host.stopTunnels());
   assert.equal(host.turn, null);
@@ -119,6 +122,40 @@ test('lobby: a resumed match has a barrier in its tunnel, no turn negotiation an
   assert.deepEqual([prepare.resume.loop, prepare.useTunnel, prepare.negotiateTurn, prepare.sc2Role], [6000, true, false, 'guest']);
   assert.ok(!JSON.stringify(alex.ws.sent).includes('fullPath'));
   assert.deepEqual(payload.myPortConfig, payload.portConfig);
+
+  // The spectator is a viewer beside the match: nobody but the lobby knows of it.
+  assert.equal(host.virtual, null);
+  const launches = (p) => p.ws.sent.filter((m) => m.type === 'observer_launch');
+  const marks = (p) => p.ws.sent.filter((m) => m.type === 'resume_mark');
+  const [first] = launches(sam);
+  assert.deepEqual([first.resume.loop, first.marks, first.lead, launches(old).length, launches(alex).length], [6000, [], false, 0, 0]);
+  const mark = { kind: 'takeover', turn: 50, loop: 6000 };
+  host.addResumeMark(mark);
+  assert.deepEqual(marks(sam).map((m) => [m.stream, m.mark]), [[first.stream, mark]]);
+  assert.equal(marks(alex).length, 0);
+
+  host.restartResumeView();
+  const again = launches(sam).at(-1);
+  assert.notEqual(again.stream, first.stream);
+  assert.deepEqual(again.marks, [], 'the marks of the old try are void');
+  host.stopTunnels();
+  assert.doesNotThrow(() => host.addResumeMark(mark));
+  assert.equal(marks(sam).length, 1);
+});
+
+test('lobby: a spectator needs the replay too, and says what is missing', (t) => {
+  const { host, file } = makeHost(t);
+  host.setResume({ ...file('a.SC2Replay', makeReplay()), loop: 6000 });
+  const { sha256 } = host.resume;
+  const alex = join(host, 'Alex');
+  const sam = join(host, 'Sam', { preferRole: 'observer' });
+  alex.say({ type: 'files_checked', replay: 'ok', replaySha256: sha256 });
+  allReady(host, alex);
+  assert.match(blocker(host), /Sam/);
+  sam.say({ type: 'files_checked', replay: 'missing', replaySha256: sha256 });
+  assert.match(blocker(host), /Sam is missing a.SC2Replay/);
+  sam.say({ type: 'files_checked', replay: 'ok', replaySha256: sha256 });
+  assert.equal(blocker(host), null);
 });
 
 test('/replay: LAN lobbies only', async (t) => {

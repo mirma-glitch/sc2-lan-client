@@ -10,8 +10,15 @@ if /i "%~1"=="--console" set "MODE=--console"
 
 where node >nul 2>nul
 if not %errorlevel%==0 (
-  echo [ERROR] Node.js 22+ is required to run SC2 LAN Client.
+  echo [ERROR] Node.js 22.2 or newer is required to run SC2 LAN Client.
   echo Download it from https://nodejs.org/
+  pause
+  exit /b 1
+)
+
+:: Offers to update a Node.js that is too old.
+node src\nodeGuard.js
+if not %errorlevel%==0 (
   pause
   exit /b 1
 )

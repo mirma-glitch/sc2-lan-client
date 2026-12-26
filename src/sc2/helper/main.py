@@ -29,6 +29,7 @@ COMMANDS = {
     "observer-gate": "observer_gate",
     "observer-attach": "observer_attach",
     "resume-match": "resume_match",
+    "resume-view": "resume_view",
 }
 
 

@@ -1,5 +1,7 @@
 'use strict';
 
+if (!require('./nodeGuard').checkNode()) process.exit(1); // before anything that needs a newer Node.js
+
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -49,6 +51,7 @@ const {
 const { ResumePlayer } = require('./sc2/resumePlayer');
 const { LOOPS_PER_SECOND } = require('./replay/replayFile');
 const { ResumeCoordinator, RESUME_PROTOCOL } = require('./sc2/resumeCoordinator');
+const { ResumeViewer, RESUME_VIEWER_PROTOCOL } = require('./sc2/resumeViewer');
 const { probeGuestInputHelper, DEFAULT_UNLOCK_LOG_PATH } = require('./sc2/guestInputUnlock');
 const {
   DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, checkTurnCapability,
@@ -1013,6 +1016,7 @@ class LocalAppDaemon {
           viewerStream: VIEWER_STREAM_PROTOCOL,
           leadObserver: LEAD_OBSERVER_PROTOCOL,
           resume: RESUME_PROTOCOL,
+          resumeViewer: RESUME_VIEWER_PROTOCOL,
           relayResume: RELAY_RESUME_PROTOCOL,
           guestHelperStatus: this.guestHelperStatus,
           guestUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
@@ -1116,6 +1120,8 @@ class LocalAppDaemon {
           this.liveViewer.signal(msg.m);
         } else if (msg.type === 'observer_launch') {
           this._watchLive(msg);
+        } else if (msg.type === 'resume_mark') {
+          this.liveViewer.mark(msg);
         } else if (msg.type === 'observer_steer') {
           this.liveViewer.steer(msg);
         } else if (msg.type === 'observer_stop') {
@@ -1737,6 +1743,8 @@ class LocalAppDaemon {
       targetLoop: resume.loop,
       countdownSeconds: resume.countdownSeconds,
       measureRtt: async () => summarizeRtt((await tunnel.measureRtt()) || []),
+      onMark: (mark) => lobby.addResumeMark(mark),
+      onRetry: () => lobby.restartResumeView(),
       log: (line) => console.log(`[SC2 LAN Client] ${line}`),
     });
     player.on('lost', (err) => coordinator.cancel(err));
@@ -2105,6 +2113,11 @@ class LocalAppDaemon {
   // --- Watching live: this PC's own SC2 plays the match history of the lobby host's observer ---
 
   _createLiveViewer() {
+    const createRunner = () => {
+      const config = this.configStore.get();
+      const sc2Root = config.sc2Root || detectSC2Root();
+      return new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
+    };
     return new LiveViewer({
       send: (msg) => {
         if (this.guestWs?.readyState !== 1) return;
@@ -2118,14 +2131,12 @@ class LocalAppDaemon {
         if (ws?.readyState !== 1 || ws.isRelay) return null;
         return { send: (bytes) => ws.send(bytes), queued: () => ws.bufferedAmount || 0 };
       },
-      createRunner: () => {
-        const config = this.configStore.get();
-        const sc2Root = config.sc2Root || detectSC2Root();
-        return new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
-      },
-      prepareFiles: async ({ map, observerInterface }) => {
+      createRunner,
+      createResumeViewer: () => new ResumeViewer({ createRunner }),
+      prepareFiles: async ({ map, observerInterface, resume }) => {
+        if (resume && (!this.guestSyncedReplayPath || this.guestLobbyState?.resume?.sha256 !== resume.sha256)) throw new Error(`${resume.fileName} is not on this PC`);
         const observerInterfacePath = observerInterface ? await this._syncGuestInterface(observerInterface).catch(() => null) : null;
-        return { mapFullPath: await this._guestMapPath(map), observerInterfacePath };
+        return { mapFullPath: await this._guestMapPath(map), observerInterfacePath, replayPath: resume ? this.guestSyncedReplayPath : null };
       },
       onView: (view) => {
         this.liveView = view;

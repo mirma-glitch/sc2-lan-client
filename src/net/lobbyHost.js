@@ -13,6 +13,8 @@ const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
 const { meshPortSets, playerPortConfig, localPortConfig, LocalPlayerRelay } = require('./nativeMesh');
 const { TurnBarrier } = require('./turnBarrier');
 const { VirtualObserver, LobbyWatcher } = require('./virtualObserver');
+const { ResumeRecorder } = require('./resumeRecorder');
+const { RESUME_VIEWER_PROTOCOL } = require('../sc2/resumeViewer');
 const {
   VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, TOKEN_BYTES, webSocketLink, DirectPath, ViewerStream, decodeCameraMessage,
 } = require('./observerStream');
@@ -132,6 +134,7 @@ class LobbyHost extends EventEmitter {
     this.observerInterface = observerInterface ? this._buildInterfaceMeta(observerInterface) : null;
     this.resume = null; // the replay to resume instead of starting a new match; see setResume()
     this.resumePeer = null; // RemoteResumePlayer while it is being resumed
+    this._recorder = null; // ResumeRecorder of the current resumed match: what its viewers are sent
     this.slots = this._createInitialSlots(maxPlayers, hostName);
     this.spectators = []; // [{ peerId, name, role: 'observer'|'caster'|'referee', isHost, mapSynced, modSynced, pingMs, guestUnlockBlocked }]
     this.chat = [];
@@ -400,7 +403,7 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, resume: msg.resume, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, resume: msg.resume, resumeViewer: msg.resumeViewer, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
           this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
@@ -437,7 +440,7 @@ class LobbyHost extends EventEmitter {
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, resume: msg.resume, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, leadObserver: msg.leadObserver, resume: msg.resume, resumeViewer: msg.resumeViewer, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
         this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._syncViewers();
@@ -770,6 +773,7 @@ class LobbyHost extends EventEmitter {
     for (const sp of viewers) {
       if (!sp.mapSynced) return { canLaunch: false, blocker: this._fileBlocker(sp, 'map') };
       if (!sp.modSynced) return { canLaunch: false, blocker: this._fileBlocker(sp, 'mod') };
+      if (this.resume && this.peers.get(sp.peerId)?.files.replay !== 'ok') return { canLaunch: false, blocker: this._fileBlocker(sp, 'replay') };
     }
     return { canLaunch: true, blocker: null };
   }
@@ -1246,6 +1250,34 @@ class LobbyHost extends EventEmitter {
     return null;
   }
 
+  // --- Viewers of a resumed match: the players' link is recorded, see src/net/resumeRecorder.js ---
+
+  _startResumeView(launchPayload) {
+    this._liveLaunch = {
+      type: 'observer_launch', turnMs: DEFAULT_TURN_MS, map: launchPayload.map, observerInterface: launchPayload.observerInterface, slots: launchPayload.slots, lead: false,
+      resume: launchPayload.resume, marks: [],
+    };
+    this._syncViewers();
+  }
+
+  /** From the ResumeCoordinator. Not part of the history, whose record types older apps must know. */
+  addResumeMark(mark) {
+    if (!this._recorder || !this._liveLaunch) return;
+    this._liveLaunch.marks = [...this._liveLaunch.marks, mark]; // also for those who come later
+    for (const [peerId, { id }] of this._viewers) this.peers.get(peerId)?.ws.send({ type: 'resume_mark', stream: id, mark });
+  }
+
+  /** The players start over with new SC2s, so the viewers do too. */
+  restartResumeView() {
+    const launch = this._liveLaunch;
+    if (!this._recorder || !launch) return;
+    const watching = [...this._viewers.keys()];
+    this._stopAllViewers('The players start over');
+    for (const spec of this.spectators) if (watching.includes(spec.peerId)) this._setView(spec, 'checking', 'waiting for the match');
+    this._startResumeView(launch);
+    this._broadcastState();
+  }
+
   /** Both players of a resumed match are in the game. */
   resumeIsLive() {
     this.status = 'in_game';
@@ -1304,7 +1336,7 @@ class LobbyHost extends EventEmitter {
     const matchHost = this._findPeerEntry(this.computeSc2MatchHost().sc2MatchHostPeerId)?.entry;
     let blocker = null;
     if (this.resume) {
-      blocker = 'a resumed match cannot be watched yet';
+      // Recorded from the players' own connection, which _resumeBlocker() has checked.
     } else if (humans.length !== 2 || !humans.some((s) => s.peerId === 'host') || !playerPeer) {
       blocker = 'needs a match between the lobby host and one other player';
     } else if (this._nativeFallbackReason) {
@@ -1343,6 +1375,7 @@ class LobbyHost extends EventEmitter {
     const peer = this.peers.get(spec.peerId);
     if (!peer) return 'the lobby host cannot observe their own lobby';
     if (peer.nativeObserver !== NATIVE_OBSERVER_PROTOCOL || peer.viewerStream !== VIEWER_STREAM_PROTOCOL) return 'older app version';
+    if (this.resume && peer.resumeViewer !== RESUME_VIEWER_PROTOCOL) return 'their app version cannot show resumed matches';
     if (this.virtual?.lead && peer.leadObserver !== LEAD_OBSERVER_PROTOCOL) return 'older app version';
     if (spec.helperState !== 'ok') return 'the memory helper is not available on their PC';
     if (this._viewerPaths.get(spec.peerId)?.state === 'blocked') return 'no connection to the lobby host, neither direct nor through a TURN relay';
@@ -1351,10 +1384,12 @@ class LobbyHost extends EventEmitter {
 
   /** What a spectator who could watch live is still waiting for, or null. */
   _viewerWaitsFor(spec) {
-    if (!spec.mapSynced || !spec.modSynced) {
-      const kind = spec.mapSynced ? 'mod' : 'map';
-      const wrong = ['missing', 'different'].includes(this.peers.get(spec.peerId)?.files[kind]);
-      return wrong ? `needs the host's version of ${(kind === 'map' ? this.map : this.observerInterface).fileName}` : 'getting the map';
+    const files = this.peers.get(spec.peerId)?.files;
+    const kind = !spec.mapSynced ? 'map' : !spec.modSynced ? 'mod' : this.resume && files?.replay !== 'ok' ? 'replay' : null;
+    if (kind) {
+      const { fileName } = { map: this.map, mod: this.observerInterface, replay: this.resume }[kind];
+      if (['missing', 'different'].includes(files?.[kind])) return `needs the host's version of ${fileName}`;
+      return kind === 'replay' ? 'getting the replay' : 'getting the map';
     }
     return this._viewerPaths.get(spec.peerId)?.state === 'checking' ? 'testing the connection to the lobby host' : null;
   }
@@ -1549,18 +1584,19 @@ class LobbyHost extends EventEmitter {
     }
 
     const observer = this.virtual?.observer;
-    if (this._liveLaunch && observer && !observer.stopped) this._startViewers(observer);
+    const history = this._recorder?.history ?? (observer?.stopped ? null : observer?.history);
+    if (this._liveLaunch && history) this._startViewers(history);
     this._syncSteering();
   }
 
-  _startViewers(observer) {
+  _startViewers(history) {
     for (const spec of this.spectators) {
       if (this._viewers.has(spec.peerId) || !['checking', undefined].includes(spec.view?.mode)) continue;
       const blocker = this._viewerBlocker(spec);
       const wait = this._viewerWaitsFor(spec);
       if (blocker) this._makeUnavailable(spec, blocker);
       else if (wait) this._setView(spec, 'checking', wait);
-      else this._startViewer(spec, observer.history);
+      else this._startViewer(spec, history);
     }
   }
 
@@ -1782,15 +1818,17 @@ class LobbyHost extends EventEmitter {
       const reason = reasons.get(spec.peerId);
       this._setView(spec, reason ? 'unavailable' : 'checking', reason || 'waiting for the match');
     }
-    const { lead: withLead, reason: noLead } = needed ? this._checkLeadObserver(reasons) : {};
+    const { lead: withLead, reason: noLead } = needed && !resume ? this._checkLeadObserver(reasons) : {};
     if (noLead) this._addSystemChat(`The Caster's camera cannot be shared in this match: ${noLead}.`);
-    this.virtual = needed
+    this.virtual = needed && !resume
       ? this._prepareVirtualObserver({
         portConfig, swapSc2Host, samePc: isSamePc(guestPlayerPeers[0][1].ws), withLead,
       })
       : null;
     if (!needed) this._announceUnavailable();
     const { virtual } = this;
+    this._recorder = resume ? new ResumeRecorder({ side: swapSc2Host ? 'guest' : 'host' }) : null;
+    const recorder = this._recorder;
     // A resumed match sets its turn length itself, once both PCs stand at the takeover.
     this.turn = resume ? null : this._createTurnCoordinator(humanPlayerSlots, guestPlayerPeers, { launchId, virtual, swapSc2Host });
 
@@ -1852,7 +1890,7 @@ class LobbyHost extends EventEmitter {
           role: 'host',
           sc2Role: lobbyHostSc2Role,
           portConfig: portsFor(lobbyHostSc2Role),
-          barrier: resume ? new TurnBarrier() : null,
+          barrier: resume ? new TurnBarrier({ recorder }) : null,
           rewriteOffer: samePc,
           clientIndex: idx,
           wanUdpPort,
@@ -1863,7 +1901,7 @@ class LobbyHost extends EventEmitter {
           sendBinary: isRelay ? null : (buf) => peer.ws.send(buf),
           extraTcp: virtual?.tunnelOptions.extraTcp,
           onTcpData: virtual?.tunnelOptions.onTcpData,
-          [lobbyHostSc2Role === 'host' ? 'onLocalUdp' : 'onRemoteUdp']: virtual?.tunnelOptions.onHostUdp,
+          [lobbyHostSc2Role === 'host' ? 'onLocalUdp' : 'onRemoteUdp']: recorder ? (msg) => recorder.hostUdp(msg) : virtual?.tunnelOptions.onHostUdp,
           onStats: (stats) => {
             if (['direct_udp_fec', 'turn_fec'].includes(stats.mode) && !announcedDirect) {
               announcedDirect = true;
@@ -1894,6 +1932,7 @@ class LobbyHost extends EventEmitter {
         ...(virtual ? { native: virtual.forPlayer } : {}),
       });
     });
+    if (resume) this._startResumeView(launchPayload);
 
     return launchPayload;
   }
@@ -1937,6 +1976,8 @@ class LobbyHost extends EventEmitter {
     if (this._lingering) this._stopVirtualObserver(this._lingering);
     this._lingering = null;
     this._stopVirtualObserver();
+    this._recorder?.end();
+    this._recorder = null;
     for (const tunnel of this.tunnels.values()) {
       try { tunnel.stop(); } catch { /* ignore */ }
     }
@@ -1944,7 +1985,8 @@ class LobbyHost extends EventEmitter {
   }
 
   resetToWaiting(reason) {
-    const launched = !this.turn || this.turn.phase === 'verified'; // else every PC stops at once
+    // Otherwise every PC stops at once.
+    const launched = this._recorder ? this.status === 'in_game' : !this.turn || this.turn.phase === 'verified';
     this.turn?.cancel(reason || 'Launch stopped');
     if (this.turn?.phase !== 'aborted') this.turn = null; // keep showing why a launch was aborted
     this.status = 'waiting';

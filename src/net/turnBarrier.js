@@ -7,11 +7,13 @@ const KEEP_TURNS = 64;
 /**
  * Watches the turns on the link between two SC2s, in one PC's tunnel, and can stop both SC2s at an
  * agreed turn: each PC then holds back what its own SC2 sends after that turn, so neither SC2 has
- * the turn after it from both players. Used while a replay is resumed.
+ * the turn after it from both players. Used while a replay is resumed. `recorder` (ResumeRecorder)
+ * gets every frame as well, held back or not.
  */
 class TurnBarrier {
-  constructor({ now = () => performance.now() } = {}) {
+  constructor({ now = () => performance.now(), recorder = null } = {}) {
     this._now = now;
+    this._recorder = recorder;
     this.reset();
   }
 
@@ -26,6 +28,7 @@ class TurnBarrier {
     this.stopTurn = null;
     this._lastTurnAt = this._now();
     this._error = null;
+    this._recorder?.reset();
   }
 
   _link(connId) {
@@ -34,6 +37,7 @@ class TurnBarrier {
   }
 
   _note(frame, inbound) {
+    this._recorder?.frame(frame, inbound);
     const turn = parseTurn(frame);
     if (!turn) return null;
     const newestKey = inbound ? 'received' : 'sent';

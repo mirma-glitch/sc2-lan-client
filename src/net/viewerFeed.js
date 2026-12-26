@@ -52,7 +52,8 @@ const listenTcp = (port) => new Promise((resolve, reject) => {
  *  - `failed` (Error): the history does not fit together.
  */
 class ViewerFeed extends EventEmitter {
-  constructor({ turnMs, members = ['host', 'guest'], firstPort = FIRST_PORT }) {
+  /** @param {boolean} [o.resumed]  a resumed match: the ResumeViewer says by `limit` how far to play */
+  constructor({ turnMs, members = ['host', 'guest'], firstPort = FIRST_PORT, resumed = false }) {
     super();
     this.turnMs = turnMs;
     this.name = NAME;
@@ -74,6 +75,8 @@ class ViewerFeed extends EventEmitter {
     this._next = null; // the turn to pass on next
     this._beginTurn = null; // the turn that started the clock, after loading
     this._viewerTurn = null; // the newest turn the viewer's SC2 has finished
+    this._limit = resumed ? null : Infinity; // no turn after this one is passed on; null: none after the start of the clock
+    this._waiting = []; // { check, resolve, reject }
     this._finished = false;
     this._stopped = false;
     this.ready = new Promise((resolve, reject) => { this._setReady = resolve; this._notReady = reject; });
@@ -121,6 +124,7 @@ class ViewerFeed extends EventEmitter {
   }
 
   _close() {
+    for (const { reject } of this._waiting.splice(0)) reject(new Error('the live view was stopped'));
     clearInterval(this._announcer);
     close(this._udp);
     close(this._server);
@@ -185,6 +189,33 @@ class ViewerFeed extends EventEmitter {
 
   /** The viewer's SC2 has loaded the map and is playing the match. */
   get playing() { return this._beginTurn !== null && this._viewerTurn >= this._beginTurn; }
+
+  /** The last turn to pass on for now. */
+  get limit() { return this._limit ?? this._beginTurn ?? Infinity; }
+
+  set limit(turn) {
+    this._limit = turn;
+    this._pump();
+  }
+
+  whenPlaying() { return this._when(() => this.playing); }
+
+  /** Every member's turns up to `turn` have arrived here. */
+  whenReceived(turn) { return this._when(() => this._all().every((m) => m.newest >= turn || m.gone)); }
+
+  _when(check) {
+    if (this._stopped) return Promise.reject(new Error('the live view was stopped'));
+    if (check()) return Promise.resolve();
+    return new Promise((resolve, reject) => { this._waiting.push({ check, resolve, reject }); });
+  }
+
+  _wake() {
+    this._waiting = this._waiting.filter(({ check, resolve }) => {
+      if (!check()) return true;
+      resolve();
+      return false;
+    });
+  }
 
   _all() { return Object.values(this._members); }
 
@@ -285,6 +316,7 @@ class ViewerFeed extends EventEmitter {
 
   _pump() {
     if (this._stopped || this._finished) return;
+    this._wake();
     try {
       if (this._next === null && this._join && this._playable()) this._admit();
       if (this._next !== null) this._play();
@@ -299,6 +331,7 @@ class ViewerFeed extends EventEmitter {
     for (;;) {
       this._passLeaves();
       const n = this._next;
+      if (n > this.limit) return undefined;
       const needed = this._all().filter((m) => !(m.gone && n > m.gone.last));
       if (!needed.length) return this._finish(false);
       // Nobody records a goodbye of the Lead Observer, and SC2 would wait for it on the result screen.

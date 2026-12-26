@@ -7,6 +7,8 @@
  * With --console the server logs to its terminal, so data/server.log is left alone.
  */
 
+if (!require('../src/nodeGuard').checkNode()) process.exit(1); // before anything that needs a newer Node.js
+
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -16,7 +18,6 @@ const { profileDirFor } = require('../src/appWindow');
 const ROOT = path.resolve(__dirname, '..');
 const LOG_PATH = path.join(ROOT, 'data', 'server.log');
 const EXIT = { ok: 0, error: 1, alreadyRunning: 10 };
-const MIN_NODE_MAJOR = 22;
 const PREPARE_LIMIT_MS = 12000; // an app that is quitting may need this long to let go of its port and log
 const START_LIMIT_MS = 20000;
 const POLL_MS = 250;
@@ -120,10 +121,6 @@ function openUi(port) {
 async function main([command, ...flags]) {
   const port = Number(process.env.SC2LAN_PORT || 7777);
   const logPath = flags.includes('--console') ? null : LOG_PATH;
-  if (parseInt(process.versions.node, 10) < MIN_NODE_MAJOR) {
-    console.error(`[ERROR] Node.js ${MIN_NODE_MAJOR} or later is required; this PC has ${process.versions.node}. Get it from https://nodejs.org/`);
-    return EXIT.error;
-  }
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error('[ERROR] SC2LAN_PORT must be a port number from 1 to 65535.');
     return EXIT.error;
