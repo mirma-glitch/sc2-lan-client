@@ -87,6 +87,9 @@ function resolveSc2Version(sc2Root, wantedName) {
   return (wantedName && versions.find((v) => v.name === wantedName)) || pickPreferredBaseVersion(versions) || versions[0];
 }
 
+const CLOCK_STOPPED_MS = 3000; // the game clock stood still this long: the player left the result screen
+const RESULT_SHOWN_MS = 15000; // how long the result stays when the game clock cannot be read
+
 /**
  * Manages launching SC2_x64.exe, connecting via s2clientprotocol,
  * creating/joining a LAN match, monitoring match completion, and saving replays.
@@ -109,6 +112,7 @@ class SC2MatchRunner extends EventEmitter {
     this.running = false;
     this._endedEmitted = false;
     this._stopRequested = false;
+    this._resultOpen = false;
     this._turnAbort = null; // AbortController of the running turn-interval helper
     this._turnResult = null; // its result promise
     this.nativeObserver = false; // this SC2 observes natively: no API, one resident helper
@@ -546,7 +550,12 @@ class SC2MatchRunner extends EventEmitter {
             }
           }
 
-          // Gracefully quit SC2_x64.exe and ensure the OS process closes so no black screen remains.
+          // Let the player see the result screen. Once they leave it, quit SC2_x64.exe and ensure the
+          // OS process closes: started through the API it has no menus, so only a black screen remains.
+          const myResult = results.find((r) => r.playerId === myPlayerId)?.resultName || 'Match over';
+          this.emit('status', { phase: 'ended', message: `${myResult}! Leave the match in StarCraft II to return to the lobby.` });
+          this._resultOpen = true;
+          await this._waitUntilResultClosed();
           try {
             await this.client.quit();
           } catch {
@@ -561,6 +570,7 @@ class SC2MatchRunner extends EventEmitter {
             myPlayerId,
             replayPath,
           });
+          this.emit('result_closed');
           return;
         }
       } catch {
@@ -574,6 +584,42 @@ class SC2MatchRunner extends EventEmitter {
     };
 
     this.pollTimer = setTimeout(pollOnce, 750);
+  }
+
+  /**
+   * Resolves once the player has left the result screen, closed SC2, or pressed Stop. The API says
+   * `ended` before and after, and RequestObservation or RequestGameInfo would crash SC2 after. But the
+   * game clock runs on behind the result screen, and stops for good when the player leaves it.
+   */
+  async _waitUntilResultClosed() {
+    const shownAt = Date.now();
+    let clock = null;
+    let movedAt = shownAt;
+    while (this.running && !this._stopRequested && this.client && !this.client.closed) {
+      try {
+        const { status } = await this.client.ping();
+        if (status !== Status.ended) return;
+      } catch {
+        return; // SC2 is gone
+      }
+      const now = await this._readGameClock();
+      if (now !== null && now !== clock) {
+        clock = now;
+        movedAt = Date.now();
+      }
+      if (Date.now() - movedAt > (clock === null ? RESULT_SHOWN_MS : CLOCK_STOPPED_MS)) return;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+
+  /** Seconds on the game clock, from SC2's own local status page; null when it does not answer. */
+  async _readGameClock() {
+    try {
+      const res = await fetch('http://127.0.0.1:6119/game/displayTime', { signal: AbortSignal.timeout(2000) });
+      return (await res.json()).displayTime ?? null;
+    } catch {
+      return null;
+    }
   }
 
   _waitForExitOrKill(timeoutMs = 700) {
@@ -639,6 +685,10 @@ class SC2MatchRunner extends EventEmitter {
   async stop() {
     if (this.nativeObserver) return this.abortLaunch(); // it would not answer leaveGame or quit
     this._stopRequested = true;
+    if (this._resultOpen && this.running) { // the match is over: the monitor closes SC2 and reports the result
+      await new Promise((resolve) => { this.once('result_closed', resolve); });
+      return undefined;
+    }
     this._endedEmitted = true;
     if (this.client && !this.client.closed) {
       try {
