@@ -145,6 +145,7 @@ class ConfigStore {
     return [...this.history];
   }
 
+  /** Should writing fail, the record still shows until the app stops, and the next write includes it. */
   addMatchRecord(record) {
     this.history.unshift({
       id: Date.now().toString(36),
@@ -152,6 +153,17 @@ class ConfigStore {
       ...record,
     });
     if (this.history.length > 100) this.history.length = 100;
+    this._saveHistory();
+  }
+
+  updateMatchRecord(id, fields) {
+    const record = this.history.find((r) => r.id === id);
+    if (!record) return;
+    Object.assign(record, fields);
+    this._saveHistory();
+  }
+
+  _saveHistory() {
     fs.writeFileSync(this.historyPath, JSON.stringify(this.history, null, 2), 'utf8');
   }
 }

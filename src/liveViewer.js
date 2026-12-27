@@ -31,6 +31,7 @@ class LiveViewer {
     this.path = null;
     this._socketReader = new StreamReader();
     this._timer = null;
+    this.closing = Promise.resolve(); // the last view's SC2 is gone
   }
 
   get active() { return Boolean(this.session); }
@@ -214,7 +215,7 @@ class LiveViewer {
     clearInterval(this._timer);
     clearTimeout(this._cameraTimer);
     session.feed.stop();
-    session.runner.abortLaunch().catch(() => {}); // it answers no API request, so end the process
+    this.closing = Promise.all([this.closing, session.runner.abortLaunch().catch(() => {})]); // it answers no API request, so end the process
     this.onRunner(null, message, failed);
     this.onView(null);
   }

@@ -11,6 +11,7 @@ const { RESUME_PROTOCOL } = require('../src/sc2/resumeCoordinator');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { LocalAppDaemon } = require('../src/server');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
+const { ResumePlayer } = require('../src/sc2/resumePlayer');
 const { Status } = require('../src/proto/sc2proto');
 const { hashFileSha256 } = require('../src/sc2/detector');
 const { makeReplay } = require('./helper/replayFixture');
@@ -275,6 +276,109 @@ test('two apps: the host leads both players to a live match, and its end returns
   assert.ok(lobby.getState().resume, 'the same replay can be resumed again');
 });
 
+/** Real match runners and ResumePlayers on both PCs, on fake SC2s. `games`: every SC2 started, in order. */
+async function twoRealApps(t) {
+  const games = [];
+  const begin = (runner) => {
+    const game = { runner, open: true, status: Status.in_game, openAtStart: games.filter((g) => g.open && g.runner.config.playerName === runner.config.playerName).length };
+    runner.running = true;
+    runner.proc = Object.assign(new EventEmitter(), { pid: 1, exitCode: null, signalCode: null, kill() { game.open = false; this.exitCode = 1; this.emit('exit', 1); } });
+    runner.client = {
+      closed: false,
+      ping: async () => ({ status: game.status }),
+      observation: async () => ({ observation: { playerResult: [{ playerId: 1, resultName: 'Victory' }, { playerId: 2, resultName: 'Defeat' }] } }),
+      leaveGame: async () => {},
+      quit: async () => { setImmediate(() => { game.open = false; if (runner.proc) runner.proc.exitCode = 0; }); },
+      close() { this.closed = true; },
+    };
+    let clock = 60;
+    runner._readGameClock = async () => clock++; // everybody stays on the result screen
+    games.push(game);
+  };
+  t.mock.method(SC2MatchRunner.prototype, 'launchMatch', async function launchMatch({ isHost, mapName, slots, mySlot }) {
+    begin(this);
+    if (isHost) this.emit('created', { mapName });
+    this._startMatchMonitor({ mapName, autoSaveReplay: false, myPlayerId: slots.findIndex((s) => s.peerId === mySlot.peerId) + 1 });
+  });
+  t.mock.method(SC2MatchRunner.prototype, 'startForResume', async function startForResume() {
+    begin(this);
+    return { pid: 1, baseBuild: 98745, client: this.client };
+  });
+  const { call } = ResumePlayer.prototype;
+  t.mock.method(ResumePlayer.prototype, 'call', async function fakeCall(step, args) {
+    const s = this._s ??= { loop: 0, sent: 2, held: null };
+    if (step === 'start') {
+      this.replayPath = replayPath; // Bob's copy was never written, see twoApps()
+      this._verifyHash = () => ({ ok: true });
+      this._createHelper = () => ({ start: async () => {}, ask: async () => ({}), close() {} });
+    }
+    if (step === 'start' || step === 'go') await call.call(this, step, args);
+    if (step === 'step') { s.loop += args.count; s.sent += args.count; }
+    if (step === 'hold') s.held = args.stopTurn;
+    if (step === 'waitStop') { s.loop = args.loop; s.sent = s.held + 1; }
+    return { loop: s.loop, left: 0, sent: s.sent, received: s.sent, recent: Array.from({ length: Math.min(20, s.sent) }, (_, i) => [s.sent - i, 1, 1]) };
+  });
+  const apps = await twoApps(t);
+  const replayPath = apps.lobby.resume.fullPath;
+  for (const app of [apps.alice, apps.bob]) {
+    delete app._createResumePlayer; // the real one
+    app.history = [];
+    app.configStore.addMatchRecord = (r) => app.history.push(r);
+  }
+  const { alice, bob, lobby } = apps;
+  const play = async () => {
+    const before = games.length;
+    await alice._hostLaunchMatch();
+    await until(() => games.length === before + 2 && lobby.status === 'in_game' && alice.matchRunner && bob.matchRunner && [alice, bob].every((a) => a.matchRunner.live !== false), 'both in the match');
+    assert.deepEqual(games.slice(before).map((g) => g.openAtStart), [0, 0], 'never two SC2s on one PC');
+    return games.slice(before);
+  };
+  const decide = async (pair) => {
+    const count = [alice.history.length + 1, bob.history.length + 1];
+    for (const g of pair) g.status = Status.ended;
+    await until(() => lobby.status === 'waiting', 'the lobby is open again');
+    await until(() => alice.history.length === count[0] && bob.history.length === count[1], 'both have it in their history');
+    assert.deepEqual(pair.map((g) => g.open), [true, true], 'both still look at the result');
+  };
+  return { ...apps, games, play, decide };
+}
+
+test('two apps: normal, Rehost, Rehost, normal: each starts while both still look at the last result', async (t) => {
+  const { alice, bob, lobby, play, decide } = await twoRealApps(t);
+  const { resume } = lobby;
+  let old = [];
+  let played = 0;
+  for (const rehost of [false, true, true, false]) {
+    await bob._handleLobbyAction({ action: 'set_ready', ready: false });
+    lobby.setResume(rehost ? { fileName: resume.fileName, fullPath: resume.fullPath, loop: 6000, countdownSeconds: 0 } : null);
+    await until(() => bob.guestLobbyState.resume?.sha256 === lobby.resume?.sha256 && (!rehost || [...lobby.peers.values()][0].files.replay === 'ok'), 'the choice');
+    await bob._handleLobbyAction({ action: 'set_ready', ready: true });
+    await alice._handleLobbyAction({ action: 'set_ready', ready: true });
+    await until(() => lobby.getLaunchReadiness().canLaunch, `ready: ${lobby.getLaunchReadiness().blocker}`);
+
+    const now = await play();
+    assert.ok([alice, bob].every((a) => a.matchRunner instanceof ResumePlayer === rehost));
+    assert.deepEqual(old.map((g) => g.open), old.map(() => false));
+    const tunnels = [bob.guestTunnel, ...lobby.tunnels.values()];
+    assert.equal(Boolean(bob.guestTunnel), rehost, 'two normal players on one PC need none');
+    if (old.length) await new Promise((r) => { setTimeout(r, 1300); }); // whatever the old SC2s still had to say
+    assert.equal(lobby.status, 'in_game');
+    assert.deepEqual(now.map((g) => g.open), [true, true]);
+    assert.ok(alice.matchRunner && bob.matchRunner);
+    assert.deepEqual([bob.guestTunnel, ...lobby.tunnels.values()], tunnels);
+    assert.ok(tunnels.every((x) => !x?.closed));
+    assert.deepEqual([alice.history.length, bob.history.length], [played, played], 'each match once');
+    await decide(now);
+    assert.match(alice.statuses.at(-1), /ended: Victory!/);
+    assert.match(bob.statuses.at(-1), /ended: Defeat!/);
+    old = now;
+    played += 1;
+  }
+  await Promise.all([alice._stopMatch(), bob._stopMatch()]);
+  assert.deepEqual(old.map((g) => g.open), [false, false]);
+  assert.deepEqual([alice.history.length, bob.history.length, alice.matchRunner, bob.matchRunner], [4, 4, null, null]);
+});
+
 test('two apps: an error on the other PC stops both, says why, and the lobby can launch again', async (t) => {
   let fail = true;
   const { alice, bob, lobby, ready } = await twoApps(t, { step: (step) => { if (step === 'load' && fail) throw Object.assign(new Error('the map is not on this PC'), { fatal: true }); } });
@@ -334,16 +438,21 @@ function endingRunner({ quits, status = Status.ended }) {
   return { runner, log, ended: new Promise((r) => { runner.once('ended', r); }) };
 }
 
-test('end of a match: SC2 is asked to quit; one that does not is ended within seconds', async () => {
-  for (const quits of [true, false]) {
+test('end of a match: once the player has left the result or pressed Stop, SC2 is asked to quit; one that does not is ended within seconds', async () => {
+  await Promise.all([[true, 'left'], [true, 'stop'], [false, 'left'], [false, 'stop']].map(async ([quits, how]) => {
     const { runner, log, ended } = endingRunner({ quits });
-    const at = Date.now();
     runner.monitorResumed({ mapName: 'x', myPlayerId: 1 });
+    await new Promise((r) => { runner.once('decided', r); });
+    await new Promise((r) => { setTimeout(r, 300); });
+    assert.deepEqual(log, [], 'the result stays open');
+    const at = Date.now();
+    if (how === 'stop') runner.stop();
+    else runner.client.ping = async () => ({ status: Status.launched });
     assert.equal((await ended).reason, 'match_completed');
     assert.equal(log[0], 'quit');
     assert.equal(log.includes('kill'), !quits);
     assert.ok(Date.now() - at < 5000);
-  }
+  }));
 });
 
 test('stopping: leaves the match, asks SC2 to quit, and only then ends it', async () => {

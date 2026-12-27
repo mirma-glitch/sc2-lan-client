@@ -30,6 +30,10 @@ const NO_DELAY = { medianMs: 0, p90Ms: 0 };
 // After the match, the other player still needs the Virtual Observer's turns until their SC2 is
 // done: under a second if we left properly, about 14 s if our SC2 crashed. A new launch cuts it short.
 const LINGER_MS = 20000;
+// After a match that was played, both players may stay on the result screen, and an SC2 that loses the
+// connection there stops. The connection ends once both SC2s are closed or a new launch starts; this is
+// only for a player's PC that never says so. A result screen itself stays open for 10 minutes at most.
+const PLAYED_LINGER_MS = 11 * 60 * 1000;
 const LEAD_NAME = 'LeadObs'; // as viewers see it in their SC2
 const LEAD_SETTLE_MS = 300; // between its first turn and the next member's join, as tested
 // A Caster further behind the match than this would show the others an old place on the map. The
@@ -135,6 +139,9 @@ class LobbyHost extends EventEmitter {
     this.observerInterface = observerInterface ? this._buildInterfaceMeta(observerInterface) : null;
     this.resume = null; // the replay to resume instead of starting a new match; see setResume()
     this.resumePeer = null; // RemoteResumePlayer while it is being resumed
+    this.launchId = null; // of the newest launch
+    this._sc2Open = new Set(); // the players of that launch whose SC2 is not known to be closed: 'host' and peer IDs
+    this._lingering = null; // see _lingerAfterMatch(): { virtual }
     this._recorder = null; // ResumeRecorder of the current resumed match: what its viewers are sent
     this.slots = this._createInitialSlots(maxPlayers, hostName);
     this.spectators = []; // [{ peerId, name, role: 'observer'|'caster'|'referee', isHost, mapSynced, modSynced, pingMs, guestUnlockBlocked }]
@@ -482,6 +489,11 @@ class LobbyHost extends EventEmitter {
         return;
       }
 
+      if (msg.type === 'sc2_closed') {
+        this.sc2Closed(peerId, msg.launchId);
+        return;
+      }
+
       if (msg.type === 'lobby_ping') {
         ws.send({ type: 'lobby_pong', ts: msg.ts });
         return;
@@ -601,6 +613,7 @@ class LobbyHost extends EventEmitter {
         try { tunnel.stop(); } catch { /* ignore */ }
         this.tunnels.delete(peerId);
       }
+      this.sc2Closed(peerId, this.launchId); // or nobody would ever say so
 
       this._forgetViewer(peerId);
 
@@ -1553,20 +1566,38 @@ class LobbyHost extends EventEmitter {
   }
 
   /**
-   * Keeps the observer and the players' connection for a moment after a match, because the other
-   * player's SC2 stops without the observer's turns. False: nothing needs that.
+   * Keeps the observer and the players' connection after a match, because the other player's SC2
+   * stops without them. False: nothing needs that. Only stopTunnels() ends it, whoever calls that.
+   * @param {boolean} played  the match was played: also without an observer, and until both SC2s are closed
    */
-  _lingerAfterMatch() {
+  _lingerAfterMatch(played) {
     if (this._lingering) return true;
     const { virtual } = this;
-    if (!virtual?.observer.started || virtual.observer.stopped) return false;
+    const observed = Boolean(virtual?.observer.started && !virtual.observer.stopped);
+    if (!observed && !(played && this.tunnels.size)) return false;
+    if (played && !this._sc2Open.size) return false;
+    if (!observed) this._stopVirtualObserver();
     this.virtual = null;
-    this._lingering = virtual;
-    const done = () => { if (this._lingering === virtual) this.stopTunnels(); };
-    this._lingerTimer = setTimeout(done, LINGER_MS);
+    const lingering = { virtual: observed ? virtual : null };
+    this._lingering = lingering;
+    const done = () => { if (this._lingering === lingering) this.stopTunnels(); };
+    this._lingerTimer = setTimeout(done, played ? PLAYED_LINGER_MS : LINGER_MS);
     this._lingerTimer.unref();
-    virtual.observer.once('closed', done);
+    if (observed) virtual.observer.once('closed', done);
     return true;
+  }
+
+  /** A player's SC2 of this launch is gone. Reports about an older launch change nothing. */
+  sc2Closed(peerId, launchId) {
+    if (!launchId || launchId !== this.launchId) return;
+    this._sc2Open.delete(peerId);
+    if (this._lingering && !this._sc2Open.size) this.stopTunnels();
+  }
+
+  /** The match of this launch is over, so the lobby is open again, whether or not players still look at the result. */
+  endMatch(launchId, reason) {
+    if (launchId !== this.launchId || this.status === 'waiting') return;
+    this.resetToWaiting(reason, { played: this.status === 'in_game' });
   }
 
   // --- Viewers: spectators whose own SC2 plays the Virtual Observer's match history ---
@@ -1818,6 +1849,8 @@ class LobbyHost extends EventEmitter {
     const sc2HostSlot = this.slots.find((s) => s.peerId === assignment.sc2MatchHostPeerId);
 
     const launchId = crypto.randomBytes(6).toString('hex');
+    this.launchId = launchId;
+    this._sc2Open = new Set(humanPlayerSlots.map((s) => s.peerId));
     const wanUdpBase = basePort + 8; // 5685
     const { needed, reasons } = this._checkLiveViewing();
     for (const spec of this.spectators) {
@@ -1927,7 +1960,8 @@ class LobbyHost extends EventEmitter {
             }
             this._setConnectionPath(peerId, stats.path);
             const found = this._findPeerEntry(peerId);
-            if (found) this._updatePing(found.entry, stats.pingMs);
+            // After the match the relayed guest's own rare pings are enough: every change here would go through the relay.
+            if (found && !(isRelay && this.status === 'waiting')) this._updatePing(found.entry, stats.pingMs);
             this.emit('tunnel_stats', { peerId, peerName: peer.name, ...stats });
           },
         });
@@ -1988,7 +2022,7 @@ class LobbyHost extends EventEmitter {
 
   stopTunnels() {
     clearTimeout(this._lingerTimer);
-    if (this._lingering) this._stopVirtualObserver(this._lingering);
+    if (this._lingering?.virtual) this._stopVirtualObserver(this._lingering.virtual);
     this._lingering = null;
     this._stopVirtualObserver();
     this._recorder?.end();
@@ -1999,7 +2033,8 @@ class LobbyHost extends EventEmitter {
     this.tunnels.clear();
   }
 
-  resetToWaiting(reason) {
+  /** @param {boolean} [o.played]  the match was played, see _lingerAfterMatch() */
+  resetToWaiting(reason, { played = false } = {}) {
     // Otherwise every PC stops at once.
     const launched = this._recorder ? this.status === 'in_game' : !this.turn || this.turn.phase === 'verified';
     this.turn?.cancel(reason || 'Launch stopped');
@@ -2009,7 +2044,7 @@ class LobbyHost extends EventEmitter {
     this._liveLaunch = null; // viewers who are behind still get the rest
     if (!launched) this._stopAllViewers(reason || 'Launch stopped');
     this._syncViewers({ retryPaths: true });
-    if (!launched || !this._lingerAfterMatch()) this.stopTunnels();
+    if (!launched || !this._lingerAfterMatch(played)) this.stopTunnels();
     for (const s of this.slots) {
       s.lastUnlockResult = null;
     }

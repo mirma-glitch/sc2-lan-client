@@ -562,6 +562,26 @@ test('in a relayed match both PCs and a viewer can get TURN credentials from the
   assert.ok(lobby.chat.some((c) => /goes through a TURN relay/.test(c.text)));
 });
 
+test('a connection that stays for the result screens costs the relay nothing', async (t) => {
+  const s = await setup(t);
+  const { worker, bob, lobby } = s;
+  await launch(t, s);
+  const tunnel = lobby.tunnels.get(bob.guestPeerId);
+  lobby.turn = null; // without an SC2 nothing can verify it, and the launch would count as aborted
+  lobby.endMatch(lobby.launchId, 'Match finished.');
+  await pass(t, 1000);
+  assert.deepEqual([lobby.status, tunnel.closed, lobby.tunnels.get(bob.guestPeerId)], ['waiting', false, tunnel]);
+  const before = worker.messages.length;
+  for (let i = 0; i < 20; i++) tunnel.onStats({ mode: 'direct_udp_fec', pingMs: 20 + 10 * (i % 2), recoveredPackets: 0 });
+  await new Promise(setImmediate);
+  assert.equal(worker.messages.length, before);
+  lobby.sc2Closed('host', lobby.launchId);
+  assert.equal(tunnel.closed, false);
+  bob._sendToHost({ type: 'sc2_closed', launchId: lobby.launchId });
+  await pass(t, 500);
+  assert.equal(tunnel.closed, true, 'both SC2s are closed');
+});
+
 /** Real match runners on a fake SC2, whose game clock runs until the player leaves the result screen. */
 function fakeSc2(t) {
   const games = [];

@@ -64,7 +64,8 @@ const { version: APP_VERSION } = require('../package.json');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const UI_PORT = parseInt(process.env.SC2LAN_PORT || '7777', 10);
 
-const RUNNER_STOP_LIMIT_MS = 6000; // on quitting: then SC2 is ended by force
+const RUNNER_STOP_LIMIT_MS = 6000; // on quitting, Stop, or a new match: then SC2 is ended by force
+const TUNNEL_DRAIN_MS = 1000; // for the last thing our SC2 said: that it leaves
 const UI_GONE_GRACE_MS = 2500; // a reload (F5) reconnects sooner; the launcher may be opening the next window
 const UI_GONE_POLL_MS = 250;
 const NETWORK_CLEANUP_LIMIT_MS = 1500; // closing the app must not wait for a slow relay or router
@@ -164,6 +165,7 @@ class LocalAppDaemon {
     this._guestTurn = null; // this PC's part of the lobby host's launch: { launchId, prepareMsg, turnMs, aborted, native }
     this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
     this._guestHelperProbePromise = null;
+    this._closingOld = null; // while SC2s from before the current launch are being closed: a promise
     this.liveView = null; // this PC as a viewer: { state, behindMs }
     this.liveViewer = this._createLiveViewer();
   }
@@ -743,20 +745,7 @@ class LocalAppDaemon {
       }
 
       if (req.method === 'POST' && pathname === '/api/match/stop') {
-        if (this.matchRunner) {
-          const runner = this.matchRunner;
-          await runner.stop();
-          this.matchRunner = null;
-          if (this.liveViewer.active) this.liveViewer.leave();
-        }
-        this._guestTurn = null;
-        this.lastUnlockResult = null;
-        this.activeIsSc2Guest = false;
-        this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
-        this._setMatchStatus('idle', 'Match stopped');
-        if (this.role === 'host' && this.lobbyHost) {
-          this.lobbyHost.resetToWaiting('Match ended by host.');
-        }
+        await this._stopMatch();
         return this._sendJson(res, 200, { ok: true });
       }
 
@@ -1183,7 +1172,7 @@ class LocalAppDaemon {
           this.liveViewer.stopped(msg);
         } else if (msg.type === 'launch_prepare') {
           this.liveViewer.leave('A new match is starting');
-          this._closeLastResult(); // starting SC2 waits for it, the next messages must not
+          this._closeOldSc2(); // starting SC2 waits for it, the next messages must not
           this._stopGuestTunnels();
           this._setConnectionPath(null);
           this._guestTurn = { launchId: msg.launchId, prepareMsg: null, turnMs: DEFAULT_TURN_MS, aborted: false, native: null };
@@ -1208,7 +1197,7 @@ class LocalAppDaemon {
           // (due to SAC Auto-Swap OR being placed in Player 1), run RequestCreateGame here!
           if (msg.sc2Role === 'host' || msg.swapSc2Host) {
             this._guestLaunchAsSc2Host(msg).catch((err) => {
-              this._setMatchStatus('error', err.message || 'Failed to launch SC2 as match host');
+              if (!err.outdated) this._setMatchStatus('error', err.message || 'Failed to launch SC2 as match host');
             });
           }
         } else if (msg.type === 'launch_join') {
@@ -1622,18 +1611,65 @@ class LocalAppDaemon {
 
   // --- Match Launch Orchestration ---
 
-  /** Closes SC2 if it still shows the last result, so that a new match never runs next to it. */
-  async _closeLastResult() {
-    if (this.matchRunner?.matchOver) {
-      const runner = this.matchRunner;
-      this.matchRunner = null; // its 'ended' then only goes into the history
-      this._closingResult = runner.stop().catch(() => {});
+  /** Ends a match on this PC: by force if its SC2 does not go in time. Never rejects. */
+  async _endRunner(runner) {
+    if (!await settleWithin(runner.stop(), RUNNER_STOP_LIMIT_MS)) await settleWithin(runner.abortLaunch(), 1000);
+  }
+
+  /**
+   * Closes an SC2 that is still open from before, usually on the result screen, so that a new match
+   * never runs next to it. From here on that SC2 only reports into the match history.
+   * Every start of an SC2 waits for the returned promise. It never rejects and takes a few seconds at most.
+   */
+  _closeOldSc2() {
+    const runner = this.matchRunner;
+    if (runner && !this.liveViewer.active) {
+      this.matchRunner = null;
+      const closing = Promise.all([this._closingOld, this._endRunner(runner)]).then(() => {
+        if (this._closingOld === closing) this._closingOld = null;
+      });
+      this._closingOld = closing;
     }
-    await this._closingResult;
+    return Promise.all([this._closingOld, this.liveViewer.closing]);
+  }
+
+  /** For a launch on the guest's PC. Throws if another launch, Stop or leaving the lobby came in between. */
+  async _makeRoomForSc2() {
+    const turn = this._guestTurn;
+    await this._closeOldSc2();
+    if (this._guestTurn !== turn) throw Object.assign(new Error('Launch was cancelled'), { outdated: true });
+  }
+
+  /** The Stop button. */
+  async _stopMatch() {
+    const runner = this.matchRunner;
+    const turn = this._guestTurn;
+    const wasOver = Boolean(runner?.matchOver);
+    if (runner) {
+      await this._endRunner(runner);
+      if (this.matchRunner === runner) this.matchRunner = null;
+      if (turn?.launchId) this._sendToHost({ type: 'sc2_closed', launchId: turn.launchId });
+      if (this.matchRunner || (this._guestTurn && this._guestTurn !== turn)) return; // a new launch is not ours to end
+      if (this.liveViewer.active) this.liveViewer.leave();
+    }
+    this._guestTurn = null;
+    this.lastUnlockResult = null;
+    this.activeIsSc2Guest = false;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+    if (!wasOver || this.matchStatus.phase !== 'idle') this._setMatchStatus('idle', 'Match stopped'); // else it says the result
+    if (this.role === 'host' && this.lobbyHost && this.lobbyHost.status !== 'waiting') {
+      const lobby = this.lobbyHost;
+      lobby.sc2Closed('host', lobby.launchId);
+      lobby.resetToWaiting('Match ended by host.', { played: lobby.status === 'in_game' });
+    }
   }
 
   async _hostLaunchMatch() {
-    if (this.lobbyHost?.getLaunchReadiness().canLaunch) await this._closeLastResult();
+    const { lobbyHost } = this;
+    if (this.role === 'host' && lobbyHost?.getLaunchReadiness().canLaunch) {
+      await this._closeOldSc2();
+      if (this.lobbyHost !== lobbyHost) throw new Error('The lobby was closed.');
+    }
     if (this.role !== 'host' || !this.lobbyHost) {
       throw new Error('Only the lobby host can launch the match.');
     }
@@ -1653,25 +1689,23 @@ class LocalAppDaemon {
     this.lastUnlockResult = this.activeIsSc2Guest ? { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() } : null;
     this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: this.activeIsSc2Guest });
 
+    const lobby = this.lobbyHost;
     runner.on('unlock_result', (res) => {
+      if (this.matchRunner !== runner) return;
       this.lastUnlockResult = res;
       this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
       this.lobbyHost?.setHostUnlockResult(res);
     });
-    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
-    runner.on('ended', (info) => {
-      const current = this.matchRunner === runner; // false: a new match has replaced it
-      this._onMatchEnded(launchPayload.map.name, launchPayload.slots, info, current);
-      if (current) this.lobbyHost?.resetToWaiting('Match finished. Returned to lobby.');
-    });
+    this._followMatch(runner, launchPayload);
+    this._followForLobby(runner, lobby, launchPayload);
     runner.on('error', (err) => {
+      if (this.matchRunner !== runner) return;
       this._setMatchStatus('error', err.message || 'SC2 launch error');
       this.lobbyHost?.resetToWaiting(`Launch error: ${err.message}`);
     });
 
     const hostMySlot = launchPayload.slots.find((s) => s.peerId === 'host') || launchPayload.slots[0];
 
-    const lobby = this.lobbyHost;
     runner.on('turn_result', (res) => lobby.turn?.report('host', res));
     const launchFailed = (err) => {
       if (this.matchRunner !== runner) return; // already stopped or aborted
@@ -1704,6 +1738,7 @@ class LocalAppDaemon {
     });
 
     runner.timing = lobby.timing ?? null;
+    runner.link = [...(lobby.tunnels?.values() ?? [])][0] ?? null; // there is only one other player
 
     if (launchPayload.swapSc2Host) {
       // Decoupled SC2 Match Host: remote peer calls CreateGame, Lobby Host joins as SC2 Guest + unlocks input!
@@ -1783,14 +1818,12 @@ class LocalAppDaemon {
     this.lastUnlockResult = null;
     this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: this.activeIsSc2Guest });
     player.on('unlock_result', (res) => {
+      if (this.matchRunner !== player) return;
       this.lastUnlockResult = res;
       this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
       sendUnlock(res);
     });
-    player.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
-    player.on('ended', (info) => {
-      if (this.matchRunner === player) this._onMatchEnded(map.name, slots, info);
-    });
+    this._followMatch(player, { map, slots });
     return player;
   }
 
@@ -1828,10 +1861,8 @@ class LocalAppDaemon {
       remote.close();
       if (lobby.resumePeer === remote) lobby.resumePeer = null;
     };
-    player.on('ended', () => {
-      done();
-      if (this.lobbyHost === lobby) lobby.resetToWaiting('Match finished. Returned to lobby.');
-    });
+    player.on('ended', done);
+    this._followForLobby(player, lobby, launchPayload);
 
     coordinator.run().then(() => {
       done(); // each PC now watches its own SC2, as in a normal match
@@ -1869,6 +1900,7 @@ class LocalAppDaemon {
     if (!this.guestSyncedReplayPath || this.guestLobbyState?.resume?.sha256 !== resume.sha256) throw fatal(`${resume.fileName} is not on this PC`);
     const config = this.configStore.get();
     const mapPath = await this._guestMapPath(map);
+    await this._makeRoomForSc2().catch((err) => { throw fatal(err.message); });
     const tunnel = await this._ensureGuestTunnel(msg);
     if (this._guestTurn?.launchId !== launchId || this._guestTurn.aborted || !tunnel) throw fatal('Launch was cancelled');
     const player = this._createResumePlayer({
@@ -1886,7 +1918,7 @@ class LocalAppDaemon {
     };
     player.on('lost', lost);
     player.on('cancelled', lost);
-    player.on('ended', () => this._stopGuestTunnels());
+    this._followForGuest(player, msg);
     return player;
   }
 
@@ -1939,6 +1971,7 @@ class LocalAppDaemon {
   _guestLaunchFailed({ launchId, turnMs }, err, fallbackText) {
     const turn = this._guestTurn;
     if (turn?.launchId === launchId && turn.aborted) return; // already reported
+    if (err.outdated) return; // and whatever came in between has its own status
     const message = err.message || fallbackText;
     if (isScaledTurn(turnMs) || turn?.native) this._sendTurn('turn_result', launchId, { ok: false, turnMs: null, error: message });
     this._setMatchStatus('error', message);
@@ -2005,6 +2038,7 @@ class LocalAppDaemon {
     const timing = this.guestTunnel?.closed === false ? this.guestTunnel.timing : null; // none on the same PC
     timing?.agree({ turnMs });
     runner.timing = timing;
+    runner.link = this.guestTunnel; // null on the same PC
   }
 
   async _ensureGuestTunnel(launchMsg) {
@@ -2095,7 +2129,7 @@ class LocalAppDaemon {
       ...launchMsg.slots.filter((s) => s !== mySlot),
     ];
 
-    await this._closeLastResult();
+    await this._makeRoomForSc2();
     await this._ensureGuestTunnel(launchMsg);
     this._assertGuestLaunch(launchMsg);
 
@@ -2108,6 +2142,7 @@ class LocalAppDaemon {
     this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
 
     runner.on('unlock_result', (res) => {
+      if (this.matchRunner !== runner) return;
       this.lastUnlockResult = res;
       this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
       if (this.guestWs && this.guestWs.readyState === 1) {
@@ -2116,18 +2151,15 @@ class LocalAppDaemon {
         } catch { /* ignore */ }
       }
     });
-    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
+    this._followMatch(runner, launchMsg);
+    this._followForGuest(runner, launchMsg);
     runner.on('created', () => {
       if (this.guestWs && this.guestWs.readyState === 1) {
         this.guestWs.send(JSON.stringify({ type: 'sc2_game_created' }));
       }
     });
-    runner.on('ended', (info) => {
-      const current = this.matchRunner === runner; // false: a new match has replaced it
-      if (current) this._stopGuestTunnels();
-      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info, current);
-    });
     runner.on('error', (err) => {
+      if (this.matchRunner !== runner) return;
       this._stopGuestTunnels();
       this._setMatchStatus('error', err.message || 'SC2 error');
     });
@@ -2161,7 +2193,7 @@ class LocalAppDaemon {
         race: config.defaultRace || 'Random',
       };
 
-    await this._closeLastResult();
+    await this._makeRoomForSc2();
     // Reuse pre-warmed direct UDP tunnel (or start it now if not already running)
     await this._ensureGuestTunnel(launchMsg);
     this._assertGuestLaunch(launchMsg);
@@ -2175,6 +2207,7 @@ class LocalAppDaemon {
     this._broadcastUi({ type: 'unlock_result', unlockResult: this.lastUnlockResult, activeIsSc2Guest: true });
 
     runner.on('unlock_result', (res) => {
+      if (this.matchRunner !== runner) return;
       this.lastUnlockResult = res;
       this._broadcastUi({ type: 'unlock_result', unlockResult: res, activeIsSc2Guest: this.activeIsSc2Guest });
       if (this.guestWs && this.guestWs.readyState === 1) {
@@ -2183,13 +2216,10 @@ class LocalAppDaemon {
         } catch { /* ignore */ }
       }
     });
-    runner.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
-    runner.on('ended', (info) => {
-      const current = this.matchRunner === runner; // false: a new match has replaced it
-      if (current) this._stopGuestTunnels();
-      this._onMatchEnded(launchMsg.map.name, launchMsg.slots, info, current);
-    });
+    this._followMatch(runner, launchMsg);
+    this._followForGuest(runner, launchMsg);
     runner.on('error', (err) => {
+      if (this.matchRunner !== runner) return;
       this._stopGuestTunnels();
       this._setMatchStatus('error', err.message || 'SC2 error');
     });
@@ -2235,6 +2265,7 @@ class LocalAppDaemon {
       createRunner,
       createResumeViewer: () => new ResumeViewer({ createRunner }),
       prepareFiles: async ({ map, observerInterface, resume }) => {
+        await Promise.all([this._closingOld, this.liveViewer.closing]); // one SC2 at a time
         if (resume && (!this.guestSyncedReplayPath || this.guestLobbyState?.resume?.sha256 !== resume.sha256)) throw new Error(`${resume.fileName} is not on this PC`);
         const observerInterfacePath = observerInterface ? await this._syncGuestInterface(observerInterface).catch(() => null) : null;
         return { mapFullPath: await this._guestMapPath(map), observerInterfacePath, replayPath: resume ? this.guestSyncedReplayPath : null };
@@ -2253,6 +2284,7 @@ class LocalAppDaemon {
   }
 
   _watchLive(msg) {
+    if (this.matchRunner?.matchOver) this._closeOldSc2(); // they played the last match and watch this one
     if (this.matchRunner && !this.liveViewer.active) {
       this.liveViewer.send({ type: 'observer_left', stream: msg.stream, failed: true, reason: 'StarCraft II is already in use on their PC' });
       return;
@@ -2260,28 +2292,93 @@ class LocalAppDaemon {
     this.liveViewer.launch(msg);
   }
 
-  _onMatchEnded(mapName, slots, info, current = true) {
-    if (current) {
-      this.matchRunner = null;
-      this._guestTurn = null;
-      this.lastUnlockResult = null;
-      this.activeIsSc2Guest = false;
-      this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
-    }
-    const myResult = (info.results || []).find((r) => r.playerId === info.myPlayerId);
-    const outcome = myResult?.resultName || (info.reason === 'process_exit' ? 'Closed' : 'Completed');
+  // --- The end of a match (events: see SC2MatchRunner) ---
 
-    this.configStore.addMatchRecord({
+  /** Its status and result, for a match that this PC plays. One that a newer match has replaced only reaches the history. */
+  _followMatch(runner, { map, slots }) {
+    const current = () => this.matchRunner === runner;
+    let recordId = null;
+    runner.on('status', (st) => { if (current()) this._setMatchStatus(st.phase, st.message, st); });
+    runner.on('decided', (info) => {
+      recordId = this._recordMatch(map.name, slots, info);
+      if (current() && this.role === 'guest') this._askHost();
+      this._broadcastUi(this._getFullSnapshot());
+    });
+    runner.on('replay', ({ replayPath, error }) => {
+      if (error) {
+        console.warn(`[SC2 LAN Client] The replay was not saved: ${error}`);
+        this._broadcastUi({ type: 'toast', level: 'warn', message: `The replay could not be saved: ${error}` });
+        return;
+      }
+      this._writeHistory(() => this.configStore.updateMatchRecord(recordId, { replayPath }));
+      this._broadcastUi(this._getFullSnapshot());
+    });
+    runner.on('ended', (info) => {
+      if (current()) this._onMatchEnded(map.name, slots, info, recordId !== null);
+      else if (recordId === null) this._recordMatch(map.name, slots, info);
+    });
+  }
+
+  /** The lobby is open again as soon as the match is decided. The players' connection stays, see LobbyHost. */
+  _followForLobby(runner, lobby, { launchId }) {
+    const over = () => { if (this.lobbyHost === lobby) lobby.endMatch(launchId, 'Match finished. Returned to lobby.'); };
+    runner.on('decided', over);
+    runner.on('ended', () => {
+      lobby.sc2Closed('host', launchId);
+      over();
+    });
+  }
+
+  /** The guest's SC2 is gone: the lobby host hears it, and this PC's end of the connection closes. */
+  _followForGuest(runner, { launchId }) {
+    const tunnel = this.guestTunnel;
+    runner.on('ended', () => {
+      this._sendToHost({ type: 'sc2_closed', launchId });
+      tunnel?.drain(TUNNEL_DRAIN_MS).then(() => {
+        if (this.guestTunnel === tunnel) this._stopGuestTunnels(); // else a new launch has replaced it already
+      });
+    });
+  }
+
+  /** @returns {string} the record's ID */
+  _recordMatch(mapName, slots, info) {
+    const id = crypto.randomUUID();
+    this._writeHistory(() => this.configStore.addMatchRecord({
+      id,
       mapName,
-      outcome,
+      outcome: this._outcomeOf(info),
       players: slots
         .filter((s) => s.type === 'human' || s.type === 'ai')
         .map((s) => ({ name: s.name, race: s.race, type: s.type })),
       replayPath: info.replayPath || null,
-    });
+    }));
+    return id;
+  }
 
-    if (current) this._setMatchStatus('idle', `Match ended (${outcome})`);
-    if (current && this.role === 'guest') this._askHost();
+  _writeHistory(write) {
+    try {
+      write();
+    } catch (err) {
+      console.error('[SC2 LAN Client] The match history was not written:', err);
+      this._broadcastUi({ type: 'toast', level: 'warn', message: `The match history could not be saved: ${err.message}` });
+    }
+  }
+
+  _outcomeOf(info) {
+    const myResult = (info.results || []).find((r) => r.playerId === info.myPlayerId);
+    return myResult?.resultName || (info.reason === 'process_exit' ? 'Closed' : 'Completed');
+  }
+
+  /** This PC's SC2 is gone. */
+  _onMatchEnded(mapName, slots, info, recorded = false) {
+    this.matchRunner = null;
+    this._guestTurn = null;
+    this.lastUnlockResult = null;
+    this.activeIsSc2Guest = false;
+    this._broadcastUi({ type: 'unlock_result', unlockResult: null, activeIsSc2Guest: false });
+    if (!recorded) this._recordMatch(mapName, slots, info);
+    this._setMatchStatus('idle', `Match ended (${this._outcomeOf(info)})`);
+    if (this.role === 'guest') this._askHost();
     this._broadcastUi(this._getFullSnapshot());
   }
 
@@ -2297,10 +2394,11 @@ class LocalAppDaemon {
       const runner = this.matchRunner;
       if (runner) {
         // SC2 goes first: the tunnels must still be up for it to leave the match properly.
-        if (!await settleWithin(runner.stop(), RUNNER_STOP_LIMIT_MS)) await settleWithin(runner.abortLaunch(), 1000);
+        await this._endRunner(runner);
         this.matchRunner = null;
         if (this.liveViewer.active) this.liveViewer.leave();
       }
+      await settleWithin(this._closingOld, RUNNER_STOP_LIMIT_MS); // it may still be saving a replay
       await this._leaveLobbyForExit();
     } catch (err) {
       console.error('[SC2 LAN Client] Shutdown cleanup failed:', err); // the app must still quit
@@ -2328,9 +2426,13 @@ class LocalAppDaemon {
   exitOnSignal(signal) {
     if (this._shutdownPromise) return this._shutdownPromise; // Quit App, or a second Ctrl+C
     console.log(`[SC2 LAN Client] ${signal}: shutting down...`);
-    const dropped = this._playingHere();
+    const { matchRunner: runner } = this;
+    // A result screen is closed first, because its replay may still be being saved.
+    const finishing = runner?.matchOver ? runner.stop() : this._closingOld;
+    const dropped = !finishing && this._playingHere();
     this._shutdownPromise = (async () => {
       try {
+        if (finishing) await settleWithin(finishing, RUNNER_STOP_LIMIT_MS);
         if (!dropped) await this._leaveLobbyForExit();
         this._broadcastUi({ type: 'server_stopped' });
         this.stop({ dropped });

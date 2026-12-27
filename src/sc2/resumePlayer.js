@@ -34,7 +34,7 @@ const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
  * The lobby host's ResumeCoordinator calls the same steps, through call(), on both PCs.
  *
  * It stands in for the SC2MatchRunner towards the server: `status`, `unlock_result`, `ended`,
- * stop(), abortLaunch(). `ended` comes only for a match that has gone live; before that, `lost`
+ * `decided`, matchOver, stop(), abortLaunch(). `ended` comes only for a match that has gone live; before that, `lost`
  * says that this PC cannot go on, and `cancelled` that the user stopped it here. Every try gets a new SC2 process.
  */
 class ResumePlayer extends EventEmitter {
@@ -73,6 +73,11 @@ class ResumePlayer extends EventEmitter {
     return Boolean(this._runner?.running);
   }
 
+  /** See SC2MatchRunner. */
+  get matchOver() {
+    return Boolean(this._runner?.matchOver);
+  }
+
   /** Runs one step. `name` and `args` can come from another PC. */
   async call(name, args = {}) {
     if (this._closed) throw new FatalResumeError('The resumed match was cancelled');
@@ -106,6 +111,11 @@ class ResumePlayer extends EventEmitter {
     const runner = this.createRunner();
     this._runner = runner;
     runner.on('ended', (info) => this._onSc2Ended(runner, info));
+    runner.on('decided', (info) => {
+      if (this._runner !== runner) return;
+      this.watchdog?.stop(); // nothing to unlock on a result screen
+      this.emit('decided', info);
+    });
     runner.on('error', (err) => this._lost(runner, err.message));
     runner.on('status', (st) => { if (st.phase !== 'connecting' && st.phase !== 'spawning') this.emit('status', st); });
     const { pid, baseBuild, client } = await runner.startForResume();
@@ -255,6 +265,7 @@ class ResumePlayer extends EventEmitter {
     this.live = true;
     this.tunnel.timing?.go();
     this._runner.timing = this.tunnel.timing ?? null;
+    this._runner.link = this.tunnel;
     this._helper.close(); // nothing more to write; from here on only the unlock watchdog looks at SC2
     this._runner.monitorResumed({ mapName: this.mapName, myPlayerId: this.playerId });
     this._status('in_game', `Match resumed at ${clock(this.targetLoop)}! (Player ${this.playerId})`);
@@ -307,6 +318,7 @@ class ResumePlayer extends EventEmitter {
       return undefined;
     }
     const runner = this._runner;
+    if (runner?.matchOver) return runner.stop(); // its `ended` still has to come through
     this._closed = true;
     this._detach();
     return runner?.stop();

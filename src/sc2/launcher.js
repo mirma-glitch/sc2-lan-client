@@ -10,15 +10,20 @@ const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysD
 const { prepareProfile } = require('./settingsProfile');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, describeUnlockFailure } = require('./guestInputUnlock');
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
+const { ResultScreen, GameClock, DEFAULT_PORT } = require('./resultScreen');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
-// Once a match has ended, SC2 has to be gone within seconds: in exclusive fullscreen a leftover SC2 is
-// a black screen that covers everything else.
+// Once the player has left the result screen or pressed Stop, SC2 has to be gone within 5 seconds: in
+// exclusive fullscreen a leftover SC2 is a black screen that covers everything else.
 const RESULT_MS = 3000;
 const SAVE_REPLAY_MS = 10000;
 const QUIT_MS = 2000; // to answer the quit request
 const QUIT_EXIT_MS = 1500; // from then on, to be gone
 const LEAVE_MS = 3000;
+const STOP_SAVE_MS = 3000; // after Stop, a replay that is being saved gets this long
+const STOP_END_MS = 4500; // after Stop, a finished match is closed by then, saving included
+const RESULT_POLL_MS = 500;
+const RESULT_PING_MS = 3000;
 const API_LOST_MS = 5000; // SC2 closes its API shortly before it exits
 const FORCE_CLOSE_MS = 20000; // a second request within this time kills SC2
 
@@ -95,12 +100,15 @@ function resolveSc2Version(sc2Root, wantedName) {
   return (wantedName && versions.find((v) => v.name === wantedName)) || pickPreferredBaseVersion(versions) || versions[0];
 }
 
-const CLOCK_STOPPED_MS = 3000; // the game clock stood still this long: the player left the result screen
-const RESULT_SHOWN_MS = 15000; // how long the result stays when the game clock cannot be read
-
 /**
  * Manages launching SC2_x64.exe, connecting via s2clientprotocol,
  * creating/joining a LAN match, monitoring match completion, and saving replays.
+ *
+ * The end of a match, each at most once and in this order:
+ *  - `decided` ({ results, myPlayerId }): the match is over. SC2 stays open on the result screen.
+ *  - `replay` ({ replayPath, error }): saved, or why not. Only if it was to be saved.
+ *  - `ended` ({ reason, results, myPlayerId, replayPath }): SC2 is gone. Comes alone, without the
+ *    others, if SC2 was closed during the match, and not at all after stop() during the match.
  */
 class SC2MatchRunner extends EventEmitter {
   constructor({ sc2Root, projectRoot, config }) {
@@ -121,7 +129,13 @@ class SC2MatchRunner extends EventEmitter {
     this.timing = null; // TimingController of this match, if it goes through a tunnel
     this._endedEmitted = false;
     this._stopRequested = false;
-    this._resultOpen = false;
+    this._stopAt = null; // when stop() was called
+    this._stopSignal = new Promise((resolve) => { this._signalStop = resolve; });
+    this._finishing = null; // from the end of the match until SC2 is gone; never rejects
+    this._finished = false; // `ended` has been sent after that
+    this.link = null; // { lastSentAt }: the tunnel that this SC2's match goes through, if any
+    this._clockPorts = [DEFAULT_PORT];
+    this._clock = null;
     this._turnAbort = null; // AbortController of the running turn-interval helper
     this._turnResult = null; // its result promise
     this.nativeObserver = false; // this SC2 observes natively: no API, one resident helper
@@ -175,6 +189,8 @@ class SC2MatchRunner extends EventEmitter {
       ...(displayMode === 0
         ? ['-windowwidth', String(this.config.windowWidth || 1280), '-windowheight', String(this.config.windowHeight || 720)]
         : []),
+      // A status page of its own for every SC2. NOT CONFIRMED with a real SC2 yet, so off by default.
+      ...(this._ownClockPort ? ['-clientapi', `127.0.0.1:${this._ownClockPort}`] : []),
     ];
   }
 
@@ -189,6 +205,10 @@ class SC2MatchRunner extends EventEmitter {
     const exePath = this._resolveExePath();
     const supportDir = getSupport64Dir(this.sc2Root);
     const wsPort = await findFreePort(5000 + Math.floor(Math.random() * 200));
+    if (process.env.SC2LAN_OWN_CLOCK_PORT === '1') {
+      this._ownClockPort = await findFreePort(6120 + Math.floor(Math.random() * 200), '127.0.0.1');
+      this._clockPorts = [this._ownClockPort, DEFAULT_PORT];
+    }
     if (this._endedEmitted) throw new Error('Launch was cancelled');
 
     const env = this._prepareSettings();
@@ -556,57 +576,12 @@ class SC2MatchRunner extends EventEmitter {
         return;
       }
       try {
-        const pingResp = await this.client.ping();
-        const status = pingResp.status;
-
+        const { status } = await this.client.ping();
+        if (this._endedEmitted) return; // stopped meanwhile
         if (status === Status.ended || status === Status.quit) {
           this._endedEmitted = true;
-
-          // Fetch playerResult once after the match has already ended
-          let results = [];
-          try {
-            const obsResp = await this.client.observation({}, RESULT_MS);
-            results = obsResp.observation?.playerResult || [];
-          } catch {
-            // ignore
-          }
-
-          let replayPath = null;
-          if (autoSaveReplay) {
-            try {
-              const repResp = await this.client.saveReplay(SAVE_REPLAY_MS);
-              if (repResp.saveReplay?.data?.length) {
-                const dir = getReplaysDir(this.projectRoot);
-                const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-                const safeMap = (mapName || 'match').replace(/[^a-zA-Z0-9_-]/g, '_');
-                replayPath = path.join(dir, `${stamp}_${safeMap}.SC2Replay`);
-                fs.writeFileSync(replayPath, repResp.saveReplay.data);
-              }
-            } catch {
-              // Replay save is best-effort
-            }
-          }
-
-          // Let the player see the result screen. Once they leave it, quit SC2_x64.exe and ensure the
-          // OS process closes: started through the API it has no menus, so only a black screen remains.
-          const myResult = results.find((r) => r.playerId === myPlayerId)?.resultName || 'Match over';
-          if (!this._stopRequested) {
-            this.emit('status', { phase: 'ended', message: `${myResult}! Leave the match in StarCraft II to return to the lobby.` });
-          }
-          this._resultOpen = true;
-          await this._waitUntilResultClosed();
-          await this._quitOrKill();
-          this._cleanup(true);
-          try {
-            this.emit('ended', {
-              reason: 'match_completed',
-              results,
-              myPlayerId,
-              replayPath,
-            });
-          } finally {
-            this.emit('result_closed');
-          }
+          this._finishing = this._finishMatch({ mapName, autoSaveReplay, myPlayerId })
+            .catch((err) => console.error('[SC2 LAN Client] The end of the match:', err));
           return;
         }
       } catch {
@@ -627,41 +602,103 @@ class SC2MatchRunner extends EventEmitter {
     this.pollTimer = setTimeout(pollOnce, 750);
   }
 
-  /**
-   * Resolves once the player has left the result screen, closed SC2, or pressed Stop. The API says
-   * `ended` before and after, and RequestObservation or RequestGameInfo would crash SC2 after. But the
-   * game clock runs on behind the result screen, and stops for good when the player leaves it.
-   */
-  async _waitUntilResultClosed() {
-    let clock = null;
-    let ran = false; // a clock that never moves is not this match's, or not readable
-    let changedAt = Date.now();
-    while (this.running && !this._stopRequested && this.client && !this.client.closed) {
-      try {
-        const { status } = await this.client.ping();
-        if (status !== Status.ended) return;
-      } catch {
-        return; // SC2 is gone
-      }
-      const now = await this._readGameClock();
-      if (now !== null && now !== clock) {
-        ran = clock !== null;
-        clock = now;
-        changedAt = Date.now();
-      }
-      if (Date.now() - changedAt > (ran && now !== null ? CLOCK_STOPPED_MS : RESULT_SHOWN_MS)) return;
-      await new Promise((resolve) => setTimeout(resolve, 500));
+  /** Listeners write files and talk to the lobby. Whatever fails there, SC2 still gets closed. */
+  _tell(event, info) {
+    try {
+      this.emit(event, info);
+    } catch (err) {
+      console.error(`[SC2 LAN Client] After the match (${event}):`, err);
     }
   }
 
-  /** Seconds on the game clock, from SC2's own local status page; null when it does not answer. */
-  async _readGameClock() {
+  /** From the end of the match until SC2 is gone. */
+  async _finishMatch({ mapName, autoSaveReplay, myPlayerId }) {
+    const { client } = this;
+    this.timing?.end(); // what follows is not the match any more
+    let results = [];
     try {
-      const res = await fetch('http://127.0.0.1:6119/game/displayTime', { signal: AbortSignal.timeout(2000) });
-      return (await res.json()).displayTime ?? null;
+      const obsResp = await this._unlessStopped(client.observation({}, RESULT_MS)); // only now: later it can crash SC2
+      results = obsResp.observation?.playerResult || [];
     } catch {
-      return null;
+      // the match is over all the same
     }
+    this._tell('decided', { results, myPlayerId });
+
+    let replayPath = null;
+    if (autoSaveReplay) {
+      let error = null;
+      try {
+        replayPath = await this._saveReplay(client, mapName);
+      } catch (err) {
+        error = err.message || 'unknown error';
+      }
+      this._tell('replay', { replayPath, error });
+    }
+
+    if (!this._stopRequested) {
+      const outcome = results.find((r) => r.playerId === myPlayerId)?.resultName || 'Match over';
+      this._tell('status', { phase: 'ended', message: `${outcome}! Leave the match in StarCraft II when you are done.` });
+      const why = await this._waitUntilResultClosed(client);
+      if (why) console.log(`[SC2 LAN Client] Closing StarCraft II: ${why}`);
+    }
+    // Started through the API, SC2 has no menus to go back to: only a black screen would remain.
+    await this._quitOrKill(this._stopAt === null ? undefined : this._stopAt + STOP_END_MS - Date.now());
+    this._cleanup(true);
+    this._finished = true;
+    this._tell('ended', { reason: 'match_completed', results, myPlayerId, replayPath });
+  }
+
+  /** The answer, or an error a few seconds after stop() if SC2 has not answered by then. */
+  _unlessStopped(promise) {
+    const tooLate = this._stopSignal.then(() => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('StarCraft II did not answer in time')), Math.max(0, this._stopAt + STOP_SAVE_MS - Date.now()));
+      timer.unref?.();
+    }));
+    return Promise.race([promise, tooLate]);
+  }
+
+  /** @returns {Promise<string>} its path. Under its final name there is never a half-written replay. */
+  async _saveReplay(client, mapName) {
+    const { saveReplay, errors } = await this._unlessStopped(client.saveReplay(SAVE_REPLAY_MS));
+    if (!saveReplay?.data?.length) throw new Error(errors?.join('; ') || 'StarCraft II returned no replay');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const safeMap = (mapName || 'match').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const replayPath = path.join(getReplaysDir(this.projectRoot), `${stamp}_${safeMap}.SC2Replay`);
+    const partial = `${replayPath}.part`;
+    try {
+      fs.writeFileSync(partial, saveReplay.data);
+      fs.renameSync(partial, replayPath);
+    } catch (err) {
+      fs.rmSync(partial, { force: true });
+      throw err;
+    }
+    return replayPath;
+  }
+
+  /** Resolves once the player has left the result screen (see resultScreen.js), closed SC2, or pressed Stop. */
+  async _waitUntilResultClosed(client) {
+    const screen = new ResultScreen(Date.now());
+    const see = async () => {
+      let status = null;
+      try {
+        ({ status } = await client.ping(RESULT_PING_MS));
+      } catch { /* slow, or gone: then the client is closed */ }
+      return { status, clock: await this._readGameClock() };
+    };
+    while (this.running && !this._stopRequested && !client.closed) {
+      const seen = await Promise.race([this._stopSignal, see()]); // Stop never waits for SC2's answers
+      if (!seen || client.closed) return null;
+      const why = screen.look({ ...seen, now: Date.now(), sentAt: this.link ? this.link.lastSentAt : null });
+      if (why) return why;
+      await Promise.race([this._stopSignal, new Promise((resolve) => { setTimeout(resolve, RESULT_POLL_MS); })]);
+    }
+    return null;
+  }
+
+  /** Seconds on this SC2's game clock, or null. Never another SC2's. */
+  _readGameClock() {
+    this._clock ??= new GameClock({ pid: this.proc?.pid, ports: this._clockPorts });
+    return this._clock.read();
   }
 
   /** Only for the timing report, which is off by default: three more pings in a row, each answered with a frame of its own. */
@@ -682,14 +719,15 @@ class SC2MatchRunner extends EventEmitter {
     }
   }
 
-  /** Asks SC2 to quit, and ends the process if it does not. Always settles within a few seconds. */
-  async _quitOrKill() {
+  /** Asks SC2 to quit, and ends the process if it does not. Always settles within `limitMs` or a few seconds. */
+  async _quitOrKill(limitMs = QUIT_MS + QUIT_EXIT_MS) {
+    const until = Date.now() + limitMs;
     try {
-      await this.client?.quit(QUIT_MS);
+      await this.client?.quit(Math.min(QUIT_MS, Math.max(0, limitMs)));
     } catch {
       // closing already, or not answering
     }
-    await this._waitForExitOrKill(QUIT_EXIT_MS);
+    await this._waitForExitOrKill(Math.min(QUIT_EXIT_MS, Math.max(0, until - Date.now())));
   }
 
   _waitForExitOrKill(timeoutMs = QUIT_EXIT_MS) {
@@ -727,7 +765,7 @@ class SC2MatchRunner extends EventEmitter {
 
   /** Ends this match at once, at any stage of the launch, without asking SC2 to quit first. */
   async abortLaunch() {
-    this._stopRequested = true;
+    this._requestStop();
     this._endedEmitted = true;
     const proc = this.proc;
     this._forceKillProc(proc);
@@ -752,18 +790,22 @@ class SC2MatchRunner extends EventEmitter {
     return true;
   }
 
-  /** The match has ended, but SC2 is still open. */
+  /** The match has ended by itself, but `ended` is still to come: the result is open, or being closed. */
   get matchOver() {
-    return this.running && this._endedEmitted;
+    return this._finishing !== null && !this._finished;
   }
 
+  _requestStop() {
+    this._stopRequested = true;
+    this._stopAt ??= Date.now();
+    this._signalStop();
+  }
+
+  /** Ends the match, or closes the result screen. A replay that is being saved may finish, within limits. */
   async stop() {
     if (this.nativeObserver) return this.abortLaunch(); // it would not answer leaveGame or quit
-    this._stopRequested = true;
-    if (this._resultOpen && this.running) { // the match is over: the monitor closes SC2 and reports the result
-      await new Promise((resolve) => { this.once('result_closed', resolve); });
-      return undefined;
-    }
+    this._requestStop();
+    if (this._finishing) return this._finishing; // it closes SC2 and reports the result
     this._endedEmitted = true;
     if (this.client && !this.client.closed) {
       try {

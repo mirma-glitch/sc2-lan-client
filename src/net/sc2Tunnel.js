@@ -150,6 +150,7 @@ class SC2Tunnel {
     this.extraTcp = [extraTcp || []].flat().slice(0, EXTRA_CONNS.length);
     this.barrier = barrier;
     this.timing = timing;
+    this.lastSentAt = 0; // when this PC's SC2 last sent something into the match
     this.rewriteOffer = rewriteOffer;
     this.onStream = onStream;
     this.token = token;
@@ -304,6 +305,7 @@ class SC2Tunnel {
     this.tcpSockets.set(connId, sock);
     sock.on('data', (chunk) => {
       if (this.closed) return;
+      if (!EXTRA_CONNS.includes(connId[0])) this.lastSentAt = Date.now();
       this.onTcpData(connId, chunk, false);
       if (!this._watched(connId)) this._sendTcpChunk(connId, chunk);
       else for (const part of this.barrier.outgoing(connId, chunk)) this._sendTcpChunk(connId, part);
@@ -1271,6 +1273,14 @@ class SC2Tunnel {
 
     if (msg.type === 'tunnel_tcp_close' && msg.connId) {
       this._closeLocalTcpConn(msg.connId);
+    }
+  }
+
+  /** Until the other PC has everything that was sent, or `limitMs` have passed. */
+  async drain(limitMs) {
+    const until = Date.now() + limitMs;
+    while (!this.closed && this.rudpUnacked.size && Date.now() < until) {
+      await new Promise((resolve) => { setTimeout(resolve, 25); });
     }
   }
 

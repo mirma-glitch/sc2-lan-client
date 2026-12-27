@@ -1371,7 +1371,7 @@ function renderServerStopped() {
 }
 
 function quitWarning() {
-  const inMatch = !['idle', 'error'].includes(state.matchStatus?.phase || 'idle');
+  const inMatch = !['idle', 'error', 'ended'].includes(state.matchStatus?.phase || 'idle'); // ended: only the result is open
   if (inMatch) return 'A match is active. Quitting closes StarCraft II on this PC and can interrupt the other players. Quit anyway?';
   if (state.room?.role === 'host') return 'Your lobby is open. Quitting closes it for everyone. Quit anyway?';
   if (state.room) return 'You are in a lobby. Quitting leaves it. Quit anyway?';

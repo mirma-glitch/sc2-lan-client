@@ -120,8 +120,8 @@ class SC2Client extends EventEmitter {
     });
   }
 
-  ping() {
-    return this.request({ ping: true }, 10000);
+  ping(timeoutMs = 10000) {
+    return this.request({ ping: true }, timeoutMs);
   }
 
   createGame(opts) {

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
+const { GameClock } = require('../src/sc2/resultScreen');
 const { Status } = require('../src/proto/sc2proto');
 
 /** A runner whose match has just ended with a win, on a fake SC2 and with mocked time. */
@@ -44,7 +45,7 @@ test('SC2 stays open on the result screen until the player leaves it', async (t)
   assert.equal(ended.length, 0);
   assert.match(messages.at(-1), /^Victory!/);
   sc2.onResultScreen = false; // SC2 still says `ended`
-  await pass(t, 4500);
+  await pass(t, 6500);
   assert.equal(sc2.quits, 1);
   assert.equal(ended.length, 1);
   assert.equal(ended[0].results[0].resultName, 'Victory');
@@ -93,7 +94,7 @@ test('a failed reading of the game clock does not count as a stopped clock', asy
   runner._readGameClock = read;
   await pass(t, 1000);
   sc2.onResultScreen = false;
-  await pass(t, 4500);
+  await pass(t, 6500);
   assert.equal(sc2.quits, 1);
   assert.equal(ended.length, 1);
 });
@@ -120,6 +121,8 @@ test('Stop also returns when reporting the result fails', async (t) => {
 
 test('the game clock comes from the local SC2 page, or is null', async (t) => {
   const runner = new SC2MatchRunner({ sc2Root: 'x', projectRoot: 'x', config: {} });
+  runner.proc = { pid: 4711 };
+  runner._clock = new GameClock({ pid: 4711, netstat: async () => '  TCP    127.0.0.1:6119    0.0.0.0:0    LISTENING    4711' });
   let answer = async () => new Response('{"displayTime":65.0}');
   const fetched = t.mock.method(globalThis, 'fetch', (url) => answer(url));
   assert.equal(await runner._readGameClock(), 65);
