@@ -482,7 +482,7 @@ test('signal during a match: no left: true; the host keeps the guest as after a 
   await launch(t, s);
   const { guestPeerId } = bob;
   const viewer = cara.guestPeerId;
-  cara.liveViewer.session = { id: 1, feed: { stop() {} }, runner: { abortLaunch: async () => {} } }; // Cara's SC2 is watching
+  cara.liveViewer.session = { id: 1, feed: { stop() {} }, runner: { abortLaunch: async () => {} }, saveReplay() {} }; // Cara's SC2 is watching
   await signal(t, bob, 'SIGINT', 200);
   await signal(t, cara, 'SIGTERM', 200);
   assert.deepEqual(goodbyes(worker), []);
@@ -628,6 +628,11 @@ test('a rematch closes the result screen that the guest still has open, and work
   await pass(t, 6000);
   assert.deepEqual([aliceFirst.open, bobFirst.open, lobby.status], [false, true, 'waiting']);
 
+  await assert.rejects(alice._hostLaunchMatch(), /to click Ready/, 'nobody is pulled off their result unasked');
+  assert.equal(bobFirst.open, true);
+  alice._handleLobbyAction({ action: 'set_ready', ready: true });
+  bob._handleLobbyAction({ action: 'set_ready', ready: true });
+  await pass(t, 1000);
   await sc2.start(s);
   const second = sc2.of(bob);
   assert.notEqual(second, bobFirst);
