@@ -10,7 +10,7 @@ const { getSupport64Dir, listBaseVersions, pickPreferredBaseVersion, getReplaysD
 const { prepareProfile } = require('./settingsProfile');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, describeUnlockFailure } = require('./guestInputUnlock');
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
-const { ResultScreen, GameClock, DEFAULT_PORT } = require('./resultScreen');
+const { ResultScreen, GameClock, DEFAULT_PORT, whereIs } = require('./resultScreen');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
 // Once the player has left the result screen or pressed Stop, SC2 has to be gone within 5 seconds: in
@@ -98,6 +98,44 @@ function resolveSc2Version(sc2Root, wantedName) {
     throw new Error(`No SC2_x64.exe found under ${sc2Root}\\Versions`);
   }
   return (wantedName && versions.find((v) => v.name === wantedName)) || pickPreferredBaseVersion(versions) || versions[0];
+}
+
+/**
+ * Writes a file that is complete as soon as it has its name, and never replaces another one: two SC2s
+ * can save the same map in the same second, also from two copies of the app. The ".part" file, which
+ * only one of them can create, reserves the name until then.
+ * @returns {string} its path, with "_2", "_3", ... if the name was taken
+ */
+function writeNewFile(base, ext, data) {
+  let lastError;
+  for (let i = 1; i <= 100; i++) {
+    const file = `${base}${i > 1 ? `_${i}` : ''}${ext}`;
+    const partial = `${file}.part`;
+    let fd;
+    try {
+      fd = fs.openSync(partial, 'wx');
+    } catch (err) {
+      // Taken. Windows says EPERM, EACCES or EBUSY for one that is just being renamed or deleted.
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+      lastError = err;
+      continue;
+    }
+    let mine = true; // after the rename, a file of this name is somebody else's
+    try {
+      try {
+        if (fs.existsSync(file)) continue;
+        fs.writeFileSync(fd, data);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(partial, file);
+      mine = false;
+      return file;
+    } finally {
+      if (mine) fs.rmSync(partial, { force: true });
+    }
+  }
+  throw lastError || new Error('no free file name');
 }
 
 /**
@@ -189,9 +227,16 @@ class SC2MatchRunner extends EventEmitter {
       ...(displayMode === 0
         ? ['-windowwidth', String(this.config.windowWidth || 1280), '-windowheight', String(this.config.windowHeight || 720)]
         : []),
-      // A status page of its own for every SC2. NOT CONFIRMED with a real SC2 yet, so off by default.
+      // Another SC2 has the usual port of the status page: one of its own (works on build 98745).
       ...(this._ownClockPort ? ['-clientapi', `127.0.0.1:${this._ownClockPort}`] : []),
     ];
+  }
+
+  /** The usual port of the status page stays the first choice, because stream overlays read it too. */
+  async _chooseClockPort(findPort = findFreePort) {
+    if (await findPort(DEFAULT_PORT, '127.0.0.1') === DEFAULT_PORT) return;
+    this._ownClockPort = await findPort(DEFAULT_PORT + 1 + Math.floor(Math.random() * 200), '127.0.0.1');
+    this._clockPorts = [this._ownClockPort, DEFAULT_PORT];
   }
 
   /** Starts SC2 and connects to its API. @param {() => void} [beforeStart]  once its settings folder is known */
@@ -205,10 +250,7 @@ class SC2MatchRunner extends EventEmitter {
     const exePath = this._resolveExePath();
     const supportDir = getSupport64Dir(this.sc2Root);
     const wsPort = await findFreePort(5000 + Math.floor(Math.random() * 200));
-    if (process.env.SC2LAN_OWN_CLOCK_PORT === '1') {
-      this._ownClockPort = await findFreePort(6120 + Math.floor(Math.random() * 200), '127.0.0.1');
-      this._clockPorts = [this._ownClockPort, DEFAULT_PORT];
-    }
+    await this._chooseClockPort();
     if (this._endedEmitted) throw new Error('Launch was cancelled');
 
     const env = this._prepareSettings();
@@ -663,16 +705,7 @@ class SC2MatchRunner extends EventEmitter {
     if (!saveReplay?.data?.length) throw new Error(errors?.join('; ') || 'StarCraft II returned no replay');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const safeMap = (mapName || 'match').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const replayPath = path.join(getReplaysDir(this.projectRoot), `${stamp}_${safeMap}.SC2Replay`);
-    const partial = `${replayPath}.part`;
-    try {
-      fs.writeFileSync(partial, saveReplay.data);
-      fs.renameSync(partial, replayPath);
-    } catch (err) {
-      fs.rmSync(partial, { force: true });
-      throw err;
-    }
-    return replayPath;
+    return writeNewFile(path.join(getReplaysDir(this.projectRoot), `${stamp}_${safeMap}`), '.SC2Replay', saveReplay.data);
   }
 
   /** Resolves once the player has left the result screen (see resultScreen.js), closed SC2, or pressed Stop. */
@@ -683,7 +716,17 @@ class SC2MatchRunner extends EventEmitter {
       try {
         ({ status } = await client.ping(RESULT_PING_MS));
       } catch { /* slow, or gone: then the client is closed */ }
-      return { status, clock: await this._readGameClock() };
+      const clock = await this._readGameClock();
+      if (status === Status.ended && screen.wantsToAsk(Date.now())) await ask();
+      return { status, clock };
+    };
+    const ask = async () => {
+      const at = Date.now();
+      let where = null;
+      try {
+        where = whereIs(await client.saveReplay(RESULT_PING_MS));
+      } catch { /* slow, or gone */ }
+      screen.answered(where, Date.now(), Date.now() - at);
     };
     while (this.running && !this._stopRequested && !client.closed) {
       const seen = await Promise.race([this._stopSignal, see()]); // Stop never waits for SC2's answers
@@ -848,6 +891,7 @@ class SC2MatchRunner extends EventEmitter {
 
 module.exports = {
   SC2MatchRunner,
+  writeNewFile,
   resolveSc2Version,
   buildPortConfig,
   findFreePort,

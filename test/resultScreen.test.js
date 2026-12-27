@@ -122,7 +122,7 @@ test('Stop also returns when reporting the result fails', async (t) => {
 test('the game clock comes from the local SC2 page, or is null', async (t) => {
   const runner = new SC2MatchRunner({ sc2Root: 'x', projectRoot: 'x', config: {} });
   runner.proc = { pid: 4711 };
-  runner._clock = new GameClock({ pid: 4711, netstat: async () => '  TCP    127.0.0.1:6119    0.0.0.0:0    LISTENING    4711' });
+  runner._clock = new GameClock({ pid: 4711, alive: () => true, netstat: async () => '  TCP    127.0.0.1:6119    0.0.0.0:0    LISTENING    4711' });
   let answer = async () => new Response('{"displayTime":65.0}');
   const fetched = t.mock.method(globalThis, 'fetch', (url) => answer(url));
   assert.equal(await runner._readGameClock(), 65);

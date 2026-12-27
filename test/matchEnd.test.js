@@ -1,13 +1,15 @@
 'use strict';
 
+const { execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { promisify } = require('node:util');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
-const { ResultScreen, GameClock, ownsPort } = require('../src/sc2/resultScreen');
+const { ResultScreen, GameClock, ownsPort, whereIs } = require('../src/sc2/resultScreen');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { LocalAppDaemon } = require('../src/server');
@@ -89,7 +91,7 @@ test('game clock: only a page that this very SC2 serves is read', async (t) => {
 
   const urls = [];
   t.mock.method(globalThis, 'fetch', async (url) => { urls.push(url); return { json: async () => ({ displayTime: 7 }) }; });
-  const clock = (pid, ports) => new GameClock({ pid, ports, netstat: async () => NETSTAT });
+  const clock = (pid, ports) => new GameClock({ pid, ports, netstat: async () => NETSTAT, alive: () => true });
   assert.equal(await clock(600, [6119]).read(), null, 'the Battle.net SC2 has the port');
   assert.equal(await clock(undefined, [6119]).read(), null);
   assert.deepEqual(urls, [], 'and it is not even asked');
@@ -99,19 +101,88 @@ test('game clock: only a page that this very SC2 serves is read', async (t) => {
 
   let now = 0;
   let owner = 500;
-  const later = new GameClock({ pid: 500, now: () => now, netstat: async () => `  TCP    127.0.0.1:6119    0.0.0.0:0    LISTENING    ${owner}\n` });
+  const later = new GameClock({ pid: 500, now: () => now, alive: () => true, netstat: async () => `  TCP    127.0.0.1:6119    0.0.0.0:0    LISTENING    ${owner}\n` });
   assert.equal(await later.read(), 7);
   owner = 501;
   now = 6000;
   assert.equal(await later.read(), null, 'checked again and again');
 });
 
-test('the status page port of its own is off by default', (t) => {
+test('game clock: an SC2 that takes over the port within the 5 seconds is never read', async (t) => {
+  const page = { owner: 500, clock: 40 };
+  t.mock.method(globalThis, 'fetch', async () => ({ json: async () => ({ displayTime: page.clock }) }));
+  const make = (alive) => new GameClock({ pid: 500, now: () => 0, alive, netstat: async () => `  TCP    127.0.0.1:6119    0.0.0.0:0    LISTENING    ${page.owner}\n` });
+  let alive = true;
+  const [dies, stays] = [make(() => alive), make(() => true)];
+  assert.deepEqual([await dies.read(), await stays.read()], [40, 40]);
+  Object.assign(page, { owner: 501, clock: 0 });
+  alive = false;
+  assert.equal(await dies.read(), null);
+  assert.equal(await stays.read(), null, 'the clock jumped, so the owner is checked at once');
+  Object.assign(page, { owner: 500, clock: 41 });
+  assert.equal(await make(() => true).read(), 41);
+});
+
+test('a status page of its own only if the usual port is taken', async (t) => {
+  const { DEFAULT_PORT } = require('../src/sc2/resultScreen');
   const runner = new SC2MatchRunner({ sc2Root: 'x', projectRoot: 'x', config: {} });
   assert.ok(!runner._launchArgs(5000).includes('-clientapi'));
-  runner._ownClockPort = 6131;
-  assert.deepEqual(runner._launchArgs(5000).slice(-2), ['-clientapi', '127.0.0.1:6131']);
+  await runner._chooseClockPort(async (port) => port);
+  assert.deepEqual([runner._ownClockPort, runner._clockPorts], [undefined, [DEFAULT_PORT]]);
+  await runner._chooseClockPort(async (port) => port + 1);
+  assert.deepEqual(runner._clockPorts, [runner._ownClockPort, DEFAULT_PORT]);
+  assert.deepEqual(runner._launchArgs(5000).slice(-2), ['-clientapi', `127.0.0.1:${runner._ownClockPort}`]);
   assert.ok(t);
+});
+
+// What SC2 (build 98745) answers to RequestSaveReplay after a match; measured 2026-12-27.
+const MATCH = { saveReplay: { data: Buffer.from('replay') } };
+const REPLAY = { errors: ['SaveReplay not supported for replays'] };
+const GONE = { errors: ['Game not initialized.'] };
+
+test('where SC2 is, from its answer about the replay', () => {
+  assert.deepEqual([MATCH, REPLAY, GONE, { errors: ['something else'] }, {}].map(whereIs), ['match', 'replay', 'gone', 'other', 'other']);
+});
+
+/** Like closesAfter(), for an SC2 that also answers where it is. Counts the questions. */
+function closesAsked(see, limit = 700) {
+  const screen = new ResultScreen(0);
+  let asked = 0;
+  for (let s = 0.5; s <= limit; s += 0.5) {
+    const now = s * 1000;
+    const { clock = null, sent = null, where = null, took = 30 } = see(s);
+    if (screen.wantsToAsk(now)) {
+      asked += 1;
+      screen.answered(where, now, took);
+    }
+    const why = screen.look({ now, status: Status.ended, clock, sentAt: sent === null ? null : sent * 1000 });
+    if (why) return { s, why, asked };
+  }
+  return { s: null, asked };
+}
+
+test('a pause, the menu and a rewound match stay open; leaving closes within 3 s', () => {
+  const until = (where, end) => (s) => ({ clock: Math.floor(Math.min(s, 20)), where: s < end ? where : 'gone' });
+  for (const where of ['match', 'replay']) {
+    const { s, why } = closesAsked(until(where, 200));
+    assert.equal(why, 'the player left');
+    assert.ok(s >= 200.5 && s <= 203, `${where}: ${s}`);
+    assert.deepEqual([closesAsked(until(where, 1e9)).s, closesAsked(until(where, 1e9)).why], [600, 'it was open for too long']);
+  }
+  assert.ok(closesAsked((s) => ({ where: s < 100 ? 'match' : 'gone' })).s <= 103, 'without any clock too');
+});
+
+test('SC2 is only asked while its clock stands still, and less often if a replay takes long', () => {
+  assert.equal(closesAsked((s) => ({ clock: Math.floor(s), where: 'match' }), 300).asked, 1);
+  assert.ok(closesAsked(() => ({ where: 'match', took: 400 }), 300).asked <= 16);
+});
+
+test('"not initialized" while SC2 only loads something, or from the start, closes nothing by itself', () => {
+  const loads = closesAsked((s) => ({ clock: s < 20 ? Math.floor(s) : s < 22 ? 19 : Math.floor(s) - 21, where: s >= 21.5 && s < 22 ? 'gone' : 'match' }), 300);
+  assert.equal(loads.s, null);
+  assert.equal(closesAsked((s) => ({ clock: Math.floor(s), where: 'gone' }), 300).s, null);
+  assert.deepEqual(closesAsked((s) => ({ clock: Math.floor(Math.min(s, 20)), where: 'gone' })).s, 25, 'then the old rules hold');
+  assert.deepEqual(closesAsked((s) => ({ clock: Math.floor(Math.min(s, 20)), where: 'other' })).s, 25, 'as for a resumed match');
 });
 
 // --- The runner ----------------------------------------------------------------------------------------
@@ -201,6 +272,42 @@ test('a replay that cannot be written is reported, leaves no partial file, and t
   assert.deepEqual(events[1], ['replay', { replayPath: null, error: 'disk full' }]);
   assert.deepEqual(replays(), []);
   assert.ok(runner.running);
+});
+
+test('replays of one map saved in the same second all stay, also from two copies of the app', async (t) => {
+  const dir = tempDir(t);
+  const base = path.join(dir, '2026-12-27T12-00-00_Map');
+  fs.writeFileSync(`${base}.SC2Replay`, 'an earlier match');
+  fs.writeFileSync(`${base}_2.SC2Replay.part`, 'left by a crash');
+  const code = `const { writeNewFile } = require(${JSON.stringify(require.resolve('../src/sc2/launcher'))});
+    while (Date.now() < Number(process.argv[2]));
+    for (let i = 0; i < 20; i++) writeNewFile(process.argv[1], '.SC2Replay', Buffer.alloc(200000, process.argv[3]));`;
+  const at = String(Date.now() + 1500);
+  await Promise.all(['a', 'b', 'c'].map((who) => promisify(execFile)(process.execPath, ['-e', code, base, at, who], { timeout: 30000 })));
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith('.SC2Replay')).map((name) => fs.readFileSync(path.join(dir, name), 'latin1'));
+  assert.equal(fs.readFileSync(`${base}.SC2Replay`, 'latin1'), 'an earlier match');
+  assert.deepEqual(['a', 'b', 'c'].map((who) => files.filter((text) => text === who.repeat(200000)).length), [20, 20, 20]);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.part')), ['2026-12-27T12-00-00_Map_2.SC2Replay.part']);
+});
+
+test('two SC2s that finish in the same second save two replays', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const dir = tempDir(t);
+  const save = (data) => new SC2MatchRunner({ sc2Root: 'x', projectRoot: dir, config: {} })
+    ._saveReplay({ saveReplay: async () => ({ saveReplay: { data: Buffer.from(data) } }) }, 'Map');
+  const [a, b] = await Promise.all([save('one'), save('two')]);
+  assert.deepEqual([a, b].map((file) => fs.readFileSync(file, 'utf8')), ['one', 'two']);
+});
+
+test('the result closes when SC2 says that the match is gone, not in a pause', async (t) => {
+  const { sc2, runner, events } = wonMatch(t);
+  runner._readGameClock = async () => 60;
+  await pass(t, 40000, 500);
+  assert.ok(runner.running, 'paused');
+  sc2.saveReplay = async () => GONE;
+  await pass(t, 4500, 100);
+  assert.equal(runner.running, false);
+  assert.equal(events.at(-1)[0], 'ended');
 });
 
 test('one slow answer does not close the result', async (t) => {
