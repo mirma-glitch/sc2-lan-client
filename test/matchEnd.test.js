@@ -12,6 +12,7 @@ const { SC2MatchRunner } = require('../src/sc2/launcher');
 const { ResultScreen, GameClock, ownsPort, whereIs } = require('../src/sc2/resultScreen');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
+const { TurnCoordinator, DEFAULT_TURN_MS } = require('../src/sc2/turnInterval');
 const { LocalAppDaemon } = require('../src/server');
 const { ConfigStore } = require('../src/store/config');
 const { Status } = require('../src/proto/sc2proto');
@@ -142,6 +143,8 @@ const GONE = { errors: ['Game not initialized.'] };
 
 test('where SC2 is, from its answer about the replay', () => {
   assert.deepEqual([MATCH, REPLAY, GONE, { errors: ['something else'] }, {}].map(whereIs), ['match', 'replay', 'gone', 'other', 'other']);
+  // A resumed match has no replay to give, but it answers without an error while it is open.
+  assert.equal(whereIs({ saveReplay: { data: Buffer.alloc(0) }, errors: [] }), 'match');
 });
 
 /** Like closesAfter(), for an SC2 that also answers where it is. Counts the questions. */
@@ -374,6 +377,30 @@ test('lobby: open as soon as the match is decided; the connection stays until bo
     host.sc2Closed(second, 'm1');
     assert.deepEqual([tunnel.stopped, host._lingering], [1, null]);
   }
+});
+
+test('lobby: the connection also stays when the turn length was agreed to be the default one', async (t) => {
+  const { host, start } = playedLobby(t);
+  const agreed = async (launchId) => {
+    const turn = new TurnCoordinator({ launchId, peerId: 'p1', negotiable: true });
+    turn.handlePeer({ type: 'turn_rtt', launchId, rtt: { medianMs: 5, p90Ms: 6 } });
+    assert.equal(await turn.negotiate({ measureLocal: () => ({ medianMs: 5, p90Ms: 6 }), localCheck: () => ({ ok: true }) }), DEFAULT_TURN_MS);
+    assert.equal(turn.phase, 'default');
+    return turn;
+  };
+  const tunnel = start('m1');
+  host.turn = await agreed('m1');
+  host.endMatch('m1', 'Match finished');
+  assert.equal(tunnel.stopped, 0, 'the other SC2 still needs it on the result screen');
+  host.sc2Closed('host', 'm1');
+  host.sc2Closed('p1', 'm1');
+  assert.equal(tunnel.stopped, 1);
+
+  // A launch that did not get as far as a match is still cleaned up at once.
+  const next = start('m2');
+  Object.assign(host, { status: 'launching', turn: await agreed('m2') });
+  host.resetToWaiting('Launch stopped');
+  assert.deepEqual([next.stopped, host._lingering], [1, null]);
 });
 
 test('lobby: late news and timers of an older match do not touch the next one', (t) => {

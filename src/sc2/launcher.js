@@ -23,6 +23,7 @@ const LEAVE_MS = 3000;
 const STOP_SAVE_MS = 3000; // after Stop, a replay that is being saved gets this long
 const STOP_END_MS = 4500; // after Stop, a finished match is closed by then, saving included
 const RESULT_POLL_MS = 500;
+const LEFT_POLL_MS = 125; // once SC2 seems to be black
 const RESULT_PING_MS = 3000;
 const API_LOST_MS = 5000; // SC2 closes its API shortly before it exits
 const FORCE_CLOSE_MS = 20000; // a second request within this time kills SC2
@@ -733,7 +734,7 @@ class SC2MatchRunner extends EventEmitter {
       if (!seen || client.closed) return null;
       const why = screen.look({ ...seen, now: Date.now(), sentAt: this.link ? this.link.lastSentAt : null });
       if (why) return why;
-      await Promise.race([this._stopSignal, new Promise((resolve) => { setTimeout(resolve, RESULT_POLL_MS); })]);
+      await Promise.race([this._stopSignal, new Promise((resolve) => { setTimeout(resolve, screen.goneSince === null ? RESULT_POLL_MS : LEFT_POLL_MS); })]);
     }
     return null;
   }

@@ -18,7 +18,7 @@ const { Status } = require('../proto/sc2proto');
 const ASK_STILL_MS = 1200; // the clock shows whole seconds: standing still for longer is worth a question
 const ASK_AGAIN_MS = 2000; // a replay costs SC2 some 30 ms or more, so not at every look
 const ASK_SHARE = 50; // and never more than 1/50 of the time
-const LEFT_SURE_MS = 700; // "not initialized" this long: SC2 is not just loading something
+const LEFT_SURE_MS = 250; // "not initialized" this long. Rewinding never answered so (looked every 20 ms).
 const WHERE_FRESH_MS = 10000; // how long an answer counts if the next ones fail
 const LEFT_MS = 3000; // the clock stood still this long, and the match connection is silent too
 const LEFT_NO_LINK_MS = 5000; // the same without a connection to look at (AI, two players on one PC)
@@ -42,7 +42,7 @@ function isAlive(pid) {
 
 /** What the answer to RequestSaveReplay says. @returns {'match'|'replay'|'gone'|'other'} */
 function whereIs({ saveReplay, errors = [] }) {
-  if (saveReplay?.data?.length) return 'match';
+  if (saveReplay && !errors.length) return 'match'; // in a resumed match its data is empty
   if (errors.some((text) => /not supported for replays/i.test(text))) return 'replay';
   return errors.some((text) => /game not initialized/i.test(text)) ? 'gone' : 'other';
 }

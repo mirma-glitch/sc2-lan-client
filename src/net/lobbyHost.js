@@ -2036,7 +2036,9 @@ class LobbyHost extends EventEmitter {
   /** @param {boolean} [o.played]  the match was played, see _lingerAfterMatch() */
   resetToWaiting(reason, { played = false } = {}) {
     // Otherwise every PC stops at once.
-    const launched = this._recorder ? this.status === 'in_game' : !this.turn || this.turn.phase === 'verified';
+    // At the default turn length nobody confirms anything: there, being in the match has to do.
+    const phase = this.turn?.phase;
+    const launched = this._recorder || phase === 'default' ? this.status === 'in_game' : !this.turn || phase === 'verified';
     this.turn?.cancel(reason || 'Launch stopped');
     if (this.turn?.phase !== 'aborted') this.turn = null; // keep showing why a launch was aborted
     this.status = 'waiting';
