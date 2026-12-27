@@ -8,6 +8,7 @@ const { discoverStunEndpoint } = require('./stun');
 const { connectTurn } = require('./turnClient');
 const { isPublicIpv4 } = require('./portMapper');
 const { parseOffer, withOfferPort } = require('./sc2Wire');
+const { ConnectionHealth } = require('./connectionHealth');
 
 const MAGIC_HELLO = Buffer.from('SC2H'); // 4B: Bidirectional UDP hole-punch hello
 const MAGIC_ACK = Buffer.from('SC2A');   // 4B: Bidirectional UDP hole-punch ACK
@@ -155,6 +156,7 @@ class SC2Tunnel {
     this.onStream = onStream;
     this.token = token;
     this.lastHeardAt = 0;
+    this.health = new ConnectionHealth();
     this.failed = false;
 
     Object.assign(this, { mapPort, getTurn, openTurn, stun, directTimeoutMs, turnHostWaitMs });
@@ -310,6 +312,7 @@ class SC2Tunnel {
       if (!this._watched(connId)) this._sendTcpChunk(connId, chunk);
       else for (const part of this.barrier.outgoing(connId, chunk)) this._sendTcpChunk(connId, part);
       if (this._timed(connId)) this.timing.sent(connId, chunk);
+      if (!EXTRA_CONNS.includes(connId[0])) this.health.bytes(connId, chunk, false);
     });
     const onEnd = () => {
       this.barrier?.close(connId);
@@ -337,6 +340,7 @@ class SC2Tunnel {
   resetBarrier() {
     this.barrier.reset();
     this.timing?.reset();
+    this.health.reset();
   }
 
   /** A UDP packet of the other SC2, for ours. */
@@ -986,6 +990,7 @@ class SC2Tunnel {
     const msg = this._checkToken(packet);
     if (this.closed || !msg || msg.length < 4) return;
     this.lastHeardAt = Date.now();
+    this.health.heard();
     if (this.remoteUdpPeer && samePeer(this.remoteUdpPeer, from)) this._peerHeardAt = this.lastHeardAt;
     const tag = msg.subarray(0, 4);
 
@@ -1192,6 +1197,7 @@ class SC2Tunnel {
       const bytes = this._watched(connId) ? this.barrier.incoming(connId, dataBuf) : dataBuf;
       sock.write(bytes);
       if (this._timed(connId)) this.timing.received(connId, bytes);
+      if (!EXTRA_CONNS.includes(connId[0])) this.health.bytes(connId, dataBuf, true);
     }
   }
 
@@ -1207,6 +1213,7 @@ class SC2Tunnel {
   }
 
   _closeLocalTcpConn(connId) {
+    if (connId && !EXTRA_CONNS.includes(connId[0]) && this.tcpSockets.has(connId)) this.health.peerClosed();
     const sock = this.tcpSockets.get(connId);
     if (sock) {
       this.tcpSockets.delete(connId);

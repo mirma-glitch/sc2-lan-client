@@ -63,8 +63,9 @@ class Archive {
     if (file.length < 1024 || file.toString('latin1', 0, 4) !== 'MPQ\x1b') throw new Error('not a StarCraft II replay');
     this.file = file;
     this.base = file.readUInt32LE(8);
-    const h = this.base + HEADER_SIZE <= file.length ? file.subarray(this.base, this.base + HEADER_SIZE) : null;
-    if (h?.toString('latin1', 0, 4) !== 'MPQ\x1a' || h.readUInt32LE(4) !== HEADER_SIZE || h.readUInt16LE(12) !== 3) {
+    if (this.base + HEADER_SIZE > file.length) throw new Error('the replay file is incomplete');
+    const h = file.subarray(this.base, this.base + HEADER_SIZE);
+    if (h.toString('latin1', 0, 4) !== 'MPQ\x1a' || h.readUInt32LE(4) !== HEADER_SIZE || h.readUInt16LE(12) !== 3) {
       throw new Error('unknown replay archive format');
     }
     this.header = h;
@@ -309,6 +310,19 @@ function findMapFileName(archive, build) {
   return findRealtimeFlag(archive.read(INIT)).mapFileName.split(/[\\/]/).pop();
 }
 
+/**
+ * Is this a whole replay? Null, or what is wrong. The archive's own checksums decide; a format that
+ * only this reader does not know, such as another build's, is no fault of the file.
+ */
+function checkReplay(file) {
+  try {
+    const { loops } = readReplay(file);
+    return loops > 0 ? null : 'the replay is empty';
+  } catch (err) {
+    return /^unknown /.test(err.message) ? null : err.message;
+  }
+}
+
 /** Why this replay cannot be resumed, or null. */
 function resumeBlocker(info) {
   if (info.build !== SUPPORTED_BUILD) return `it was recorded with another StarCraft II build (${info.build})`;
@@ -342,5 +356,5 @@ function toSteppedReplay(file) {
 }
 
 module.exports = {
-  readReplay, resumeBlocker, toSteppedReplay, findRealtimeFlag, LOOPS_PER_SECOND, SUPPORTED_BUILD, mpq: { mpqHash, crypt, HASH }, // mpq: for the tests
+  readReplay, checkReplay, resumeBlocker, toSteppedReplay, findRealtimeFlag, LOOPS_PER_SECOND, SUPPORTED_BUILD, mpq: { mpqHash, crypt, HASH }, // mpq: for the tests
 };

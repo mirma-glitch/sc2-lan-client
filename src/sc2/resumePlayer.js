@@ -116,6 +116,7 @@ class ResumePlayer extends EventEmitter {
       this.watchdog?.stop(); // nothing to unlock on a result screen
       this.emit('decided', info);
     });
+    runner.on('connection', (state) => this.emit('connection', state));
     runner.on('error', (err) => this._lost(runner, err.message));
     runner.on('status', (st) => { if (st.phase !== 'connecting' && st.phase !== 'spawning') this.emit('status', st); });
     const { pid, baseBuild, client } = await runner.startForResume();
@@ -266,6 +267,7 @@ class ResumePlayer extends EventEmitter {
     this.tunnel.timing?.go();
     this._runner.timing = this.tunnel.timing ?? null;
     this._runner.link = this.tunnel;
+    this._runner.peerName = this.peerName;
     this._helper.close(); // nothing more to write; from here on only the unlock watchdog looks at SC2
     this._runner.monitorResumed({ mapName: this.mapName, myPlayerId: this.playerId });
     this._status('in_game', `Match resumed at ${clock(this.targetLoop)}! (Player ${this.playerId})`);

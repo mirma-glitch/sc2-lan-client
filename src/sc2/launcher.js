@@ -11,17 +11,25 @@ const { prepareProfile } = require('./settingsProfile');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, describeUnlockFailure } = require('./guestInputUnlock');
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { ResultScreen, GameClock, DEFAULT_PORT, whereIs } = require('./resultScreen');
+const { StallNotice } = require('../net/connectionHealth');
+const { WaitingWindow } = require('./waitingWindow');
+const { MatchEndWatch } = require('./matchEnd');
+const { checkReplay } = require('../replay/replayFile');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
 // Once the player has left the result screen or pressed Stop, SC2 has to be gone within 5 seconds: in
 // exclusive fullscreen a leftover SC2 is a black screen that covers everything else.
 const RESULT_MS = 3000;
 const SAVE_REPLAY_MS = 10000;
+const REPLAY_TRIES = 30; // right after the end SC2 can answer without a replay, and have it 0.1 s later
+const REPLAY_AGAIN_MS = 100; // after a surrender there is only about 0.7 s for all of it
+const FRAMES_EVERY_MS = 750;
 const QUIT_MS = 2000; // to answer the quit request
 const QUIT_EXIT_MS = 1500; // from then on, to be gone
 const LEAVE_MS = 3000;
 const STOP_SAVE_MS = 3000; // after Stop, a replay that is being saved gets this long
 const STOP_END_MS = 4500; // after Stop, a finished match is closed by then, saving included
+const SC2_SILENT_MS = 4000; // it answers a ping within one frame
 const RESULT_POLL_MS = 500;
 const LEFT_POLL_MS = 125; // once SC2 seems to be black
 const RESULT_PING_MS = 3000;
@@ -170,7 +178,8 @@ class SC2MatchRunner extends EventEmitter {
     this.config = config;
     this.proc = null;
     this.client = null;
-    this.pollTimer = null;
+    this._endWatch = null; // MatchEndWatch, from the match start on
+    this._framesAt = -Infinity; // see _timeFrames()
     this.unlockRetryTimer = null;
     this.unlockWatchdog = null;
     this._activeExePath = null;
@@ -186,6 +195,9 @@ class SC2MatchRunner extends EventEmitter {
     this._finishing = null; // from the end of the match until SC2 is gone; never rejects
     this._finished = false; // `ended` has been sent after that
     this.link = null; // { lastSentAt }: the tunnel that this SC2's match goes through, if any
+    this.peerName = null; // the other player, for messages
+    this._stall = null; // StallNotice of a match through a tunnel
+    this._waiting = null; // WaitingWindow for it
     this._clockPorts = [DEFAULT_PORT];
     this._clock = null;
     this._turnAbort = null; // AbortController of the running turn-interval helper
@@ -300,7 +312,7 @@ class SC2MatchRunner extends EventEmitter {
       // Ignore expected socket reset noise while SC2 is shutting down or already ended
       if (this._endedEmitted || !this.running || this.client?.closed) return;
       // Only surface if SC2 is not yet in-game (during gameplay, process exit handles cleanup)
-      if (!this.pollTimer && !(this.nativeObserver && this.lastUnlockResult)) {
+      if (!this._endWatch && !(this.nativeObserver && this.lastUnlockResult)) {
         this.emit('status', { phase: 'error', message: err?.message || 'SC2 WebSocket error' });
       }
     });
@@ -624,38 +636,57 @@ class SC2MatchRunner extends EventEmitter {
     return payload;
   }
 
+  _createWaitingWindow(opts) { return new WaitingWindow(opts); }
+
+  /** Nothing may end the match, or ask SC2 about its end, while its -listen value is cleared. */
+  async _settleNotice() {
+    this._stall?.stop();
+    await this._waiting?.settle();
+  }
+
+  /** Tells this player, in the game itself, why it stands still. Players on one PC have no tunnel to watch. */
+  _watchConnection() {
+    if (!this.link?.health) return;
+    this._answeredAt = Date.now();
+    const { proc } = this;
+    this._waiting = this._createWaitingWindow({
+      pid: proc?.pid,
+      baseBuild: this._activeBaseBuild,
+      alive: () => Boolean(proc?.pid) && (proc.exitCode ?? null) === null && (proc.signalCode ?? null) === null,
+    });
+    this._stall = new StallNotice({
+      link: this.link,
+      peerName: this.peerName,
+      openWindow: () => this._waiting.open(),
+      draw: (lines, { above }) => this.client.drawText(lines.map((text, i) => ({
+        text, x: above ? 0.31 : 0.36, y: (above ? 0.02 : 0.08) + i * 0.04, size: i || above ? 18 : 22, color: i ? [255, 255, 255] : [255, 210, 60],
+      }))),
+      sc2Answers: () => Date.now() - this._answeredAt < SC2_SILENT_MS,
+      onChange: (state) => this.emit('connection', state),
+    });
+    this._stall.start();
+  }
+
   _startMatchMonitor({ mapName, autoSaveReplay, myPlayerId }) {
-    // Poll lightweight 2-byte RequestPing instead of heavy RequestObservation so SC2's main
-    // game thread never hitches serializing unit/map grids during human gameplay!
-    const pollOnce = async () => {
-      if (!this.client || this.client.closed || this._endedEmitted) {
-        return;
-      }
-      try {
-        const { status } = await this.client.ping();
+    this._watchConnection();
+    const { client } = this;
+    this._endWatch = new MatchEndWatch({
+      ping: () => client.ping(), // 2 bytes, no work for SC2; an observation would make it stutter
+      closed: () => client.closed,
+      health: this.link?.health ?? null,
+      onAnswer: () => { this._answeredAt = Date.now(); },
+      between: () => this._timeFrames(),
+      onEnded: () => {
         if (this._endedEmitted) return; // stopped meanwhile
-        if (status === Status.ended || status === Status.quit) {
-          this._endedEmitted = true;
-          this._finishing = this._finishMatch({ mapName, autoSaveReplay, myPlayerId })
-            .catch((err) => console.error('[SC2 LAN Client] The end of the match:', err));
-          return;
-        }
-      } catch {
-        if (this._endedEmitted) return;
-        if (!this.client || this.client.closed) { // 'exit' reports the end; without one, SC2 hangs
-          await this._waitForExitOrKill(API_LOST_MS);
-          return;
-        }
-        // Only slow to answer: keep watching, or the end of the match would be missed.
-      }
-
-      if (this.running && !this._endedEmitted) {
-        this._timeFrames();
-        this.pollTimer = setTimeout(pollOnce, 750);
-      }
-    };
-
-    this.pollTimer = setTimeout(pollOnce, 750);
+        this._endedEmitted = true;
+        this._finishing = this._finishMatch({ mapName, autoSaveReplay, myPlayerId })
+          .catch((err) => console.error('[SC2 LAN Client] The end of the match:', err));
+      },
+      onLost: () => { // 'exit' reports the end; without one, SC2 hangs
+        if (!this._endedEmitted) this._waitForExitOrKill(API_LOST_MS);
+      },
+    });
+    this._endWatch.start();
   }
 
   /** Listeners write files and talk to the lobby. Whatever fails there, SC2 still gets closed. */
@@ -671,6 +702,7 @@ class SC2MatchRunner extends EventEmitter {
   async _finishMatch({ mapName, autoSaveReplay, myPlayerId }) {
     const { client } = this;
     this.timing?.end(); // what follows is not the match any more
+    await this._settleNotice();
     let results = [];
     try {
       const obsResp = await this._unlessStopped(client.observation({}, RESULT_MS)); // only now: later it can crash SC2
@@ -715,9 +747,16 @@ class SC2MatchRunner extends EventEmitter {
 
   /** @returns {Promise<string>} its path. Under its final name there is never a half-written replay. */
   async _saveReplay(client, mapName) {
-    const { saveReplay, errors } = await this._unlessStopped(client.saveReplay(SAVE_REPLAY_MS));
-    if (!saveReplay?.data?.length) throw new Error(errors?.join('; ') || 'StarCraft II returned no replay');
-    return writeNewFile(path.join(getReplaysDir(this.projectRoot), replayBaseName(mapName)), '.SC2Replay', saveReplay.data);
+    const until = Date.now() + SAVE_REPLAY_MS;
+    for (let tries = 1; ; tries++) {
+      const { saveReplay, errors } = await this._unlessStopped(client.saveReplay(Math.max(1, until - Date.now())));
+      if (errors?.length) throw new Error(errors.join('; ')); // it says that there is none
+      const data = saveReplay?.data;
+      const problem = data?.length ? checkReplay(data) : 'StarCraft II returned no replay';
+      if (!problem) return writeNewFile(path.join(getReplaysDir(this.projectRoot), replayBaseName(mapName)), '.SC2Replay', data);
+      if (tries >= REPLAY_TRIES || Date.now() + REPLAY_AGAIN_MS >= until) throw new Error(problem);
+      await this._unlessStopped(new Promise((resolve) => { setTimeout(resolve, REPLAY_AGAIN_MS); }));
+    }
   }
 
   /** Resolves once the player has left the result screen (see resultScreen.js), closed SC2, or pressed Stop. */
@@ -760,10 +799,12 @@ class SC2MatchRunner extends EventEmitter {
   async _timeFrames() {
     const { client, timing } = this;
     if (!timing?.watching || !client || this._timingFrames) return;
+    if (performance.now() - this._framesAt < FRAMES_EVERY_MS) return; // however often the end is asked for
+    this._framesAt = performance.now();
     this._timingFrames = true; // one series at a time, however slowly SC2 answers
     try {
       let last = performance.now();
-      for (let i = 0; i < 3 && !this._endedEmitted; i++) {
+      for (let i = 0; i < 3 && !this._endedEmitted && !this._endWatch?.urgent; i++) {
         await client.ping();
         const now = performance.now();
         timing.frameGap(now - last);
@@ -862,6 +903,8 @@ class SC2MatchRunner extends EventEmitter {
     this._requestStop();
     if (this._finishing) return this._finishing; // it closes SC2 and reports the result
     this._endedEmitted = true;
+    this._endWatch?.stop();
+    await this._settleNotice();
     if (this.client && !this.client.closed) {
       try {
         await this.client.leaveGame(LEAVE_MS);
@@ -888,10 +931,12 @@ class SC2MatchRunner extends EventEmitter {
       this.unlockWatchdog = null;
     }
     this._activeIsGuest = false;
-    if (this.pollTimer) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = null;
-    }
+    this._stall?.stop();
+    this._stall = null;
+    this._waiting?.settle();
+    this._waiting = null;
+    this._endWatch?.stop();
+    this._endWatch = null;
     if (this.client) {
       this.client.close();
       this.client = null;

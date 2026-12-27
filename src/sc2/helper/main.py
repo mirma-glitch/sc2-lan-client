@@ -30,6 +30,7 @@ COMMANDS = {
     "observer-attach": "observer_attach",
     "resume-match": "resume_match",
     "resume-view": "resume_view",
+    "waiting-window": "waiting_window",
 }
 
 

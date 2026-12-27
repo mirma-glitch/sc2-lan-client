@@ -399,7 +399,7 @@ class LocalAppDaemon {
   /** The in-game line for one tunnel's stats. */
   _showTunnelStats({ path: label, pingMs, recoveredPackets }) {
     if (label) this._setConnectionPath(label);
-    if (this.matchStatus.phase !== 'in_game') return;
+    if (this.matchStatus.phase !== 'in_game' || this.matchStatus.connection) return;
     const pingTxt = pingMs != null ? `${pingMs}ms` : 'measuring...';
     const recTxt = recoveredPackets > 0 ? ` • ${recoveredPackets} lost pkt recovered` : '';
     this._setMatchStatus('in_game', `In-Game • ${label || 'Direct UDP'} (${pingTxt}${recTxt})`);
@@ -2319,7 +2319,21 @@ class LocalAppDaemon {
   _followMatch(runner, { map, slots }) {
     const current = () => this.matchRunner === runner;
     let recordId = null;
+    const mine = this.role === 'host' ? 'host' : this.guestPeerId;
+    runner.peerName = slots.find((s) => s.type === 'human' && s.peerId !== mine)?.name;
     runner.on('status', (st) => { if (current()) this._setMatchStatus(st.phase, st.message, st); });
+    runner.on('connection', (state) => {
+      if (!current() || this.matchStatus.phase !== 'in_game') return;
+      if (state) {
+        const status = ['in_game', state.lines.join(' '), { connection: state }];
+        if (this.matchStatus.connection?.kind !== state.kind) this._setMatchStatus(...status);
+        else { // only the seconds: not worth a line in the log
+          this.matchStatus = { phase: status[0], message: status[1], ...status[2] };
+          this._broadcastUi({ type: 'match_status', matchStatus: this.matchStatus });
+        }
+      }
+      else if (this.matchStatus.connection) this._setMatchStatus('in_game', 'In-Game');
+    });
     runner.on('decided', (info) => {
       recordId = this._recordMatch(map.name, slots, info);
       if (current() && this.role === 'guest') this._askHost();

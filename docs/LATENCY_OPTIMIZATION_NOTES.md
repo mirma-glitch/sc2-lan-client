@@ -60,6 +60,21 @@ Simulated ping delays packets between two programs on one PC. It has no real rou
 - Both players get the same delay, whoever hosts.
 - **No dynamic turn buffer was found for LAN.** The turn length is a constant in the LAN setup code. The adaptive buffer names in the binary belong to Battle.net code or have no reference in the network code. `ClientTurnBuffer` only changes the local catch-up: it does not fix the slowdown, but it [evens out motion at 150 ms](#even-motion-at-150-ms-built).
 
+### Asking SC2 for the end of the match
+
+Does a more frequent `RequestPing` cost the player anything? One running match through a tunnel, 2026-12-27, 62 ms turns, 12 blocks of 11 s in mixed order, 4 per interval; 50 ms is far more than the app uses while playing. Brackets: lowest and highest block.
+
+| Player | Ping every | FPS, frame time SD / p99, ms | Frozen, % | Speed, % | Click to command turn: median / mean +- SE, ms | SC2 CPU, % of a core | App CPU, % |
+|---|---|---|---|---|---|---|---|
+| 60 FPS cap | 750 ms | 62.5, 0.53 / 17.0 | 0.00 | 102.05 [101.98-102.11] | not measured | 116.0 [115.3-117.4] | 0.9 |
+| | 250 ms | 62.5, 0.52 / 16.9 | 0.00 | 102.05 [102.01-102.09] | not measured | 115.8 [115.5-116.4] | 0.9 |
+| | 50 ms | 62.5, 0.52 / 16.9 | 0.00 | 102.03 [101.96-102.08] | not measured | 115.7 [114.1-116.8] | 1.1 |
+| 120 FPS cap | 750 ms | 124.9, 0.49 / 9.1 | 0.11 [0.00-0.15] | 102.07 [102.03-102.14] | 26 / 29.2 +- 2.1 (69 clicks) | 133.1 [132.3-134.4] | 0.6 |
+| | 250 ms | 124.9, 0.48 / 9.1 | 0.11 [0.08-0.16] | 102.01 [101.95-102.06] | 25 / 27.6 +- 2.3 (68 clicks) | 132.3 [131.2-134.1] | 0.9 |
+| | 50 ms | 124.8, 0.50 / 9.2 | 0.10 [0.00-0.16] | 102.09 [102.05-102.11] | 30 / 29.7 +- 2.1 (68 clicks) | 134.4 [132.1-136.3] | 1.2 |
+
+No difference beyond the spread between blocks. SC2 answers a ping with its next frame. "Click to command turn" runs from the click reaching SC2 to the turn with the order leaving it; the fixed turn delay comes on top and does not depend on pings. The 60 FPS player's clicks gave no orders, because nothing was selected. One match on one PC, early game. [How the app uses this](ARCHITECTURE_AND_SAFETY.md#after-the-match).
+
 ## 2. Turn length scaled to RTT (built)
 
 Code: `src/sc2/turnSettings.js` (limits and values, also for resumed matches), `src/sc2/turnInterval.js` (agreement), `src/sc2/helper/turn_interval.py`.

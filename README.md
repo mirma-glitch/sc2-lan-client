@@ -172,6 +172,15 @@ For a match that was interrupted, or a position you want to play out.
 
 Spectators can watch a resumed match too.
 
+## If the match stands still
+
+After about 4 seconds without a sign of the other player, StarCraft II shows its own **Waiting for players** window. The match goes on by itself if the connection returns.
+
+- **The name in it is the player this PC is waiting for, not who is to blame.** In a cut connection both players see each other's name. After a Rehost it is the name from the replay.
+- If your own PC has lost its network, a line above the window says so.
+- When the countdown reaches 0, you can press **Drop!**. That ends the match as your victory. Nothing happens if you do not press it.
+- If the window cannot be opened, the app shows a short text in the game instead.
+
 ## After the match
 
 - **The result stays open** until you leave it, press **Stop**, or the next match starts; 10 minutes at most. **Return to Game** lets you look around: the match is already decided, and its replay is saved without waiting for you.

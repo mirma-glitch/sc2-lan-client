@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { makeReplay } = require('./helper/replayFixture');
+const { readReplay } = require('../src/replay/replayFile');
 const { promisify } = require('node:util');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
 const { ResultScreen, GameClock, ownsPort, whereIs } = require('../src/sc2/resultScreen');
@@ -204,7 +206,7 @@ function wonMatch(t, { save = false, quits = true } = {}) {
     close() { sc2.closed = true; },
     ping: async () => ({ status: Status.ended }),
     observation: async () => ({ observation: { playerResult: [{ playerId: 1, resultName: 'Victory' }] } }),
-    saveReplay: async () => ({ saveReplay: { data: Buffer.from('replay') } }),
+    saveReplay: async () => ({ saveReplay: { data: makeReplay() } }),
     leaveGame: async () => { log.push('leave'); },
     quit: async () => { log.push('quit'); if (quits) proc.exitCode = 0; else throw new Error('Timed out'); },
   };
@@ -230,7 +232,7 @@ test('end of a match: decided at once, then the replay, and SC2 stays open', asy
   await pass(t, 2000);
   assert.deepEqual(log, ['decided'], 'the result does not wait for the replay');
   assert.equal(events[0][1].results[0].resultName, 'Victory');
-  deliver({ saveReplay: { data: Buffer.from('replay') } });
+  deliver({ saveReplay: { data: makeReplay() } });
   await pass(t, 60000, 500);
   assert.deepEqual(log, ['decided', 'replay']);
   assert.equal(events[1][1].error, null);
@@ -240,7 +242,7 @@ test('end of a match: decided at once, then the replay, and SC2 stays open', asy
 
 test('Stop while the replay is being saved: it is saved, SC2 is not told to leave, and closes in time', async (t) => {
   const { sc2, log, events, replays, stop } = wonMatch(t, { save: true });
-  sc2.saveReplay = () => new Promise((resolve) => { setTimeout(resolve, 3000, { saveReplay: { data: Buffer.from('replay') } }); });
+  sc2.saveReplay = () => new Promise((resolve) => { setTimeout(resolve, 3000, { saveReplay: { data: makeReplay() } }); });
   await pass(t, 1000);
   assert.deepEqual(log, ['decided']);
   assert.ok(await stop() < 5000);
@@ -297,9 +299,9 @@ test('two SC2s that finish in the same second save two replays', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
   const dir = tempDir(t);
   const save = (data) => new SC2MatchRunner({ sc2Root: 'x', projectRoot: dir, config: {} })
-    ._saveReplay({ saveReplay: async () => ({ saveReplay: { data: Buffer.from(data) } }) }, 'Map');
-  const [a, b] = await Promise.all([save('one'), save('two')]);
-  assert.deepEqual([a, b].map((file) => fs.readFileSync(file, 'utf8')), ['one', 'two']);
+    ._saveReplay({ saveReplay: async () => ({ saveReplay: { data: makeReplay({ loops: data }) } }) }, 'Map');
+  const [a, b] = await Promise.all([save(1000), save(2000)]);
+  assert.deepEqual([a, b].map((file) => readReplay(fs.readFileSync(file)).loops), [1000, 2000]);
 });
 
 test('the result closes when SC2 says that the match is gone, not in a pause', async (t) => {
