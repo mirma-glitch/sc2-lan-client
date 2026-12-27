@@ -175,8 +175,7 @@ function buildTurn({ seq, ack, sender, hash, payload = Buffer.alloc(0) }) {
 
 /**
  * SC2's own 3-2-1, as at a match start: UI state 15 on and off again. SC2 then shows the countdown
- * and stops the game until every player's SC2 has finished it. Found in "Native 3-2-1 countdown",
- * HANDOFF.md. In front of the turn's other events, so that they count after it.
+ * and stops the game until every player's SC2 has finished it. In front of the turn's other events, so that they count after it.
  */
 const COUNTDOWN = Buffer.from('0f0f100f', 'hex');
 

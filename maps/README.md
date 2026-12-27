@@ -8,4 +8,4 @@ It is included, unmodified, as a default starter map so you can host a match rig
 
 ## Your own maps
 
-Put other `.SC2Map` files in this folder; subfolders work too. Git ignores them. See [Adding maps](../README.md#adding-maps).
+Put other `.SC2Map` files in this folder; subfolders work too. Git ignores them. See [Maps and observer mods](../README.md#maps-and-observer-mods).

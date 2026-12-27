@@ -292,7 +292,7 @@ function encodeRequestJoinGame({
 
 /**
  * Requests 23 (WarmstartGame) and 24 (TakeOver) are in SC2_x64.exe but not in the public protocol.
- * They resume a replay as a live match; see "Rehost from replay" in HANDOFF.md.
+ * They resume a replay as a live match; see docs/ARCHITECTURE_AND_SAFETY.md, "Resuming a replay".
  */
 function encodeRequestWarmstartGame({ replayData, playerId, disableFog = false, isHost, mapData }) {
   return Buffer.concat([

@@ -13,15 +13,22 @@ What limits speed and responsiveness at high ping, what is built, and which idea
 
 ## 2. Turn length scaled to RTT (built)
 
-Code: `src/sc2/turnInterval.js`, `src/sc2/helper/turn_interval.py`.
+Code: `src/sc2/turnSettings.js` (limits and values, also for resumed matches), `src/sc2/turnInterval.js` (agreement), `src/sc2/helper/turn_interval.py`.
 
 | Median RTT between the players | Turn | Derived `136B0` |
 |---|---|---|
-| Up to 100 ms, same PC, AI, or unknown | 62 ms (default) | 258 |
-| 101-165 ms | 100 ms | 413 |
+| Up to 70 ms (host's choice "Lower input delay": 100), same PC, AI, or unknown | 62 ms (default) | 258 |
+| Above that, up to 165 ms | 100 ms | 413 |
 | Above 165 ms | 150 ms | 618 |
 
-- The higher value of both PCs counts. The next tier is used if p90 RTT is above 2 turns.
+- The higher value of both PCs counts. The next tier is used if p90 RTT is above 95 ms (62 ms turns; 124 with "Lower input delay") or 200 ms (100 ms turns).
+- **The host's choice:** Settings > Online Match Timing (`turnPolicy` in the config: `smooth`, the default, or `responsive`, the limits used before 2026-12-27). It only moves the 62 ms limits, is read at launch, and results in one length for both PCs. The guest needs no new version. Rehost has its own table.
+- **Jitter is only roughly known:** 12 pings in 1.1 s. With 10 to 12 answers one slow ping is ignored and two decide; with 6 to 9 answers the p90 is the slowest one, so a single one decides. Fewer than 6: no measurement, 62 ms. Spikes that come seconds apart, or start later, are missed. The length does not change during a match.
+- **Why 70 ms (was 100 until 2026-12-27):** 62 ms turns run at about 102% when nothing holds them up. Recorded matches (one PC, simulated ping, 60-125 FPS): 101-102% at up to 50 ms RTT, also with +/-25 ms jitter each way (100.4-101.3% with 5% loss on top), but 98.8-99.5% at 80 ms and 97.7% at 100 ms with jitter. 100 ms turns gave 100.6-100.8% at 130 ms. Between 50 and 80 ms nothing was measured, and 95 ms p90 was not tested as a limit; 70 is an estimate: a turn then takes about half the RTT plus 25 ms, and more than 63 ms is too slow.
+- **Price:** between 71 and 100 ms RTT, input delay rises by roughly 50-75 ms (medians of separate runs: 121-138 ms at 62 ms turns, 195 ms at 100).
+- **Where to see it:** the match badge (hover) gives the turn length, the host's choice and what decided it, and the lobby chat does for 100 and 150 ms; Copy Debug Bundle and `data/server.log` also show the p90.
+- **Rollback:** choose "Lower input delay". In code: `DEFAULT_TURN_POLICY` and `TURN_POLICIES`. Only the lobby host's version decides, so an older app on the other PC still works.
+- **One-step 22 ms turns are not built.** Their 182 units per turn cannot come from the turn length (22 ms gives 94), so they need a write after match init (Rehost does this only while both PCs stand still at the takeover), a negative `ClientTurnBuffer` and another turn timer, none of which a normal match uses. They also still had one unexplained stop in the last live test.
 - **Above 275 ms RTT the lobby warns that the game may still run slowly.** Testing covered 250 ms with +/-25 ms jitter.
 - **Only the two players pick the tier.** Viewers have no influence on it ([live view](OBSERVER_AND_REFEREE_GUIDE.md#2-live-view)).
 - **Measuring:** after `launch_prepare` each PC waits up to 6 s for the game path (12 s where TURN can step in), then sends 12 pings 100 ms apart. Relay lobbies measure the UDP path, direct or TURN, others the lobby WebSocket, because that is where the turn frames travel.
@@ -73,7 +80,7 @@ At 150 ms turns the motion used to rush and then freeze within every turn. At 25
 
 ### Spectator pacing (built)
 
-`viewerPacer.js`, used by `viewerFeed.js` on the spectator's PC. It only changes when a turn is delivered: no memory access, nothing sent to the players.
+`viewerPacer.js`, used by `viewerFeed.js` through its `TimingController` on the spectator's PC. It only changes when a turn is delivered: no memory access, nothing sent to the players.
 
 **Why:** SC2 runs its loops faster while its next turn is already there. A spectator who is behind always has it, so SC2 runs ahead of its own turn timer and then stands still until the next turn is due: 7-14% of the time at 78 and 143 ms. Without the next turn SC2 runs at about 98% and gains slack again.
 
@@ -110,6 +117,55 @@ At 150 ms turns the motion used to rush and then freeze within every turn. At 25
 - The model in `test/viewerPacer.test.js` gives the measured unpaced values within 1 point.
 - **150 ms cannot reach 0% by timing alone.** Without a `ClientTurnBuffer` value SC2 rushes through each turn even when no other is waiting. The players' value (1024) would leave 0.3-1.8% (model), but writing it into a spectator's SC2 is a new use of that address and not approved.
 - At 62 ms a spectator with exactly one turn waiting keeps up to 2% of short stops. Pacing from one turn on would remove them, but also hold many who keep up.
+
+### Timing controller and report (built)
+
+`src/net/timingController.js` holds the agreed turn, the phase and the delivery rules of a match ([overview](ARCHITECTURE_AND_SAFETY.md#match-timing)). For players it changes nothing: every turn is passed on at once. **Settings > Record a timing report** (off by default) adds `src/net/playerShadow.js`, which works out what adaptive timing would do. The result is in Copy Debug Bundle and, after the match, in `data/server.log`.
+
+| Reported | How |
+|---|---|
+| Turns it would hold, and by how much SC2 would be slowed | An even grid of turns. Once SC2 is more than 2.5 ms ahead of it, the next turn would be handed over one frame time before its place, at most 1/8 turn later than SC2 would have taken it |
+| Frame time | Gaps between SC2's answers to pings, weighted mean (time constant 1 s). No FPS steps or limits |
+| Turns where it would do nothing | Frame time unknown for 3 s, a stall of this PC in the last second, far behind, or an unknown turn length |
+| Late turns and why | Arrived late (connection or other PC), a stall of the app on this PC, or there in time but taken late by SC2 |
+| Shift in the 3-2-1 | Mean wait for the other player's turn over 15 turns, less half the RTT. Only the player ahead would move. Wrong if the two directions differ in delay |
+| Turn length that would fit now | RTT during the match, without samples from a stall of this PC. Never applied |
+
+**Why report only:** the hand-over rule ran live only with turn values that the app does not use, and not without stops. With 62 ms turns, holding back the 2% that SC2 runs fast is expected to cost some input delay. The report is an estimate: the rule cannot see how SC2 would react to a held turn.
+
+**Tests:** `test/timingController.test.js`, two simulated SC2s in lockstep. No live match yet.
+
+### Plan: adaptive timing for players (not active)
+
+Active means one thing: a player's own PC hands an arrived turn to its SC2 a little later, one frame time before an even grid. Turn length, turn content and game memory stay as they are. No frame-rate limit.
+
+| | Built | Missing |
+|---|---|---|
+| Normal match | Turn agreement, phase, rule, report | The hold itself; any live run at 62, 100 and 150 ms turns |
+| Rehost | Same, with the values the helper reports back | Same at 65-143 ms turns; the hold may start only after `go` and the 3-2-1, when `turnBarrier` is done |
+| Spectators | Pacing is active on their own PC | Nothing to switch on. Check only that they stay even while the players' turns are held. They never decide anything for the players |
+
+**Steps.** Each needs the one before it to pass.
+
+| # | Work | Needs approval |
+|---|---|---|
+| 1 | Reports from real matches on two PCs: one normal and one resumed, then one with a spectator. Report on, delivery unchanged | Starting SC2, and the second player's time |
+| 2 | Compare the reports with the match: how many turns would be held, at which frame rates, how many late turns the hold would have caused. Stop here if there is nothing to gain | - |
+| 3 | Build the hold where `SC2Tunnel` writes to its own SC2: one timer, order kept, at most 1/8 turn slower per turn. Any error, stall, lost connection or unknown value passes everything on at once, for the rest of the match. New setting, off by default, separate from the report. Both PCs state in the lobby that they have it, else it stays off for both | Changing how players' turns are delivered |
+| 4 | Simulated matches: 50 to 500+ FPS and uneven frames, all turn lengths, packet loss, one PC stalling, one side switched off | - |
+| 5 | Live on one PC, with and without the hold | Starting SC2 with the hold on |
+| 6 | Live on two PCs: normal, Rehost, with a spectator, one full-length match | The same on both PCs |
+| 7 | Offer it as an experimental setting; on by default only after that | Each separately |
+
+**Switch it off again** if one of these shows up against the same match without it (proposed limits, to be confirmed before step 5):
+- a stop that a held turn caused
+- game speed under 99.5% over any 10 s
+- median input delay up by more than one frame
+- a desync, or a difference between the two players' turns
+
+**Known risk:** 62 ms turns run about 2% fast. Holding that back should cost input delay, so at low ping the right answer may be to leave it off.
+
+**Not part of this plan:** other turn values, writes to game memory, and moving a player during the 3-2-1. The last would be a decision of its own after step 6.
 
 ### Engine details
 - `0x12608 = 1000 / session[+0xB0]`; `+0xB0` = 16 turns/s, set as a constant in the LAN config builder at `0x0157F160`.

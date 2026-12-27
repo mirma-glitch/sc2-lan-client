@@ -1,6 +1,9 @@
 'use strict';
 
 const test = require('node:test');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const assert = require('node:assert/strict');
 const {
   GlobalRelay,
@@ -237,4 +240,100 @@ test('joining a LAN-mode lobby never falls back to the relay', async () => {
   lobby.hostMode = 'public';
   await join();
   assert.equal(tried.length, 2, 'Global lobbies keep the relay fallback');
+});
+
+/** A daemon as after start(), but without its servers. `outside`: every request to the internet. */
+function startedDaemon(t, config) {
+  const { LocalAppDaemon } = require('../src/server');
+  const real = { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket };
+  const outside = [];
+  globalThis.fetch = async (url) => {
+    outside.push(String(url));
+    const body = String(url).includes('ipify') ? { ip: '8.8.4.4' } : { lobbies: [] };
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => body, text: async () => '' };
+  };
+  globalThis.WebSocket = class { constructor(url) { outside.push(url); } addEventListener() {} send() {} close() {} };
+  const daemon = new LocalAppDaemon();
+  let saved = { ...daemon.configStore.get(), sc2Root: __dirname, preferredIp: '127.0.0.1', customPublicIp: '', relayUrl: 'https://relay.test', lobbyPort: PORT, ...config };
+  daemon.configStore.get = () => saved;
+  daemon.configStore.update = (patch) => { saved = { ...saved, ...patch }; return saved; };
+  daemon.globalRelay.relayUrl = 'https://relay.test';
+  daemon.directory.directoryUrl = 'https://directory.test';
+  daemon.discovery.advertise = () => {};
+  daemon.discovery.stopAdvertising = () => {};
+  daemon._broadcastUi = () => {};
+  daemon._online = false;
+  daemon._syncOnline();
+  t.after(() => {
+    daemon._leaveLobby();
+    daemon.directory.stop();
+    daemon.globalRelay.stop();
+    Object.assign(globalThis, real);
+  });
+  return { daemon, outside, set: (patch) => { daemon.configStore.update(patch); daemon._syncOnline(); } };
+}
+const settled = () => new Promise((r) => setTimeout(r, 50));
+
+test('LAN mode asks nothing of the internet, also while hosting and after leaving', async (t) => {
+  const { daemon, outside } = startedDaemon(t, { hostMode: 'lan' });
+  await daemon._hostLobby({ name: 'Home' });
+  assert.equal(daemon.lobbyHost.lanOnly, true, 'the default mode counts if the request names none');
+  daemon._leaveLobby();
+  daemon.globalRelay.setRelayUrl('https://other.test');
+  daemon.directory.setUrl('https://other-directory.test');
+  await settled();
+  assert.deepEqual(outside, []);
+  assert.equal(daemon._getFullSnapshot().env.online, false);
+});
+
+test('Global games are read on request, for a hosted Global lobby, and in Global mode; then no more', async (t) => {
+  const { daemon, outside, set } = startedDaemon(t, { hostMode: 'lan' });
+  daemon._showGlobal = true;
+  daemon._syncOnline();
+  await settled();
+  assert.ok(outside.includes('wss://relay.test/ws/directory') && outside.some((u) => u.includes('ipify')));
+  assert.equal(daemon.publicIp, '8.8.4.4');
+  daemon.globalRelay.lobbies.set('x', { id: 'x' });
+  assert.equal(daemon._getMergedLobbies().length, 1);
+  daemon._showGlobal = false;
+  daemon._syncOnline();
+  assert.equal(daemon._getMergedLobbies().length, 0, 'the old list is gone');
+
+  daemon.publicIp = null;
+  await daemon._hostLobby({ name: 'Open', hostMode: 'public' });
+  assert.equal(daemon.lobbyHost.hostIp, '8.8.4.4', 'found before the lobby is listed');
+  assert.equal(daemon._online, true);
+  daemon._leaveLobby();
+  assert.equal(daemon._online, false);
+  await settled();
+  outside.length = 0;
+  await new Promise((r) => setTimeout(r, 3200)); // both lists are asked every 3 s, and lost connections opened again
+  assert.deepEqual(outside, []);
+
+  set({ hostMode: 'public' });
+  assert.equal(daemon._online, true);
+  set({ hostMode: 'lan' });
+  assert.equal(daemon._online, false);
+});
+
+test('host mode: LAN for a new installation; a saved choice, and the old default of an old one, stay', (t) => {
+  const { ConfigStore } = require('../src/store/config');
+  const open = (saved) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-mode-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'data'));
+    if (saved !== undefined) fs.writeFileSync(path.join(root, 'data', 'config.json'), saved);
+    return { store: new ConfigStore(root), again: () => new ConfigStore(root).get().hostMode };
+  };
+  const mode = (saved) => open(saved).store.get().hostMode;
+  assert.equal(mode(), 'lan');
+  assert.equal(mode('{"hostMode":"public"}'), 'public');
+  assert.equal(mode('{"hostMode":"lan"}'), 'lan');
+  assert.equal(mode('{"playerName":"Old"}'), 'public');
+  for (const unclear of ['{"hostMode":"x"}', 'not json', '{}']) assert.equal(mode(unclear), 'lan', unclear);
+  const { store, again } = open();
+  store.update({ playerName: 'New' });
+  assert.equal(again(), 'lan', 'and it stays LAN after a restart');
+  store.update({ hostMode: 'public' });
+  assert.equal(again(), 'public');
 });

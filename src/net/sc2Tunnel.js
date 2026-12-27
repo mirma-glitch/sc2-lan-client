@@ -117,6 +117,7 @@ class SC2Tunnel {
     onRemoteUdp = () => {}, // every UDP packet from the remote SC2
     onTcpData = () => {}, // (connId, chunk, inbound) for every piece of TCP data
     extraTcp = null, // more TCP links, one or a list: { bind } listens here, { target } is where the peer's end leads
+    timing = null, // TimingController of this player's match. It only looks at turns, after they have been passed on
     barrier = null, // TurnBarrier on the players' own link; may hold back what our SC2 sends
     rewriteOffer = false, // both players on one PC: our SC2 has to connect to this tunnel, not to Host itself
     onStream = null, // stream only: no SC2 on either side, just sendStream() to the peer's onStream(bytes)
@@ -124,7 +125,7 @@ class SC2Tunnel {
     mapPort = null, // (port) => Promise<{ ip, port, release }|null>: opens a UDP port on this PC's router
     getTurn = null, // () => Promise<credentials|{ error }>: asked only once a direct connection has failed
     openTurn = connectTurn,
-    stun = discoverStunEndpoint,
+    stun = discoverStunEndpoint, // null: ask no server on the internet
     directTimeoutMs = DIRECT_TIMEOUT_MS,
     turnHostWaitMs = TURN_HOST_WAIT_MS,
   }) {
@@ -148,6 +149,7 @@ class SC2Tunnel {
     this.onTcpData = onTcpData;
     this.extraTcp = [extraTcp || []].flat().slice(0, EXTRA_CONNS.length);
     this.barrier = barrier;
+    this.timing = timing;
     this.rewriteOffer = rewriteOffer;
     this.onStream = onStream;
     this.token = token;
@@ -305,6 +307,7 @@ class SC2Tunnel {
       this.onTcpData(connId, chunk, false);
       if (!this._watched(connId)) this._sendTcpChunk(connId, chunk);
       else for (const part of this.barrier.outgoing(connId, chunk)) this._sendTcpChunk(connId, part);
+      if (this._timed(connId)) this.timing.sent(connId, chunk);
     });
     const onEnd = () => {
       this.barrier?.close(connId);
@@ -318,6 +321,11 @@ class SC2Tunnel {
     return Boolean(this.barrier) && !EXTRA_CONNS.includes(connId[0]);
   }
 
+  /** Only the players' own link, and only while someone wants the report. */
+  _timed(connId) {
+    return Boolean(this.timing?.watching) && !EXTRA_CONNS.includes(connId[0]);
+  }
+
   /** Sends what the barrier has held back, and holds nothing back from now on. */
   releaseBarrier() {
     for (const [connId, bytes] of this.barrier.release()) this._sendTcpChunk(connId, bytes);
@@ -326,6 +334,7 @@ class SC2Tunnel {
   /** For a new pair of SC2s: what the last pair sent, or held back, is over. */
   resetBarrier() {
     this.barrier.reset();
+    this.timing?.reset();
   }
 
   /** A UDP packet of the other SC2, for ours. */
@@ -808,7 +817,7 @@ class SC2Tunnel {
       if (this.mapPort) this._openRouterPort(port);
 
       // Discover our NAT-mapped external UDP endpoint via STUN and share with peer
-      this.stun(this.wanUdp).catch(() => null).then((ep) => {
+      if (this.stun) this.stun(this.wanUdp).catch(() => null).then((ep) => {
         if (this.closed) return;
         if (!ep) {
           this.udpBlocked = true;
@@ -1024,6 +1033,7 @@ class SC2Tunnel {
       const rtt = Math.max(1, Date.now() - sentMs);
       this.pingMs = this.pingMs === null ? rtt : Math.round(this.pingMs * 0.6 + rtt * 0.4);
       this._emitStats();
+      this.timing?.rtt(rtt);
       return;
     }
 
@@ -1177,7 +1187,9 @@ class SC2Tunnel {
     const sock = this.tcpSockets.get(connId);
     if (sock && !sock.destroyed) {
       this.onTcpData(connId, dataBuf, true);
-      sock.write(this._watched(connId) ? this.barrier.incoming(connId, dataBuf) : dataBuf);
+      const bytes = this._watched(connId) ? this.barrier.incoming(connId, dataBuf) : dataBuf;
+      sock.write(bytes);
+      if (this._timed(connId)) this.timing.received(connId, bytes);
     }
   }
 
@@ -1264,6 +1276,7 @@ class SC2Tunnel {
 
   stop() {
     this.closed = true;
+    this.timing?.end();
     this.directUdpReady = false;
     for (const timer of this._timers) clearTimeout(timer);
     this._timers.clear();

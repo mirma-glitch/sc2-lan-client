@@ -38,7 +38,7 @@ class DirectoryClient extends EventEmitter {
     this.connected = false;
     if (!this.directoryUrl) {
       this.emit('update', []);
-    } else {
+    } else if (this.pollTimer) {
       this.pollNow();
     }
   }
@@ -136,6 +136,8 @@ class DirectoryClient extends EventEmitter {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.lobbies = [];
+    this.connected = false;
   }
 }
 

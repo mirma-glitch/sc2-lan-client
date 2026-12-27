@@ -111,6 +111,10 @@ function openUi(port) {
     `--user-data-dir=${profileDirFor(port)}`,
     '--no-first-run',
     '--no-default-browser-check',
+    // The page is local, so the browser has no reason to contact anyone by itself.
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
     '--window-size=1240,800',
   ]] : ['explorer.exe', [url]];
   const child = spawn(exe, args, { detached: true, stdio: 'ignore' });

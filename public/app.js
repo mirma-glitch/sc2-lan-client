@@ -57,7 +57,7 @@ function formatBytes(bytes) {
 // --- Navigation ---
 
 const VIEW_TITLES = {
-  lobbies: 'LAN Lobbies',
+  lobbies: 'Lobbies',
   host: 'Host Game',
   room: 'Active Lobby',
   maps: 'Maps',
@@ -186,7 +186,7 @@ function renderSidebarAndHeader() {
   document.getElementById('profile-name').textContent = name;
   document.getElementById('profile-avatar').textContent = name[0].toUpperCase();
   const pubIp = state.env.effectivePublicIp;
-  document.getElementById('profile-public-ip').textContent = pubIp ? `Global: ${pubIp}` : 'Global: Offline / Unknown';
+  document.getElementById('profile-public-ip').textContent = pubIp ? `Global: ${pubIp}` : state.env.online ? 'Global: Offline / Unknown' : 'Global: Off (LAN mode)';
   document.getElementById('profile-ip').textContent = `Local: ${state.config.preferredIp || '127.0.0.1'}`;
 
   const pill = document.getElementById('sc2-status-pill');
@@ -289,16 +289,19 @@ function formatUnlockLiveBadgeHtml(res, inMatch) {
 function renderTurnBadge(el, visible) {
   if (!el) return;
   const t = state.room?.state?.turnInterval;
-  // Nothing to say for AI, same-PC and low-ping matches.
-  const show = Boolean(visible && t && (t.phase !== 'default' || t.reason));
+  // Nothing to say for AI and same-PC matches.
+  const show = Boolean(visible && t && (t.phase !== 'default' || t.reason || t.basis));
   el.classList.toggle('hidden', !show);
   if (!show) return;
   const rtt = Number.isFinite(t.rttMs) ? ` • RTT ${t.rttMs}` : '';
+  const why = `${t.basis ? `. Reason: ${t.basis}` : ''}${t.policy ? `. Host's choice: ${t.policy}` : ''}`;
   const [cls, text, title] = {
     measuring: ['syncing', 'MEASURING RTT', 'Measuring the connection before SC2 starts'],
     agreed: ['syncing', `TURN ${t.turnMs} ms PENDING${rtt}`, 'Waiting for both PCs to confirm the turn length'],
-    verified: ['ready', `TURN ${t.turnMs} ms${rtt}`, `Both PCs confirmed ${t.turnMs} ms turns, for full game speed at this ping`],
-    default: ['sac-blocked', `TURN ${t.turnMs} ms (DEFAULT)${rtt}`, `Longer turns are not used: ${t.reason}`],
+    verified: ['ready', `TURN ${t.turnMs} ms${rtt}`, `Both PCs confirmed ${t.turnMs} ms turns${why}`],
+    default: t.reason
+      ? ['sac-blocked', `TURN ${t.turnMs} ms (DEFAULT)${rtt}`, `Longer turns are not used: ${t.reason}${why}`]
+      : ['ready', `TURN ${t.turnMs} ms${rtt}`, `StarCraft II's own turn length${why}`],
   }[t.phase] || ['sac-blocked', 'LAUNCH STOPPED', t.reason || ''];
   el.className = `mini-tag ${cls}`;
   el.textContent = text;
@@ -419,9 +422,15 @@ function renderLobbies() {
   const statusEl = document.getElementById('directory-status-text');
   if (statusEl && state.env) {
     const prov = state.env.relayProvider === 'cloudflare' ? 'Cloudflare Relay' : 'Global Relay (ntfy.sh)';
-    statusEl.textContent = state.env.directoryConnected
-      ? `${prov} + LAN auto-discovery active (no IP needed)`
-      : `Connecting to ${prov}... • LAN auto-discovery active`;
+    if (!state.env.online) statusEl.textContent = 'LAN games only. Global games are off.';
+    else {
+      statusEl.textContent = state.env.directoryConnected
+        ? `${prov} + LAN auto-discovery active (no IP needed)`
+        : `Connecting to ${prov}... • LAN auto-discovery active`;
+    }
+    const globalBtn = document.getElementById('btn-show-global');
+    globalBtn.classList.toggle('hidden', state.config?.hostMode === 'public' || state.room?.role === 'host');
+    globalBtn.textContent = state.env.online ? 'Hide Global Games' : 'Show Global Games';
   }
 
   const list = document.getElementById('lobbies-list');
@@ -429,7 +438,7 @@ function renderLobbies() {
     list.innerHTML = `
       <div class="empty-state">
         <div class="empty-title">No open games right now</div>
-        <p>Click <strong>Host Game</strong> to create a match—anyone on your LAN or Global Directory will see it here and can click <strong>Join</strong>.</p>
+        <p>Click <strong>Host Game</strong> to create a match. ${state.env?.online ? 'Others on your network, and everyone if you host a Global lobby, see it' : 'Others on your network see it'} here and can click <strong>Join</strong>.</p>
       </div>`;
     return;
   }
@@ -531,6 +540,7 @@ function renderHostForm() {
 
   if (!maps.length) {
     select.innerHTML = '<option value="">No .SC2Map files found in StarCraft II/Maps</option>';
+    hint.dataset.found = '';
     hint.textContent = 'Tip: Download Melee maps into C:\\Program Files (x86)\\StarCraft II\\Maps\\ to host matches.';
   } else {
     const prev = select.value;
@@ -539,7 +549,7 @@ function renderHostForm() {
       .join('');
     const keep = prev && maps.some((m) => m.relativePath === prev);
     select.value = keep ? prev : state.env.defaultMap || maps[0].relativePath;
-    hint.textContent = `${maps.length} map(s) detected. Guests without the map will auto-download it over LAN.`;
+    hint.dataset.found = `${maps.length} map(s) detected.`;
   }
 
   const nameInput = document.getElementById('host-name');
@@ -547,8 +557,8 @@ function renderHostForm() {
     nameInput.value = `${state.config.playerName}'s Game`;
   }
   const modeSel = document.getElementById('host-mode');
-  if (modeSel && state.config?.hostMode) {
-    modeSel.value = state.config.hostMode;
+  if (modeSel && state.config?.hostMode && modeSel.dataset.saved !== state.config.hostMode) {
+    modeSel.value = modeSel.dataset.saved = state.config.hostMode; // else a choice made here is kept
   }
   const modSel = document.getElementById('host-interface');
   if (modSel) {
@@ -559,22 +569,38 @@ function renderHostForm() {
   const modHint = document.getElementById('host-interface-hint');
   if (modHint && state.env?.interfacesDir) {
     const count = (state.env.observerInterfaces || []).length;
-    modHint.textContent = count
-      ? `${count} observer mod(s) found. Applied only to Observers/Casters/Referees (auto-synced).`
-      : `Drop .SC2Interface files into ${state.env.interfacesDir} or Documents\\StarCraft II\\Interfaces.`;
+    modHint.dataset.found = count ? `${count} observer mod(s) found. Only spectators use it.` : '';
+    if (!count) modHint.textContent = `Drop .SC2Interface files into ${state.env.interfacesDir} or Documents\\StarCraft II\\Interfaces.`;
   }
+  renderHostMode();
+}
+
+/** Everything in the Host form that depends on LAN or Global. */
+function renderHostMode() {
+  const lan = document.getElementById('host-mode').value !== 'public';
+  document.getElementById('host-title').textContent = lan ? 'Host a LAN Match' : 'Host a Global Match';
+  document.getElementById('btn-create-lobby').textContent = lan ? 'Create LAN Lobby' : 'Create Global Lobby';
+  document.getElementById('host-mode-hint').textContent = lan
+    ? 'Only your own network or VPN can see and join the lobby.'
+    : 'Privacy notice: this publishes your public IP address on a public relay, so that others can see your lobby.';
+  const found = (id, note) => {
+    const el = document.getElementById(id);
+    if (el.dataset.found) el.textContent = `${el.dataset.found} ${note}`;
+  };
+  found('host-map-hint', lan ? 'Others get the map from your PC if they do not have it.' : 'No maps are sent: everyone needs exactly the same file.');
+  found('host-interface-hint', lan ? 'They get it from your PC.' : 'No mods are sent: each of them needs exactly the same file.');
   updateHostPreviewAddr();
 }
 
 function updateHostPreviewAddr() {
   const el = document.getElementById('host-preview-addr');
   if (!el || !state.config || !state.env) return;
-  const mode = document.getElementById('host-mode')?.value || state.config.hostMode || 'public';
+  const mode = document.getElementById('host-mode').value;
   const port = state.config.lobbyPort || 7780;
   const ip = mode === 'public'
-    ? (state.env.effectivePublicIp || state.config.preferredIp || '127.0.0.1')
+    ? (state.env.effectivePublicIp || '(public IP: found when you create the lobby)')
     : (state.config.preferredIp || '127.0.0.1');
-  el.textContent = `${ip}:${port}`;
+  el.textContent = ip.startsWith('(') ? ip : `${ip}:${port}`;
 }
 
 function buildRoleAssignOptionsHtml(slots, currentRoleKey, allowKick) {
@@ -1083,7 +1109,11 @@ function renderSettings() {
   const dirInput = document.getElementById('set-directory-url');
   if (dirInput) dirInput.value = state.config.directoryUrl || '';
   const hostModeSel = document.getElementById('set-host-mode');
-  if (hostModeSel) hostModeSel.value = state.config.hostMode || 'public';
+  if (hostModeSel) hostModeSel.value = state.config.hostMode === 'public' ? 'public' : 'lan';
+  const timingSel = document.getElementById('set-turn-policy');
+  if (timingSel) timingSel.value = state.config.turnPolicy === 'responsive' ? 'responsive' : 'smooth';
+  const shadowBox = document.getElementById('set-timing-shadow');
+  if (shadowBox) shadowBox.checked = state.config.timingShadow === true;
   const pubInput = document.getElementById('set-custom-public-ip');
   if (pubInput) {
     pubInput.value = state.config.customPublicIp || '';
@@ -1097,6 +1127,14 @@ document.getElementById('btn-refresh-lobbies').addEventListener('click', async (
   try {
     await api('/api/lobbies/refresh', {});
     toast('Refreshed open games');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btn-show-global').addEventListener('click', async () => {
+  try {
+    await api('/api/lobbies/global', { show: !state.env?.online });
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -1117,6 +1155,8 @@ document.getElementById('form-direct-join').addEventListener('submit', async (e)
 
 document.getElementById('form-host').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const btn = document.getElementById('btn-create-lobby');
+  btn.disabled = true; // a Global lobby may have to find the public IP first
   try {
     await api('/api/lobby/host', {
       name: document.getElementById('host-name').value.trim(),
@@ -1129,10 +1169,12 @@ document.getElementById('form-host').addEventListener('submit', async (e) => {
     });
   } catch (err) {
     toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
   }
 });
 
-document.getElementById('host-mode').addEventListener('change', updateHostPreviewAddr);
+document.getElementById('host-mode').addEventListener('change', renderHostMode);
 
 document.getElementById('profile-public-ip').addEventListener('click', () => {
   const pubIp = state.env?.effectivePublicIp;
@@ -1430,6 +1472,8 @@ document.getElementById('form-settings').addEventListener('submit', async (e) =>
       relayUrl: document.getElementById('set-relay-url')?.value.trim() || '',
       directoryUrl: document.getElementById('set-directory-url').value.trim(),
       hostMode: document.getElementById('set-host-mode').value,
+      turnPolicy: document.getElementById('set-turn-policy').value,
+      timingShadow: document.getElementById('set-timing-shadow').checked,
       customPublicIp: document.getElementById('set-custom-public-ip').value.trim(),
       displayMode: parseInt(document.getElementById('set-display-mode').value, 10),
       windowWidth: w || 1280,

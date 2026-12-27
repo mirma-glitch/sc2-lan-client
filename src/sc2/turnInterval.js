@@ -3,17 +3,10 @@
 const { ensurePythonRuntime } = require('./pythonRuntime');
 const { runHelper: runPythonHelper } = require('./helperRunner');
 const { getBuildProfile, verifySc2BinaryHash, appendUnlockLog, DEFAULT_UNLOCK_LOG_PATH } = require('./guestInputUnlock');
+const {
+  DEFAULT_TURN_MS, DEFAULT_TURN_POLICY, turnPolicy, chooseTurn, isScaledTurn, summarizeRtt,
+} = require('./turnSettings'); // every turn length and its limits
 
-const DEFAULT_TURN_MS = 62; // SC2's own LAN value; the helper never runs for it
-/**
- * A turn length keeps full game speed while 2 turns cover the RTT. The limits leave about
- * 20% margin for jitter. See docs/LATENCY_OPTIMIZATION_NOTES.md.
- */
-const TURN_TIERS = [
-  { turnMs: DEFAULT_TURN_MS, maxRttMs: 100 },
-  { turnMs: 100, maxRttMs: 165 },
-  { turnMs: 150, maxRttMs: Infinity },
-];
 const VERIFIED_RTT_LIMIT_MS = 275; // tested at 250 ms with +/-25 ms jitter
 const TURN_PROTOCOL = 1;
 const NATIVE_OBSERVER_PROTOCOL = 2; // 2: the lobby host's Virtual Observer; 1 was a third SC2 in the match
@@ -25,19 +18,6 @@ const ACCEPT_WAIT_MS = 5000;
 const PEER_VERIFY_WAIT_MS = 15000;
 const VIRTUAL_OBSERVER_VERIFY_WAIT_MS = 75000; // it reports once the map has loaded, and gives up by itself after 60 s
 
-function isScaledTurn(turnMs) {
-  return TURN_TIERS.some((t) => t.turnMs === turnMs && t.turnMs !== DEFAULT_TURN_MS);
-}
-
-/** @returns {{medianMs:number,p90Ms:number,count:number}|null} */
-function summarizeRtt(samples) {
-  const s = samples.filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
-  if (!s.length) return null;
-  const mid = s.length >> 1;
-  const median = s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
-  return { medianMs: Math.round(median), p90Ms: Math.round(s[Math.ceil(0.9 * s.length) - 1]), count: s.length };
-}
-
 /** The worse of both peers' measurements; one alone is enough because both time the same path. */
 function combineRtt(...summaries) {
   const ok = summaries.filter((r) => [r?.medianMs, r?.p90Ms].every((v) => Number.isFinite(v) && v >= 0 && v < 60000));
@@ -45,10 +25,16 @@ function combineRtt(...summaries) {
   return { medianMs: Math.max(...ok.map((r) => r.medianMs)), p90Ms: Math.max(...ok.map((r) => r.p90Ms)) };
 }
 
-function selectTurnInterval({ medianMs, p90Ms }) {
-  let i = TURN_TIERS.findIndex((t) => medianMs <= t.maxRttMs);
-  if (p90Ms > 2 * TURN_TIERS[i].turnMs && i < TURN_TIERS.length - 1) i++;
-  return TURN_TIERS[i].turnMs;
+function selectTurnInterval(rtt, policy) {
+  return chooseTurn(rtt, policy).turnMs;
+}
+
+/** One line for the debug bundle, from TurnCoordinator.view(). */
+function describeTurn(view) {
+  if (!view) return 'no launch in progress';
+  const { phase, turnMs, rttMs, p90Ms, policy, basis, reason, warning } = view;
+  const ping = Number.isFinite(rttMs) ? `RTT ${rttMs} ms${Number.isFinite(p90Ms) ? `, p90 ${p90Ms} ms` : ''}` : 'RTT not measured';
+  return [`${turnMs} ms (${phase}), ${ping}`, policy && `host's choice: ${policy}`, basis, reason && `note: ${reason}`, warning].filter(Boolean).join('; ');
 }
 
 /** Can this PC apply a scaled turn length right now? */
@@ -176,6 +162,9 @@ class TurnCoordinator {
     this.phase = this.active ? 'measuring' : 'default';
     this.turnMs = DEFAULT_TURN_MS;
     this.rttMs = null;
+    this.p90Ms = null;
+    this.policy = null; // the lobby host's choice, as shown
+    this.basis = null; // what the measured connection asks for
     this.warning = null;
     this.done = !this.active;
     this._inbox = new Map();
@@ -185,8 +174,8 @@ class TurnCoordinator {
   }
 
   view() {
-    const { phase, turnMs, rttMs, reason, warning } = this;
-    return { phase, turnMs, rttMs, reason, warning };
+    const { phase, turnMs, rttMs, p90Ms, policy, basis, reason, warning } = this;
+    return { phase, turnMs, rttMs, p90Ms, policy, basis, reason, warning };
   }
 
   send(type, fields = {}) {
@@ -194,8 +183,9 @@ class TurnCoordinator {
   }
 
   /** Resolves with the turn length every SC2 must use. Rejects only if the launch was cancelled. */
-  async negotiate({ measureLocal, localCheck, prepareObserver = async () => {} }) {
+  async negotiate({ measureLocal, localCheck, prepareObserver = async () => {}, policy }) {
     if (!this.active) return DEFAULT_TURN_MS;
+    if (this.negotiable) this.policy = turnPolicy(policy).label;
     const quiet = (fn) => Promise.resolve().then(fn).catch(() => null);
     const [local, peer, observerError] = await Promise.all([
       quiet(measureLocal),
@@ -208,9 +198,10 @@ class TurnCoordinator {
 
     const rtt = combineRtt(local, peer?.rtt);
     this.rttMs = rtt ? rtt.medianMs : null;
+    this.p90Ms = rtt ? rtt.p90Ms : null;
     let { reason } = this;
     let turnMs = DEFAULT_TURN_MS;
-    if (this.negotiable && rtt) turnMs = selectTurnInterval(rtt);
+    if (this.negotiable && rtt) ({ turnMs, basis: this.basis } = chooseTurn(rtt, policy));
     else if (this.negotiable) reason = 'RTT could not be measured';
 
     const scaled = () => turnMs !== DEFAULT_TURN_MS;
@@ -347,13 +338,14 @@ class TurnCoordinator {
 
 module.exports = {
   DEFAULT_TURN_MS,
-  TURN_TIERS,
+  DEFAULT_TURN_POLICY,
   TURN_PROTOCOL,
   NATIVE_OBSERVER_PROTOCOL,
   isScaledTurn,
   summarizeRtt,
   combineRtt,
   selectTurnInterval,
+  describeTurn,
   checkTurnCapability,
   startTurnInterval,
   startObserverGate,

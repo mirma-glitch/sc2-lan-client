@@ -14,7 +14,7 @@ with a new SC2.
     state               read only
 
 Every write happens with SC2 suspended, after the 8 checks in check_ready(), and is read back.
-Findings: "Rehost from replay" in HANDOFF.md.
+How it is used: docs/ARCHITECTURE_AND_SAFETY.md, "Resuming a replay".
 """
 import json
 import struct

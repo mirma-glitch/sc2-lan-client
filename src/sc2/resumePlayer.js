@@ -241,7 +241,8 @@ class ResumePlayer extends EventEmitter {
   }
 
   async _setLive({ turnMs }) {
-    await this._ask('live', { turnMs });
+    const set = await this._ask('live', { turnMs });
+    this.tunnel.timing?.agree({ turnMs, units: set?.perTurn, buffer: set?.buffer }); // what SC2 really has
   }
 
   /** SC2 itself then shows 3-2-1 and stops the game for it. */
@@ -252,6 +253,8 @@ class ResumePlayer extends EventEmitter {
   async _go() {
     await this._ask('go');
     this.live = true;
+    this.tunnel.timing?.go();
+    this._runner.timing = this.tunnel.timing ?? null;
     this._helper.close(); // nothing more to write; from here on only the unlock watchdog looks at SC2
     this._runner.monitorResumed({ mapName: this.mapName, myPlayerId: this.playerId });
     this._status('in_game', `Match resumed at ${clock(this.targetLoop)}! (Player ${this.playerId})`);

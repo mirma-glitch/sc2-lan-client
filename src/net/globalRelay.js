@@ -184,7 +184,7 @@ class GlobalRelay extends EventEmitter {
       try { oldWs.close(); } catch { /* ignore */ }
     }
 
-    if (!this.stopped) {
+    if (!this.stopped && (this.pruneTimer || wasAdvertising)) { // not in LAN mode, where start() was never called
       this._connect();
       if (wasAdvertising) {
         this.advertise(wasAdvertising);
@@ -674,6 +674,8 @@ class GlobalRelay extends EventEmitter {
       this.ws = null;
     }
     this.connected = false;
+    this.lobbies.clear();
+    this._initialDiscoverSent = false;
   }
 }
 

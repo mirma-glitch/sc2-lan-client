@@ -2,31 +2,117 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { EventEmitter } = require('events');
 const {
-  isScaledTurn, summarizeRtt, combineRtt, selectTurnInterval, checkTurnCapability, startTurnInterval, TurnCoordinator,
+  isScaledTurn, summarizeRtt, combineRtt, selectTurnInterval, describeTurn, checkTurnCapability, startTurnInterval, TurnCoordinator,
 } = require('../src/sc2/turnInterval');
 const { BUILD_PROFILES } = require('../src/sc2/guestInputUnlock');
 const { LobbyHost } = require('../src/net/lobbyHost');
 const { SC2Tunnel } = require('../src/net/sc2Tunnel');
 const { SC2MatchRunner, buildPortConfig } = require('../src/sc2/launcher');
 const { LocalAppDaemon } = require('../src/server');
+const { ConfigStore } = require('../src/store/config');
 
 const rtt = (medianMs, p90Ms = medianMs) => ({ medianMs, p90Ms });
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 test('tiers: edges, jitter bump and RTT summary', () => {
   const pick = (...a) => selectTurnInterval(rtt(...a));
-  assert.deepEqual([0, 60, 100].map((v) => pick(v)), [62, 62, 62]);
-  assert.deepEqual([101, 130, 165].map((v) => pick(v)), [100, 100, 100]);
+  assert.deepEqual([0, 50, 70].map((v) => pick(v)), [62, 62, 62]);
+  assert.deepEqual([71, 80, 100, 165].map((v) => pick(v)), [100, 100, 100, 100]);
   assert.deepEqual([166, 250, 900].map((v) => pick(v)), [150, 150, 150]);
-  assert.deepEqual([pick(90, 124), pick(90, 125), pick(150, 200), pick(150, 201), pick(250, 900)], [62, 100, 100, 150, 150]);
+  assert.deepEqual([pick(50, 95), pick(50, 96), pick(150, 200), pick(150, 201), pick(250, 900)], [62, 100, 100, 150, 150]);
   assert.deepEqual([62, 100, 150, 125, undefined].map(isScaledTurn), [false, true, true, false, false]);
   assert.deepEqual(summarizeRtt([...Array(11).fill(100), 900]), { medianMs: 100, p90Ms: 100, count: 12 });
   assert.equal(summarizeRtt([]), null);
   assert.deepEqual(combineRtt(rtt(120, 130), rtt(110, 140)), rtt(120, 140));
   assert.deepEqual(combineRtt(null, rtt(110, 140)), rtt(110, 140));
   assert.equal(combineRtt(null, undefined, { medianMs: 'x', p90Ms: NaN }, rtt(-1)), null);
+});
+
+test('the choice is explained: ping, jitter, refusal and no measurement', async () => {
+  const run = async (measured, opts = { answer: {} }) => {
+    const k = coordinator(opts);
+    await k.negotiate(measured);
+    return describeTurn(k.c.view());
+  };
+  assert.equal(await run(rtt(20, 24)), '62 ms (default), RTT 20 ms, p90 24 ms; host\'s choice: Smoother; ping of 20 ms is within the 70 ms limit for 62 ms turns');
+  assert.equal(await run(rtt(80, 84)), '100 ms (agreed), RTT 80 ms, p90 84 ms; host\'s choice: Smoother; ping of 80 ms is above the 70 ms limit for 62 ms turns');
+  assert.match(await run(rtt(50, 120)), /^100 ms \(agreed\).*; unsteady ping: at least 1 in 10 test pings took 120 ms or longer, the limit for 62 ms turns is 95 ms$/);
+  assert.match(await run(rtt(80), { answer: { ok: false, reason: 'blocked' } }), /^62 ms \(default\), RTT 80 ms.*; note: other player: blocked$/);
+  assert.equal(await run(null), '62 ms (default), RTT not measured; host\'s choice: Smoother; note: RTT could not be measured');
+  assert.equal(describeTurn(null), 'no launch in progress');
+
+  const k = coordinator({ answer: {} });
+  k.c.handlePeer({ type: 'turn_rtt', launchId: 'L', rtt: rtt(75, 80) });
+  assert.equal(await k.negotiate(rtt(60, 99)), 100, 'the worse measurement of the two PCs decides');
+  assert.deepEqual(k.sent.filter((m) => m.turnMs).map((m) => [m.type, m.turnMs]), [['turn_propose', 100], ['turn_commit', 100]]);
+  assert.deepEqual([k.c.view().rttMs, k.c.view().p90Ms], [75, 99]);
+});
+
+test('the host can keep the earlier limits; anything unknown means the default', () => {
+  const before = (medianMs, p90Ms) => { // the rule before there was a choice
+    const tiers = [[62, 100], [100, 165], [150, Infinity]];
+    let i = tiers.findIndex(([, max]) => medianMs <= max);
+    if (p90Ms > 2 * tiers[i][0] && i < 2) i++;
+    return tiers[i][0];
+  };
+  for (let median = 0; median <= 320; median += 1) {
+    for (const over of [0, 10, 24, 25, 50, 100, 200]) {
+      const r = rtt(median, median + over);
+      assert.equal(selectTurnInterval(r, 'responsive'), before(r.medianMs, r.p90Ms), `${median}+${over}`);
+      assert.ok(selectTurnInterval(r, 'smooth') >= selectTurnInterval(r, 'responsive'));
+      if (median > 100) assert.equal(selectTurnInterval(r, 'smooth'), selectTurnInterval(r, 'responsive'), 'only 62 ms turns differ');
+    }
+  }
+  for (const bad of [undefined, null, '', 'nonsense', 'constructor', 5]) assert.equal(selectTurnInterval(rtt(80), bad), 100);
+});
+
+test('the host choice: one length for both, and every fallback as before', async () => {
+  let k = coordinator({ answer: {} });
+  assert.equal(await k.negotiate(rtt(80, 90), undefined, 'responsive'), 62);
+  assert.deepEqual(k.sent, [{ type: 'turn_commit', launchId: 'L', turnMs: 62 }], 'an older peer sees nothing new');
+  assert.deepEqual([k.c.view().policy, k.c.view().reason], ['Lower input delay', null]);
+  assert.match(k.c.view().basis, /within the 100 ms limit/);
+
+  for (const policy of ['smooth', 'responsive']) {
+    for (const [opts, args, why] of [
+      [{ answer: {} }, [null], /could not be measured/],
+      [{ answer: {} }, [rtt(120), { ok: false, reason: 'no helper' }], /lobby host: no helper/],
+      [{ answer: { ok: false, reason: 'blocked' } }, [rtt(120), undefined], /other player: blocked/],
+      [{}, [rtt(120), undefined], /did not answer/],
+    ]) {
+      k = coordinator(opts);
+      assert.equal(await k.negotiate(args[0], args[1], policy), 62);
+      assert.match(k.c.view().reason, why);
+    }
+  }
+  k = coordinator({ answer: {} });
+  k.c.handlePeer({ type: 'turn_rtt', launchId: 'L', rtt: rtt(80), policy: 'responsive' });
+  assert.equal(await k.negotiate(rtt(80), undefined, 'smooth'), 100, 'a guest has no say');
+  const off = new TurnCoordinator({ launchId: 'L', reason: 'G uses an older app version' });
+  assert.equal(await off.negotiate({ policy: 'smooth' }), 62);
+  assert.equal(off.view().policy, null);
+});
+
+test('the saved choice reaches the launch; a config without it gets the default', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc2lan-policy-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'data'));
+  fs.writeFileSync(path.join(root, 'data', 'config.json'), JSON.stringify({ playerName: 'Old', hostMode: 'lan' }));
+  const store = new ConfigStore(root);
+  assert.deepEqual([store.get().turnPolicy, store.get().playerName, store.get().hostMode], ['smooth', 'Old', 'lan']);
+  store.update({ turnPolicy: 'responsive' });
+  assert.equal(new ConfigStore(root).get().turnPolicy, 'responsive');
+
+  const { d } = guestDaemon();
+  let asked;
+  const lobby = { negotiateTurnInterval: async (_, o) => { asked = o; throw new Error('stop here'); } };
+  await assert.rejects(d._hostStartSc2({ lobby, runner: new EventEmitter(), launchPayload: { negotiateTurn: true, slots: [] }, hostMySlot: {}, config: store.get(), launchFailed() {} }), /stop here/);
+  assert.equal(asked.policy, 'responsive');
 });
 
 test('capability needs a working helper, a supported build and the pinned hash', () => {
@@ -87,7 +173,7 @@ function coordinator(extra = {}) {
     },
     onAbort: (a) => aborts.push(a),
   });
-  const negotiate = (local = rtt(250), check = { ok: true }) => c.negotiate({ measureLocal: async () => local, localCheck: async () => check });
+  const negotiate = (local = rtt(250), check = { ok: true }, policy) => c.negotiate({ measureLocal: async () => local, localCheck: async () => check, policy });
   return { c, sent, aborts, negotiate, types: () => sent.map((m) => m.type) };
 }
 

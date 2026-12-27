@@ -1,6 +1,7 @@
 'use strict';
 
 const { clock } = require('./resumePlayer');
+const { selectResumeTurn } = require('./turnSettings');
 
 const RESUME_PROTOCOL = 2; // 2: SC2's own countdown
 const MAX_TRIES = 3;
@@ -14,24 +15,6 @@ const SETTLE_TRIES = 5;
 const ALIGN_TRIES = 10;
 const GATE_TURNS = 4; // compared at least
 const COUNTDOWN_S = 3; // SC2's own; it cannot be set
-
-/**
- * Turn lengths for live play and up to which round trip each is used: a turn has to be about 25 to
- * 50 ms longer than the way to the other player. Each gives whole loops, so exactly 100% speed.
- */
-const TURN_TIERS = [
-  { turnMs: 65, maxRttMs: 35 },
-  { turnMs: 78, maxRttMs: 60 },
-  { turnMs: 91, maxRttMs: 115 },
-  { turnMs: 143, maxRttMs: Infinity },
-];
-
-/** `rtt` as from summarizeRtt(), or null. */
-function selectResumeTurn(rtt) {
-  if (!rtt) return TURN_TIERS.at(-1).turnMs;
-  const worst = Math.max(rtt.medianMs, rtt.p90Ms - 25); // jitter that one turn length absorbs
-  return TURN_TIERS.find((t) => worst <= t.maxRttMs).turnMs;
-}
 
 /** Null, or why the match cannot be resumed at this loop. */
 function loopBlocker(loop, replayLoops) {

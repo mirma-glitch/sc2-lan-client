@@ -5,8 +5,7 @@ const net = require('net');
 const { EventEmitter } = require('events');
 const wire = require('./sc2Wire');
 const { PlayerLink } = require('./virtualObserver');
-const { ViewerPacer, normalValues } = require('./viewerPacer');
-const { CountdownLock } = require('./countdownLock');
+const { TimingController } = require('./timingController');
 
 /**
  * Plays a match history into the SC2 on a viewer's PC. It imitates the match's members on
@@ -55,14 +54,11 @@ const listenTcp = (port) => new Promise((resolve, reject) => {
  */
 class ViewerFeed extends EventEmitter {
   /** @param {boolean} [o.resumed]  a resumed match: the ResumeViewer says by `limit` how far to play */
-  constructor({ turnMs, members = ['host', 'guest'], firstPort = FIRST_PORT, resumed = false, now = () => performance.now() }) {
+  constructor({ turnMs, members = ['host', 'guest'], firstPort = FIRST_PORT, resumed = false, now }) {
     super();
-    this._now = now;
-    this._pacer = null; // see startPacing()
-    this._hold = null; // { turn, until, over }: `turn` is passed on at `until`; those after it with the viewer's next frame, or at `over`
+    /** Decides when a turn may go to this SC2, and follows the 3-2-1. The timer for it is here. */
+    this.timing = new TimingController({ side: 'viewer', kind: resumed ? 'rehost' : 'normal', turnMs, now });
     this._holdTimer = null;
-    this._lock = new CountdownLock({ resumed });
-    this.turnMs = turnMs;
     this.name = NAME;
     /**
      * This viewer steers the Lead Observer. Its camera is then hidden from this SC2, which could
@@ -132,6 +128,7 @@ class ViewerFeed extends EventEmitter {
 
   _close() {
     this._stopPacing();
+    this.timing.end();
     for (const { reject } of this._waiting.splice(0)) reject(new Error('the live view was stopped'));
     clearInterval(this._announcer);
     close(this._udp);
@@ -207,58 +204,45 @@ class ViewerFeed extends EventEmitter {
   }
 
   /**
-   * From turn `turn` on, times what is passed on so that this SC2 runs evenly: see ViewerPacer. A
+   * From turn `turn` on, times what is passed on so that this SC2 runs evenly: see TimingController. A
    * normal match starts it by itself; for a resumed one the caller has the values from SC2. Without
    * a decision, turns go out as always.
    */
   startPacing(values) {
     this._stopPacing();
-    if (this._stopped || this._finished) return;
-    try {
-      this._pacer = new ViewerPacer(values);
-    } catch { /* unknown values: normal delivery */ }
+    if (!this._stopped && !this._finished) this.timing.startPacing(values);
   }
 
   _stopPacing() {
-    this._pacer = null;
     this._release();
+    this.timing.stopPacing();
   }
 
   _release() {
     clearTimeout(this._holdTimer);
     this._holdTimer = null;
-    this._hold = null;
+    this.timing.release();
   }
 
-  /** The viewer's SC2 has just sent its frame for `turn`, so a hold for the turn before is over. */
+  /** The viewer's SC2 has just sent its frame for `turn`: how long the turn itself has to wait. */
   _pace(turn) {
     this._release();
-    if (!this._pacer || turn <= this._pacer.firstTurn) return;
-    let ms;
-    try {
-      const ahead = Math.min(...this._all().map((m) => (m.gone ? Infinity : m.newest - turn + 1)));
-      ms = this._pacer.take(this._now(), turn, ahead);
-    } catch {
-      ms = NaN;
-    }
-    if (!(ms >= 0 && ms < this._pacer.turnMs)) this._stopPacing(); // never again in this match
-    else if (ms > 0) {
-      const now = this._now();
-      this._hold = { turn, until: now + ms, over: now + 2 * this._pacer.turnMs };
-      this._holdTimer = setTimeout(() => {
-        this._hold.until = -Infinity;
-        this._holdTimer = setTimeout(() => { this._release(); this._pump(); }, 2 * this._pacer.turnMs - ms);
-        this._pump();
-      }, ms);
-    }
+    const hold = this.timing.viewerTook(turn, () => Math.min(...this._all().map((m) => (m.gone ? Infinity : m.newest - turn + 1))));
+    if (!hold) return;
+    this._holdTimer = setTimeout(() => {
+      this.timing.open();
+      this._holdTimer = setTimeout(() => { this._release(); this._pump(); }, hold.over - hold.ms);
+      this._pump();
+    }, hold.ms);
   }
 
-  /** The last turn that pacing lets through now. Should the timer fail, any new record will do. */
-  get _paced() {
-    const now = this._now();
-    if (!this._hold || now >= this._hold.over) return Infinity;
-    return now < this._hold.until ? this._hold.turn - 1 : this._hold.turn;
-  }
+  get _pacer() { return this.timing._pacer; }
+
+  get _hold() { return this.timing._hold; }
+
+  get turnMs() { return this.timing.turnMs; }
+
+  set turnMs(ms) { this.timing.agree({ turnMs: ms }); }
 
   whenPlaying() { return this._when(() => this.playing); }
 
@@ -409,7 +393,7 @@ class ViewerFeed extends EventEmitter {
         this._leaveNow(needed, n);
         continue;
       }
-      if (n > this._paced) return undefined;
+      if (n > this.timing.lastTurn) return undefined;
       this._passLock(n, needed.filter((m) => PLAYERS.includes(m.name) && m.early !== n));
       for (const m of needed) if (m.early !== n) m.link.send(this._turnFor(m, n));
       for (const m of this._all()) m.turns.delete(n);
@@ -417,10 +401,9 @@ class ViewerFeed extends EventEmitter {
     }
   }
 
-  /** Adds to turn `n` what the 3-2-1 needs. With it, the clock of a normal match starts: so does its pacing. */
+  /** Adds to turn `n` what the 3-2-1 needs. In a normal match this also starts the pacing. */
   _passLock(n, players) {
-    const events = this._lock.turn(n, players.map((m) => ({ name: m.name, payload: wire.parseTurn(m.turns.get(n))?.payload ?? NONE })), this.turnMs);
-    if (this._lock.loadedTurn === n) this.startPacing(normalValues(this.turnMs, n));
+    const events = this.timing.turn(n, players.map((m) => ({ name: m.name, payload: wire.parseTurn(m.turns.get(n))?.payload ?? NONE })));
     if (events && players.length) players[0].turns.set(n, wire.withEvents(players[0].turns.get(n), events));
   }
 
@@ -472,6 +455,7 @@ class ViewerFeed extends EventEmitter {
   _finish(cut) {
     this._finished = true;
     this._stopPacing();
+    this.timing.end();
     this.emit('finished', { cut });
   }
 

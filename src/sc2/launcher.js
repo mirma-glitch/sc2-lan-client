@@ -115,6 +115,7 @@ class SC2MatchRunner extends EventEmitter {
     this._activeIsGuest = false;
     this.lastUnlockResult = null;
     this.running = false;
+    this.timing = null; // TimingController of this match, if it goes through a tunnel
     this._endedEmitted = false;
     this._stopRequested = false;
     this._turnAbort = null; // AbortController of the running turn-interval helper
@@ -602,11 +603,30 @@ class SC2MatchRunner extends EventEmitter {
       }
 
       if (this.running && !this._endedEmitted) {
+        this._timeFrames();
         this.pollTimer = setTimeout(pollOnce, 750);
       }
     };
 
     this.pollTimer = setTimeout(pollOnce, 750);
+  }
+
+  /** Only for the timing report, which is off by default: three more pings in a row, each answered with a frame of its own. */
+  async _timeFrames() {
+    const { client, timing } = this;
+    if (!timing?.watching || !client || this._timingFrames) return;
+    this._timingFrames = true; // one series at a time, however slowly SC2 answers
+    try {
+      let last = performance.now();
+      for (let i = 0; i < 3 && !this._endedEmitted; i++) {
+        await client.ping();
+        const now = performance.now();
+        timing.frameGap(now - last);
+        last = now;
+      }
+    } catch { /* SC2 is closing, or did not answer: no frame time */ } finally {
+      this._timingFrames = false;
+    }
   }
 
   /** Asks SC2 to quit, and ends the process if it does not. Always settles within a few seconds. */

@@ -517,7 +517,7 @@ Added by user request: **TURN credentials**, used by Phase 4f.
 - **Copy Debug Bundle:** `GET /api/debug-bundle`, local only.
 
 ### Phase 5: real PCs and docs
-Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md`, `ROADMAP.md` and `HANDOFF.md`, and fold section 3 into the guide.
+Three PCs, LAN and internet, a viewer whose network blocks punching, Smart App Control on, a match of 20 minutes (past turn 16384 at about 17; deferred from Phase 3's exit list), 100 and 150 ms turns. Read the Cloudflare dashboard before and after a match and compare it with 2.2. Then update the guide, `ARCHITECTURE_AND_SAFETY.md`, `README.md` and `ROADMAP.md`, and fold section 3 into the guide.
 
 ## 6. Not in this plan
 More than one Lead Observer, catch-up for late viewers, and a voluntary stream delay.

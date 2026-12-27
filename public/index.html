@@ -21,7 +21,7 @@
       <nav class="nav-list">
         <button class="nav-item active" data-view="lobbies">
           <span class="nav-icon">◈</span>
-          <span>LAN Lobbies</span>
+          <span>Lobbies</span>
           <span id="badge-lobbies" class="nav-badge hidden">0</span>
         </button>
         <button class="nav-item" data-view="host">
@@ -65,7 +65,7 @@
       <!-- Top Status Header -->
       <header class="topbar">
         <div class="topbar-left">
-          <h1 id="view-title">LAN Lobbies</h1>
+          <h1 id="view-title">Lobbies</h1>
           <span id="sc2-status-pill" class="pill pill-warn" style="cursor:pointer;" title="Click to configure StarCraft II folder">Checking SC2...</span>
         </div>
         <div class="topbar-right">
@@ -101,15 +101,18 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2>Open Games (Global + LAN)</h2>
-                <span id="directory-status-text" class="muted">Scanning local LAN &amp; Global Directory...</span>
+                <h2>Open Games</h2>
+                <span id="directory-status-text" class="muted">Looking for LAN games...</span>
               </div>
-              <button id="btn-refresh-lobbies" class="btn btn-secondary btn-sm">Refresh</button>
+              <div class="card-actions">
+                <button id="btn-show-global" class="btn btn-secondary btn-sm hidden" title="Contacts the lobby relay and looks up your public IP, until you close the app">Show Global Games</button>
+                <button id="btn-refresh-lobbies" class="btn btn-secondary btn-sm">Refresh</button>
+              </div>
             </div>
             <div id="lobbies-list" class="lobbies-list">
               <div class="empty-state">
                 <div class="empty-title">No open games right now</div>
-                <p>Click <strong>Host Game</strong> to create a match—anyone running the client will see it here automatically and can click <strong>Join</strong>.</p>
+                <p>Click <strong>Host Game</strong> to create a match. Others on your network see it here and can click <strong>Join</strong>.</p>
               </div>
             </div>
           </div>
@@ -132,7 +135,7 @@
         <div id="view-host" class="view">
           <div class="card">
             <div class="card-header">
-              <h2>Host a LAN Match</h2>
+              <h2 id="host-title">Host a LAN Match</h2>
               <span class="muted">Launches local SC2 via Blizzard's official s2clientprotocol</span>
             </div>
             <form id="form-host" class="form-grid">
@@ -152,10 +155,10 @@
               <div class="field">
                 <label for="host-mode">Network Mode</label>
                 <select id="host-mode">
-                  <option value="public" selected>Global Internet (Public IP)</option>
-                  <option value="lan">Local LAN / VPN (ZeroTier, Tailscale, Hamachi)</option>
+                  <option value="lan" selected>Local LAN / VPN (ZeroTier, Tailscale, Hamachi)</option>
+                  <option value="public">Global Internet (Public IP)</option>
                 </select>
-                <div class="field-hint">Privacy notice: Public hosting broadcasts your public IP on a public relay so others can see your lobby.</div>
+                <div id="host-mode-hint" class="field-hint"></div>
               </div>
               <div class="field">
                 <label>Shareable Join Address</label>
@@ -175,7 +178,7 @@
                 <select id="host-interface">
                   <option value="">SC2 Default Observer UI</option>
                 </select>
-                <div id="host-interface-hint" class="field-hint">Applied only to Observers, Casters &amp; Referees (auto-synced).</div>
+                <div id="host-interface-hint" class="field-hint">Only spectators use it.</div>
               </div>
               <div class="field checkbox-field full">
                 <label>
@@ -184,7 +187,7 @@
                 </label>
               </div>
               <div class="form-actions full">
-                <button type="submit" class="btn btn-primary btn-lg">Create LAN Lobby</button>
+                <button id="btn-create-lobby" type="submit" class="btn btn-primary btn-lg">Create LAN Lobby</button>
               </div>
             </form>
           </div>
@@ -409,9 +412,18 @@
               <div class="field">
                 <label for="set-host-mode">Default Host Mode</label>
                 <select id="set-host-mode">
+                  <option value="lan">Local LAN / VPN (Default)</option>
                   <option value="public">Global Internet (Public IP)</option>
-                  <option value="lan">Local LAN / VPN</option>
                 </select>
+                <div class="field-hint">LAN: apart from the one-time helper download, the app contacts nobody on the internet by itself. Global: it also reads the Global lobby list and looks up your public IP, from the start.</div>
+              </div>
+              <div class="field">
+                <label for="set-turn-policy">Online Match Timing (When You Host)</label>
+                <select id="set-turn-policy">
+                  <option value="smooth">Smoother (Default)</option>
+                  <option value="responsive">Lower Input Delay</option>
+                </select>
+                <div class="field-hint">Matters at about 70&ndash;100 ms ping or on an unsteady connection. Smoother: fewer slowdowns, but your commands take a little longer. Lower Input Delay: quicker commands, but the game may run slightly slow. Applies to both players from your next launch; not used for resumed matches.</div>
               </div>
               <div class="field">
                 <label for="set-custom-public-ip">Global / Public IP (Optional Override)</label>
@@ -446,6 +458,13 @@
                   <span>Automatically save replays after each match</span>
                 </label>
               </div>
+              <div class="field checkbox-field full">
+                <label>
+                  <input id="set-timing-shadow" type="checkbox" />
+                  <span>Record a timing report (testing)</span>
+                </label>
+                <div class="field-hint">Works out what smarter turn timing would do in your matches and adds it to Copy Debug Bundle. It does not change when turns are passed on. From your next launch.</div>
+              </div>
               <div class="form-actions full">
                 <button type="submit" class="btn btn-primary">Save Settings</button>
               </div>
@@ -459,7 +478,7 @@
             </div>
             <p class="muted" style="margin-bottom:10px;line-height:1.5;">
               <strong>Option A — Direct Public IP:</strong> Forward these ports on the Host's router to your Local LAN IP, then share your Global IP &amp; port (e.g. <code>YOUR_PUBLIC_IP:7780</code>):<br/>
-              • <strong>TCP 7780</strong> (Lobby &amp; Map Sync)<br/>
+              • <strong>TCP 7780</strong> (Lobby)<br/>
               • <strong>TCP &amp; UDP 5677–5695</strong> (SC2 Direct Match)<br/>
               <strong>Option B — Zero Port Forwarding:</strong> Install <strong>ZeroTier</strong>, <strong>Tailscale</strong>, or <strong>Radmin VPN</strong> with your friends, switch Host Mode to <em>Local LAN / VPN</em>, and pick that adapter above.
             </p>

@@ -11,6 +11,8 @@ const {
   getLocalNetworkInterfaces,
 } = require('../sc2/detector');
 
+const { DEFAULT_TURN_POLICY } = require('../sc2/turnSettings');
+
 // Deployed Cloudflare Worker relay URL (Global Lobby Browser + Zero-Port-Forward NAT Relay)
 const DEFAULT_CLOUDFLARE_RELAY_URL = 'https://sc2-lan-relay.defygrav9.workers.dev';
 
@@ -22,19 +24,24 @@ const DEFAULT_CONFIG = {
   windowWidth: 1280,
   windowHeight: 720,
   preferredIp: '',
-  hostMode: 'public', // 'public' (Global Internet IP) | 'lan' (Local LAN / VPN IP)
+  hostMode: 'lan', // 'lan': this network or a VPN, and nothing is asked of the internet | 'public': listed for everyone, by public IP
   customPublicIp: '',
   relayUrl: DEFAULT_CLOUDFLARE_RELAY_URL,
   directoryUrl: '', // Set to your deployed master-server URL so all players see games globally without IPs
   region: 'Global',
   lobbyPort: 7780,
   baseGamePort: 5677,
+  turnPolicy: DEFAULT_TURN_POLICY, // when this PC hosts a normal 1v1; see src/sc2/turnSettings.js
+  timingShadow: false, // report what adaptive timing would do for the players; changes nothing
   autoSaveReplay: true,
   resumeCountdownSeconds: 3, // above 0: SC2's own 3-2-1 before a resumed match goes on
   defaultRace: 'Random',
   hotkeyProfile: '',
   guestNativeInput: true,
 };
+
+/** Only a clear 'public' may lead to the internet. */
+const normalizeHostMode = (mode) => (mode === 'public' ? 'public' : 'lan');
 
 class ConfigStore {
   constructor(projectRoot) {
@@ -61,6 +68,12 @@ class ConfigStore {
     }
     const merged = { ...DEFAULT_CONFIG, ...saved };
     let shouldPersist = false;
+    // Until 2026-12 the default was 'public'. An installation from then without the entry keeps it.
+    if (hadFile && Object.keys(saved).length && saved.hostMode === undefined) {
+      merged.hostMode = 'public';
+      shouldPersist = true;
+    }
+    merged.hostMode = normalizeHostMode(merged.hostMode);
 
     if (!merged.sc2Root || !isValidSC2Root(merged.sc2Root)) {
       const detected = detectSC2Installation();
@@ -123,6 +136,7 @@ class ConfigStore {
 
   update(patch) {
     this.config = { ...this.config, ...patch };
+    this.config.hostMode = normalizeHostMode(this.config.hostMode);
     fs.writeFileSync(this.configPath, JSON.stringify(this.config, null, 2), 'utf8');
     return this.get();
   }
@@ -142,4 +156,4 @@ class ConfigStore {
   }
 }
 
-module.exports = { ConfigStore, DEFAULT_CLOUDFLARE_RELAY_URL };
+module.exports = { ConfigStore, normalizeHostMode, DEFAULT_CLOUDFLARE_RELAY_URL };

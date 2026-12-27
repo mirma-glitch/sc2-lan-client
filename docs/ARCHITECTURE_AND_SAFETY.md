@@ -40,12 +40,15 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/observerStream.js](../src/net/observerStream.js) | Sends that history to each viewer: record format, one bounded stream per viewer, UDP path for relay lobbies |
 | [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players and `LeadObs` towards the viewer's SC2, on ports from 5740 up; reads the Caster's camera |
 | [src/net/countdownLock.js](../src/net/countdownLock.js) | Makes a spectator's SC2 leave the 3-2-1 in the same turn as the players |
+| [src/net/timingController.js](../src/net/timingController.js) | The timing of one match on one PC, for a player or a spectator: agreed turn, phase, delivery rules ([below](#match-timing)) |
+| [src/net/playerShadow.js](../src/net/playerShadow.js) | Optional report on what adaptive timing would do for a player; changes nothing |
 | [src/net/viewerPacer.js](../src/net/viewerPacer.js) | Decides when a spectator's SC2 gets its next turn, for even motion, in normal and resumed matches |
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
 | [src/net/stun.js](../src/net/stun.js), [upnp.js](../src/net/upnp.js), [discovery.js](../src/net/discovery.js) | Public UDP address, router port mapping, LAN discovery |
 | [src/net/directoryClient.js](../src/net/directoryClient.js) | Client for the optional [master-server](../master-server/server.js) |
 | [src/sc2/launcher.js](../src/sc2/launcher.js) | Starts SC2, creates and joins the match, native observing, saves replays |
-| [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | Turn tiers, `TurnCoordinator` (launch agreement between the two players' PCs), start of the long-running helpers |
+| [src/sc2/turnSettings.js](../src/sc2/turnSettings.js) | Every turn length: limits, what a turn is worth, turn buffer |
+| [src/sc2/turnInterval.js](../src/sc2/turnInterval.js) | `TurnCoordinator` (launch agreement between the two players' PCs), start of the long-running helpers |
 | [src/sc2/resumeCoordinator.js](../src/sc2/resumeCoordinator.js) | On the lobby host: leads both players from a replay to the live match; gates, retries, countdown |
 | [src/sc2/resumePlayer.js](../src/sc2/resumePlayer.js), [resumeHelper.js](../src/sc2/resumeHelper.js) | One player's SC2 in that sequence, and its resident memory helper |
 | [src/sc2/resumeViewer.js](../src/sc2/resumeViewer.js), [src/net/resumeRecorder.js](../src/net/resumeRecorder.js) | A spectator's SC2 in a resumed match; records the players' link for it |
@@ -79,7 +82,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 
 ## 3. Match lifecycle
 
-1. **Startup.** `Launch-SC2-LAN.bat` starts the server hidden through the inbox `powershell.exe` (no wrapper executable or script host, for Smart App Control); `scripts/launch.js` checks the port, rotates `data/server.log` and opens the UI as an Edge or Chrome `--app` window with its own profile. `src/appWindow.js` finds that browser process by its profile path, closes it on quitting (never by force) and, if the user closes it, leaves the lobby and stops the server. That waits until no match runs on this PC and no page has been connected for 2.5 s, so a reload never does it. A normal browser tab is not watched, but keeps the server alive while open. The app finds SC2 (registry, Battle.net config, then fixed drives), connects to the lobby list, looks up the public IP, and probes the helper. The first probe installs portable Python.
+1. **Startup.** `Launch-SC2-LAN.bat` starts the server hidden through the inbox `powershell.exe` (no wrapper executable or script host, for Smart App Control); `scripts/launch.js` checks the port, rotates `data/server.log` and opens the UI as an Edge or Chrome `--app` window with its own profile. `src/appWindow.js` finds that browser process by its profile path, closes it on quitting (never by force) and, if the user closes it, leaves the lobby and stops the server. That waits until no match runs on this PC and no page has been connected for 2.5 s, so a reload never does it. A normal browser tab is not watched, but keeps the server alive while open. The app finds SC2 (registry, Battle.net config, then fixed drives) and probes the helper. The first probe installs portable Python. In Global mode it also connects to the lobby list and looks up the public IP ([when](#internet-use)).
 2. **Lobby.** The host creates a lobby. Guests connect to TCP 7780 directly, and for Global lobbies fall back to the relay after 3 s. Everyone needs the host's exact map, and viewers also its observer mod ([below](#maps-and-observer-mods)). Launch stays blocked until every human player is Ready and has the map, and every spectator who can watch live has the map and any observer mod; changing map, race or slot clears Ready.
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
 4. **Agreement.** `launch_prepare` opens the tunnels. The players' PCs measure their connection and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
@@ -119,6 +122,21 @@ Before step 6, any mismatch, failed check or write closes both SC2s and starts a
 - If a player leaves, it unlocks, because only the result is still to come. If no `100d` comes within 15 s of turns (pauses not counted), it never unlocks by itself: the live view closes with "the end of the countdown was not found in the match data". Only that spectator is affected.
 
 If the players start again, the viewers do too. An app without this feature shows its spectator the reason and does not block the launch.
+
+### Match timing
+
+There is one `TimingController` per player (made with the `SC2Tunnel`) and one per spectator (made with the `ViewerFeed`), the same for normal and resumed matches.
+
+| | Player | Spectator |
+|---|---|---|
+| Turn settings | Agreed before the match by the two players' PCs; in a resumed match, the values the helper reports back | Told by the lobby host; in a resumed match, what its own helper reports |
+| Phase (`loading`, `countdown`, `live`, `ended`, `unclear`) | Known only with the timing report on | From the turns, so the same however late it is |
+| Delivery | Every turn at once. The tunnel never asks the controller | `viewerPacer` may hold a turn for part of its length |
+| Countdown | SC2's own | `countdownLock` ends it in the players' turn |
+
+- **Timing report** (Settings, `timingShadow`, off by default): the tunnel shows the controller each piece of data after passing it on. An error ends the report, not the match or its clean-up. SC2 gets three more pings each 750 ms, to measure its frame time. What it works out: [latency notes](LATENCY_OPTIMIZATION_NOTES.md#timing-controller-and-report-built).
+- Matches against the AI and between two players on one PC have no tunnel, so no player controller. (A resumed match on one PC has one.)
+- `turnBarrier` holds turns only while a replay is being resumed, before live play.
 
 ### SC2 settings
 
@@ -203,11 +221,28 @@ Only while the lobby is waiting.
 
 A private IP is not published in Global mode unless the lobby uses the relay. A LAN-mode lobby (`lanOnly`) is announced only by UDP broadcast: it is not sent to the relay list or a directory server, and it opens no relay room.
 
+### Internet use
+
+`hostMode` is `lan` for new installations. A `config.json` from before that default which has no entry keeps `public`; an unknown value counts as `lan`.
+
+`_syncOnline()` in `server.js` alone starts and stops what the app asks of the internet by itself: the relay's lobby list, the directory server and the public IP lookup. They run while one of these holds:
+- the saved `hostMode` is `public`
+- the user clicked **Show Global Games** (until the app stops)
+- this PC hosts a Global lobby. In LAN mode the public IP is looked up first, before the lobby is listed
+
+| Still possible in LAN mode | When |
+|---|---|
+| `python.org` | Only if the helper's Python and its zip are both missing |
+| Lobby relay, STUN, TURN | The user joins a Global lobby, or tests the relay in Settings |
+| Public IP lookup | The **Refresh** button in Settings |
+
+In a `lanOnly` lobby neither player's tunnel asks a STUN server. Outside the app's control: SC2's own connections, Windows certificate checks (the runtime's signatures are checked at every start) and the browser that shows the window, which `scripts/launch.js` starts without background networking, sync and component updates.
+
 ## 4. Safety model
 
 ### Code and runtime
 - No third-party Node packages and no unsigned or self-built executables.
-- The helper is about 900 lines of plain Python. At every app start its runtime is checked: pinned SHA-256 for each file, no extra files, and a valid vendor signature on every executable file. System Python is never used.
+- The helper is about 1,400 lines of plain Python. At every app start its runtime is checked: pinned SHA-256 for each file, no extra files, and a valid vendor signature on every executable file. System Python is never used.
 
 ### Which process may be touched
 The helper refuses to open an SC2 unless all of these hold:
@@ -246,7 +281,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - The tunnel does not encrypt. On TURN, Cloudflare could read the match traffic.
 - File names from other PCs are reduced to their base name before saving.
 - The app never signs in to Battle.net or reads its credentials. SC2 itself was seen opening outside connections on ports 80 and 443 during tests; these were not investigated.
-- Contacted services are listed in the [README](../README.md#network-and-privacy).
+- Contacted services are listed in the [README](../README.md#security-and-privacy).
 
 ## 5. Related documents
 - [Guest native input](GUEST_NATIVE_INPUT_SPEC.md): root cause, addresses, helper contract.

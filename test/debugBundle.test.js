@@ -65,6 +65,7 @@ test('GET /api/debug-bundle: versions, SAC and connection; local page only, no n
   assert.match(idle.body.content, /SC2 build: \S+/);
   assert.match(idle.body.content, /SC2 settings folder: (separate|normal one, fallbackReason=(known-folder-override|missing|error))/);
   assert.match(idle.body.content, /Connection: not connected\nLast connection: none/);
+  assert.match(idle.body.content, /Turn length: no launch in progress\n/);
   assert.match(idle.body.content, /--- data\/server\.log/);
   assert.match(idle.body.content, /--- data\/guest-unlock\.log/);
 
@@ -72,6 +73,8 @@ test('GET /api/debug-bundle: versions, SAC and connection; local page only, no n
   daemon.guestTunnel = { pathLabel: 'Relayed (TURN)', stop() {} };
   daemon._showTunnelStats({ path: 'Relayed (TURN)', pingMs: 50, recoveredPackets: 0 });
   assert.match((await get(port)).body.content, /Role: guest, joined directly\nConnection: Relayed \(TURN\)\n/);
+  daemon.guestLobbyState = { turnInterval: { phase: 'verified', turnMs: 100, rttMs: 80, p90Ms: 84, policy: 'Smoother', basis: 'ping of 80 ms is above the 70 ms limit for 62 ms turns', reason: null, warning: null } };
+  assert.match((await get(port)).body.content, /Turn length: 100 ms \(verified\), RTT 80 ms, p90 84 ms; host's choice: Smoother; ping of 80 ms is above the 70 ms limit for 62 ms turns\n/);
   daemon.guestTunnel = null;
   daemon._setConnectionPath(null);
   assert.match((await get(port)).body.content, /Connection: not connected\nLast connection: Relayed \(TURN\) at 20/);

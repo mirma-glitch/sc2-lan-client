@@ -45,6 +45,9 @@ class CountdownLock {
     this._locked = false;
   }
 
+  /** SC2 is in its 3-2-1. */
+  get running() { return this._since !== null; }
+
   /** Whether the 3-2-1 starts with turn `n`. */
   _starts(players) {
     if (this._resumed) return players.some((p) => p.payload.subarray(0, COUNTDOWN.length).equals(COUNTDOWN));

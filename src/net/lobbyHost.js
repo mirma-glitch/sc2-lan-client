@@ -12,6 +12,7 @@ const { describeHelperFailure } = require('../sc2/guestInputUnlock');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./sc2Tunnel');
 const { meshPortSets, playerPortConfig, localPortConfig, LocalPlayerRelay } = require('./nativeMesh');
 const { TurnBarrier } = require('./turnBarrier');
+const { TimingController } = require('./timingController');
 const { VirtualObserver, LobbyWatcher } = require('./virtualObserver');
 const { ResumeRecorder } = require('./resumeRecorder');
 const { RESUME_VIEWER_PROTOCOL } = require('../sc2/resumeViewer');
@@ -19,7 +20,7 @@ const {
   VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, TOKEN_BYTES, webSocketLink, DirectPath, ViewerStream, decodeCameraMessage,
 } = require('./observerStream');
 const {
-  DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, TurnCoordinator,
+  DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, describeTurn, TurnCoordinator,
 } = require('../sc2/turnInterval');
 const { RESUME_PROTOCOL, COUNTDOWN_S, loopBlocker } = require('../sc2/resumeCoordinator');
 const { readReplay, resumeBlocker } = require('../replay/replayFile');
@@ -140,6 +141,7 @@ class LobbyHost extends EventEmitter {
     this.chat = [];
     this.peers = new Map(); // peerId -> { ws, name, slotIndex, spectatorRole, files: { map, mod, replay } }
     this.tunnels = new Map(); // peerId -> SC2Tunnel
+    this.timing = null; // this player's TimingController of the newest match; none against the AI or on one PC
 
     this.httpServer = null;
     this.wsServer = new SimpleWSServer();
@@ -1432,7 +1434,7 @@ class LobbyHost extends EventEmitter {
    * launchPayload.native if the match has a Virtual Observer. Rejects if the launch was
    * cancelled meanwhile.
    */
-  async negotiateTurnInterval(launchPayload, { localCheck }) {
+  async negotiateTurnInterval(launchPayload, { localCheck, policy }) {
     const { turn, virtual } = this;
     const measure = async (peerId) => {
       if (isSamePc(this.peers.get(peerId).ws)) return NO_DELAY;
@@ -1442,12 +1444,15 @@ class LobbyHost extends EventEmitter {
       measureLocal: () => measure(turn.peerId),
       prepareObserver: () => virtual.ready,
       localCheck,
+      policy,
     });
+    this.timing?.agree({ turnMs: launchPayload.turnMs });
     if (virtual) this._settleVirtualObserver(launchPayload);
 
     const rtt = turn.rttMs === null ? 'RTT unknown' : `RTT ${turn.rttMs} ms`;
+    if (turn.peerId) console.log(`[SC2 LAN] ${describeTurn(turn.view())}`);
     if (isScaledTurn(turn.turnMs)) {
-      this._addSystemChat(`Turn length ${turn.turnMs} ms agreed (${rtt}).${turn.warning ? ` ${turn.warning}.` : ''}`);
+      this._addSystemChat(`Turn length ${turn.turnMs} ms agreed (${rtt}, host's choice: ${turn.policy}): ${turn.basis}.${turn.warning ? ` ${turn.warning}.` : ''}`);
     } else if (turn.reason) {
       this._addSystemChat(`Turn length stays at ${DEFAULT_TURN_MS} ms (${rtt}): ${turn.reason}.`);
     }
@@ -1756,7 +1761,7 @@ class LobbyHost extends EventEmitter {
     else this._broadcastDirect();
   }
 
-  prepareLaunch() {
+  prepareLaunch({ timingShadow = false, turnPolicy } = {}) {
     const readiness = this.getLaunchReadiness();
     if (!readiness.canLaunch) {
       throw new Error(readiness.blocker || 'Lobby is not ready to launch.');
@@ -1783,6 +1788,7 @@ class LobbyHost extends EventEmitter {
     this.turn?.cancel('A new launch started');
     this._stopAllViewers('A new match is starting');
     this.stopTunnels();
+    this.timing = null;
     for (const s of this.slots) s.connectionPath = null;
 
     // Decoupled SC2 Match-Host assignment (respects SAC blocks AND Player 1 slot placement)
@@ -1886,16 +1892,25 @@ class LobbyHost extends EventEmitter {
       if (peerId === assignment.sc2MatchHostPeerId || peerId === assignment.sc2MatchGuestPeerId) launchPayload.myPortConfig = portsFor(lobbyHostSc2Role);
       if (!samePc || resume) {
         let announcedDirect = false;
+        this.timing = new TimingController({
+          side: 'player',
+          kind: resume ? 'rehost' : 'normal',
+          shadow: timingShadow,
+          policy: turnPolicy,
+          onReport: (text) => console.log(`[SC2 LAN Client] Timing: ${text}`),
+        });
         const tunnel = new SC2Tunnel({
           role: 'host',
           sc2Role: lobbyHostSc2Role,
           portConfig: portsFor(lobbyHostSc2Role),
           barrier: resume ? new TurnBarrier({ recorder }) : null,
+          timing: this.timing,
           rewriteOffer: samePc,
           clientIndex: idx,
           wanUdpPort,
           relayMode: isRelay,
           lanCandidates: isRelay, // both may be behind the same router
+          ...(this.lanOnly ? { stun: null } : {}),
           ...this._tunnelNetwork(isRelay),
           sendControl: (m) => peer.ws.send(m),
           sendBinary: isRelay ? null : (buf) => peer.ws.send(buf),

@@ -16,12 +16,13 @@ const { autoForwardPorts, removeForwardedPorts } = require('./net/upnp');
 const { PortMapper } = require('./net/portMapper');
 const { SC2Tunnel, decodeBinaryTcpFrame } = require('./net/sc2Tunnel');
 const { TurnBarrier } = require('./net/turnBarrier');
+const { TimingController } = require('./net/timingController');
 const { RemoteResumePlayer, answerResumeCall } = require('./net/resumeLink');
 const { LobbyHost } = require('./net/lobbyHost');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
 const { describeProfile, getProfile, importBattleNetSettings } = require('./sc2/settingsProfile');
-const { ConfigStore } = require('./store/config');
+const { ConfigStore, normalizeHostMode } = require('./store/config');
 const { buildDebugBundle } = require('./debugBundle');
 const { AppWindow, profileDirFor } = require('./appWindow');
 const {
@@ -52,9 +53,10 @@ const { ResumePlayer } = require('./sc2/resumePlayer');
 const { LOOPS_PER_SECOND } = require('./replay/replayFile');
 const { ResumeCoordinator, RESUME_PROTOCOL } = require('./sc2/resumeCoordinator');
 const { ResumeViewer, RESUME_VIEWER_PROTOCOL } = require('./sc2/resumeViewer');
+const { TURN_POLICIES } = require('./sc2/turnSettings');
 const { probeGuestInputHelper, DEFAULT_UNLOCK_LOG_PATH } = require('./sc2/guestInputUnlock');
 const {
-  DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, checkTurnCapability,
+  DEFAULT_TURN_MS, TURN_PROTOCOL, NATIVE_OBSERVER_PROTOCOL, isScaledTurn, summarizeRtt, describeTurn, checkTurnCapability,
 } = require('./sc2/turnInterval');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -155,6 +157,10 @@ class LocalAppDaemon {
     this.activeIsSc2Guest = false;
     this.globalPublishStatus = null;
     this.publicIp = null;
+    this._online = null; // null: not started; else see _syncOnline()
+    this._showGlobal = false; // LAN mode, but the user asked for the Global games; until the app stops
+    this._hostsGlobal = false;
+    this._publicIpSearch = null;
     this._guestTurn = null; // this PC's part of the lobby host's launch: { launchId, prepareMsg, turnMs, aborted, native }
     this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
     this._guestHelperProbePromise = null;
@@ -175,8 +181,6 @@ class LocalAppDaemon {
         directoryConnected: this.directory.connected || this.globalRelay.connected,
       });
     });
-    this.directory.start();
-
     this.globalRelay.on('update', () => {
       this._broadcastUi({
         type: 'lan_lobbies',
@@ -196,15 +200,8 @@ class LocalAppDaemon {
       this.globalPublishStatus = st;
       this._broadcastUi({ type: 'global_publish_status', status: st });
     });
-    this.globalRelay.start();
-
-    // Detect global/public IPv4 asynchronously (non-blocking if offline)
-    detectPublicIp().then((ip) => {
-      if (ip) {
-        this.publicIp = ip;
-        this._broadcastUi(this._getFullSnapshot());
-      }
-    }).catch(() => {});
+    this._online = false;
+    this._syncOnline();
 
     // Pre-flight check of the Guest unlock helper (installs/verifies portable Python on first run)
     this._guestHelperProbePromise = probeGuestInputHelper()
@@ -248,6 +245,39 @@ class LocalAppDaemon {
     return UI_PORT;
   }
 
+  /**
+   * The Global lists and the search for the public IP are the only things this app asks of the
+   * internet by itself. It does so only in Global mode, for a hosted Global lobby, or once the user
+   * wants to see the Global games. Safe to call at any time.
+   */
+  _syncOnline() {
+    if (this._online === null) return;
+    const online = this._showGlobal || this._hostsGlobal || this.configStore.get().hostMode === 'public';
+    if (online === this._online) return;
+    this._online = online;
+    if (online) {
+      this.directory.start();
+      this.globalRelay.start();
+      this._findPublicIp();
+    } else {
+      this.directory.stop();
+      this.globalRelay.stop();
+    }
+    this._broadcastUi(this._getFullSnapshot());
+  }
+
+  /** Never rejects. An address set by the user needs no search. */
+  _findPublicIp() {
+    if (this.publicIp || this.configStore.get().customPublicIp) return Promise.resolve();
+    this._publicIpSearch ??= detectPublicIp().catch(() => null).then((ip) => {
+      this._publicIpSearch = null;
+      if (!ip) return;
+      this.publicIp = ip;
+      this._broadcastUi(this._getFullSnapshot());
+    });
+    return this._publicIpSearch;
+  }
+
   _getFullSnapshot() {
     const config = this.configStore.get();
     const sc2Root = config.sc2Root || detectSC2Root() || '';
@@ -283,6 +313,7 @@ class LocalAppDaemon {
         directoryUrl: this.directory.directoryUrl,
         relayUrl: config.relayUrl || '',
         relayProvider: this.globalRelay.provider,
+        online: this._online === true,
         replays,
         hotkeysDir,
         hotkeys,
@@ -303,10 +334,11 @@ class LocalAppDaemon {
 
   _getMergedLobbies() {
     const byId = new Map();
-    for (const l of this.globalRelay.getLobbies()) {
+    const offline = this._online === false; // then a late answer does not count
+    for (const l of offline ? [] : this.globalRelay.getLobbies()) {
       byId.set(l.id, { ...l, source: 'global' });
     }
-    for (const l of this.directory.getLobbies()) {
+    for (const l of offline ? [] : this.directory.getLobbies()) {
       byId.set(l.id, { ...l, source: 'global' });
     }
     for (const l of this.discovery.getLobbies()) {
@@ -397,6 +429,8 @@ class LocalAppDaemon {
           ? `normal one, fallbackReason=${settings.fallbackReason}${settings.error ? ` (${settings.error})` : ''}`
           : 'separate (data/sc2-profile)'],
         ['Smart App Control', helper.sacState],
+        ['Turn length', describeTurn(this.lobbyHost ? this.lobbyHost.turn?.view() : this.guestLobbyState?.turnInterval)],
+        ['Timing', (this.lobbyHost?.timing ?? this.guestTunnel?.timing ?? this.liveViewer.session?.feed.timing)?.describe() ?? 'no match over a connection'],
         ['Memory helper', `${helper.helperState}${helper.error ? ` (${helper.error})` : ''}`],
         ['Role', `${this.role || 'not in a lobby'}${lobbyLink}`],
         ['Connection', now || 'not connected'],
@@ -511,6 +545,7 @@ class LocalAppDaemon {
         if (patch.relayUrl !== undefined) {
           this.globalRelay.setRelayUrl(updated.relayUrl);
         }
+        this._syncOnline();
         this._broadcastUi(this._getFullSnapshot());
         return this._sendJson(res, 200, { ok: true, config: updated });
       }
@@ -601,9 +636,18 @@ class LocalAppDaemon {
       }
 
       if (req.method === 'POST' && pathname === '/api/lobbies/refresh') {
-        await this.globalRelay.requestDiscover();
-        await this.directory.pollNow();
+        if (this._online) {
+          await this.globalRelay.requestDiscover();
+          await this.directory.pollNow();
+        }
         return this._sendJson(res, 200, { ok: true, lobbies: this._getMergedLobbies() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/lobbies/global') {
+        const { show } = await this._readJsonBody(req);
+        this._showGlobal = show === true;
+        this._syncOnline();
+        return this._sendJson(res, 200, { ok: true, online: this._online === true });
       }
 
       if (req.method === 'POST' && pathname === '/api/relay/test') {
@@ -789,9 +833,14 @@ class LocalAppDaemon {
     const versions = listBaseVersions(sc2Root);
     const sc2Version = config.sc2Version || versions[0]?.name || '';
 
-    const mode = hostMode || config.hostMode || 'public';
+    const mode = normalizeHostMode(hostMode || config.hostMode);
+    if (mode === 'public') {
+      this._hostsGlobal = true; // until _leaveLobby()
+      this._syncOnline();
+      if (this._online) await this._findPublicIp(); // LAN mode has not looked for it before
+    }
     const localIp = config.preferredIp || '127.0.0.1';
-    const resolvedPublicIp = config.customPublicIp || this.publicIp;
+    const resolvedPublicIp = config.customPublicIp || this.publicIp; // may still be unknown
     const advertiseIp = mode === 'public' && resolvedPublicIp ? resolvedPublicIp : localIp;
 
     const host = new LobbyHost({
@@ -814,7 +863,13 @@ class LocalAppDaemon {
       mapPort: mode === 'public' ? (port) => this._mapHostPort(port) : null,
     });
 
-    await host.start();
+    try {
+      await host.start();
+    } catch (err) {
+      this._hostsGlobal = false;
+      this._syncOnline();
+      throw err;
+    }
     this.role = 'host';
     this.lobbyHost = host;
 
@@ -1457,6 +1512,8 @@ class LocalAppDaemon {
     this.guestSpectatorRole = null;
     this.guestLobbyState = null;
     this._syncMatchTraffic();
+    this._hostsGlobal = false;
+    this._syncOnline();
     this.guestRemoteBaseUrl = null;
     this.guestSyncedMapPath = null;
     this.guestSyncedModPath = null;
@@ -1572,7 +1629,7 @@ class LocalAppDaemon {
     const sc2Root = config.sc2Root || detectSC2Root();
     if (!sc2Root) throw new Error('StarCraft II installation not found.');
 
-    const launchPayload = this.lobbyHost.prepareLaunch();
+    const launchPayload = this.lobbyHost.prepareLaunch({ timingShadow: config.timingShadow, turnPolicy: config.turnPolicy });
     this._setConnectionPath(null);
     if (launchPayload.resume) {
       this._hostResumeMatch(launchPayload, { sc2Root, config }); // the UI follows the rest over WS
@@ -1628,7 +1685,12 @@ class LocalAppDaemon {
     if (launchPayload.negotiateTurn) {
       this._setMatchStatus('preparing', 'Measuring the connection to the other player...');
     }
-    const negotiated = lobby.negotiateTurnInterval(launchPayload, { localCheck: () => this._checkTurnCapability() });
+    const negotiated = lobby.negotiateTurnInterval(launchPayload, {
+      localCheck: () => this._checkTurnCapability(),
+      policy: config.turnPolicy,
+    });
+
+    runner.timing = lobby.timing ?? null;
 
     if (launchPayload.swapSc2Host) {
       // Decoupled SC2 Match Host: remote peer calls CreateGame, Lobby Host joins as SC2 Guest + unlocks input!
@@ -1914,6 +1976,24 @@ class LocalAppDaemon {
     };
   }
 
+  _guestTiming({ resume }) {
+    const label = this.guestLobbyState?.turnInterval?.policy; // the lobby host's choice, as shown
+    return new TimingController({
+      side: 'player',
+      kind: resume ? 'rehost' : 'normal',
+      shadow: this.configStore.get().timingShadow,
+      policy: Object.keys(TURN_POLICIES).find((name) => TURN_POLICIES[name].label === label),
+      onReport: (text) => console.log(`[SC2 LAN Client] Timing: ${text}`),
+    });
+  }
+
+  /** The turn length is agreed: this PC's tunnel and SC2 share one TimingController from here on. */
+  _shareGuestTiming(runner, { turnMs = DEFAULT_TURN_MS }) {
+    const timing = this.guestTunnel?.closed === false ? this.guestTunnel.timing : null; // none on the same PC
+    timing?.agree({ turnMs });
+    runner.timing = timing;
+  }
+
   async _ensureGuestTunnel(launchMsg) {
     if (this.guestTunnel && !this.guestTunnel.closed) {
       return this.guestTunnel;
@@ -1930,8 +2010,10 @@ class LocalAppDaemon {
       wanUdpPort: launchMsg.wanUdpPort || 5685,
       relayMode: isRelay,
       lanCandidates: isRelay, // both may be behind the same router
+      ...(this.guestLobbyState?.lanOnly === true ? { stun: null } : {}),
       ...this._guestNetwork(),
       barrier: launchMsg.resume ? new TurnBarrier() : null,
+      timing: this._guestTiming(launchMsg),
       rewriteOffer: Boolean(launchMsg.samePc),
       extraTcp: launchMsg.native?.extraTcp, // our SC2's link to the lobby host's Virtual Observer
       sendControl: (m) => {
@@ -2005,6 +2087,7 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this._watchGuestTurn(runner, launchMsg);
+    this._shareGuestTiming(runner, launchMsg);
     this.matchRunner = runner;
     this.activeIsSc2Guest = false;
     this.lastUnlockResult = null;
@@ -2069,6 +2152,7 @@ class LocalAppDaemon {
 
     const runner = new SC2MatchRunner({ sc2Root, projectRoot: PROJECT_ROOT, config });
     this._watchGuestTurn(runner, launchMsg);
+    this._shareGuestTiming(runner, launchMsg);
     this.matchRunner = runner;
     this.activeIsSc2Guest = true;
     this.lastUnlockResult = { ok: null, status: 'pending', exitCode: null, slot: null, bytesWritten: 0, error: null, ts: Date.now() };

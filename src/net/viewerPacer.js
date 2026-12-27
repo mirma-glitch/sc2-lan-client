@@ -1,5 +1,7 @@
 'use strict';
 
+const { UNITS, LOOP_UNITS } = require('../sc2/turnSettings');
+
 /**
  * Decides when a spectator's SC2 gets its next turn, so that the match runs at 100% speed
  * without motion standing still, at any turn length. Delivery time is all it changes: no memory access, and nothing
@@ -13,7 +15,7 @@
  * Measurements: docs/LATENCY_OPTIMIZATION_NOTES.md, "Spectator pacing".
  */
 const ONE = 4096; // one game loop in SC2's budget of loops to run
-const LOOP_MS = 182000 / ONE; // how long SC2 shows one loop at plain speed
+const LOOP_MS = (LOOP_UNITS * 1000) / ONE; // how long SC2 shows one loop at plain speed
 const CLOCK = 0.992; // SC2's frame clock against real time at 60 FPS; slower above that
 const FRAME_MS = 17; // a turn taken this late may just have waited for the next frame
 const LOW = 0.35; // of a turn length: below this reserve, refill it
@@ -33,7 +35,7 @@ const DRAINING = 0.05;
  * @param {number} loaded  the turn in which the second player had loaded; the loop budget starts after it
  */
 function normalValues(turnMs, loaded) {
-  return { turnMs, perTurn: Math.floor(((turnMs + 1) * ONE) / 1000), buffer: 0, turn: loaded + 1 };
+  return { turnMs, perTurn: UNITS.normal(turnMs), buffer: 0, turn: loaded + 1 };
 }
 
 class ViewerPacer {
@@ -44,9 +46,9 @@ class ViewerPacer {
    * @param {number} o.turn     the first turn with these values; the loop budget is empty before it
    */
   constructor({ turnMs, perTurn, buffer, turn }) {
-    if (![turnMs, perTurn, buffer, turn].every(Number.isFinite) || turnMs <= 0 || perTurn < 182) throw new Error('bad pacing values');
+    if (![turnMs, perTurn, buffer, turn].every(Number.isFinite) || turnMs <= 0 || perTurn < LOOP_UNITS) throw new Error('bad pacing values');
     this.turnMs = turnMs;
-    this.budget = Math.floor((perTurn * ONE) / 182);
+    this.budget = Math.floor((perTurn * ONE) / LOOP_UNITS);
     this.firstTurn = turn;
     this.fastGain = this._gainPerTurn(buffer, 0);
     this.slowGain = this._gainPerTurn(buffer, -1);

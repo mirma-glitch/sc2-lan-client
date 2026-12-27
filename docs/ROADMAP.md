@@ -5,7 +5,8 @@ Only work that is **not built yet**. What exists today is in the [README](../REA
 ## Next
 
 ### 1. Real-PC verification
-Everything since turn scaling was tested on one PC only.
+One pair of players has played over the internet with the current networking (about 90 and 150 ms ping; connection type and turn length not recorded). Everything else since turn scaling was tested on one PC only.
+- **Two PCs on one network, both without internet:** find the lobby, map transfer, a full match. Never tested.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
 - **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, a Caster whose camera another viewer follows, and the match end.
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
@@ -20,7 +21,7 @@ The Virtual Observer, the live view for all spectators and the shared Caster cam
 - [x] **Phase 3:** live view for up to 6 spectators (`4d972e9`).
 - [x] **Phase 3B:** viewers can follow the Caster's camera (`ae0aa7e`).
 - [ ] **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
-- [x] **Phase 4 (4a–4f):** built. The account-wide limits for TURN credentials (200 a day, 10 an hour per public IP, two members on different IPs) are live on `sc2-lan-relay` (`9b8971f`, Worker version `bcdc9a96-0e99-4ded-abdd-aa342c0fc86c`).
+- [x] **Phase 4 (4a–4f):** built. The account-wide limits for TURN credentials (200 a day, 10 an hour per public IP, two members on different IPs) are live on `sc2-lan-relay` (`9b8971f`).
 
 ## After Phase 5
 
@@ -44,9 +45,10 @@ The public `/api/lobbies` list shows each host's public IP to anyone. Option: le
 ### Referee tools and disconnect recovery
 - Bo1 / Bo3 / Bo5 / Bo7 series score, map changes between games, and replays grouped by series.
 - Referee announcements in the game chat, coordinated abort, and pause if a clean method exists.
-- **Auto-Reconnect:** heal short network drops without restarting SC2; after a crash, resume from the saved replay by itself. Not started. Design: `HANDOFF.md`, "Future Feature: Auto-Reconnect".
+- **Auto-Reconnect:** heal short network drops without restarting SC2; after a crash, resume from the saved replay by itself. Not started.
 
 ### Connection quality
+- **Adaptive timing for players:** today only a [report](LATENCY_OPTIMIZATION_NOTES.md#timing-controller-and-report-built). The way from there, with approvals: [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active).
 - **LAN direct mode:** skip the tunnel when both PCs are on the same physical network.
 - Other ideas and their caveats: [latency notes](LATENCY_OPTIMIZATION_NOTES.md#4-ideas-not-built).
 

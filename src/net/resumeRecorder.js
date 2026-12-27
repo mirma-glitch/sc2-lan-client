@@ -11,7 +11,7 @@ const { MatchHistory } = require('./virtualObserver');
  * part of it; the ResumeCoordinator's marks say that.
  *
  * Host never announced a third member, so its announcement is made up here, as SC2 would have sent
- * it: checked byte for byte against real ones. Findings: "Rehost from replay" in HANDOFF.md.
+ * it: checked byte for byte against real ones.
  */
 const { OP } = wire;
 const hex = (s) => Buffer.from(s, 'hex');

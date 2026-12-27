@@ -1,110 +1,170 @@
 # SC2 LAN Client
 
-**Play StarCraft II 1v1 with a friend, at home or over the internet, without logging in to Battle.net.** One of you creates a lobby, the other joins, you both click Ready and play. Friends can watch the match live in their own StarCraft II.
+**Play StarCraft II 1v1 with a friend, on your own network or over the internet, without logging in to Battle.net.** Create a lobby, let your friend join, click Ready and play. Friends can watch live in their own StarCraft II, and an interrupted match can go on from its replay.
 
-> **The current UI is experimental and temporary.** A major redesign is planned before the public release.
+`Windows x64` · `StarCraft II build 98745` · `Node.js 22.2+` · `zero npm dependencies` · `MIT license`
 
-Ready to play? Go to the [Quick start](#quick-start).
+### What makes it special
 
-### Who is who
+- **LAN first.** Your lobby, map and match stay on your network. The internet is an option, not a requirement ([what it needs once](#playing-without-internet)).
+- **The real game.** Two normal copies of StarCraft II, started through Blizzard's own `s2clientprotocol` API, with your graphics settings and hotkeys.
+- **Spectators cannot slow the players down.** They watch in their own StarCraft II and can join late, crash or leave: the players never wait for them.
+- **Matches can be resumed.** Pick a replay and a moment, and both players take over from there.
+- **Built for distance.** The app looks for the best path between two PCs and fits the game's turn length to your ping.
 
-- **Host = Player 1.** Creates the lobby and picks the map.
-- **Guest = Player 2.** Joins the Host's lobby.
-- **Everyone else** can join as a **Spectator** (Observer, Caster or Referee), up to 6 people. A lobby can also have slots for Players 3 and up, but a match only starts with at most two human players, so extra people need to move to Spectators first.
+**Jump to:** [Features](#features) · [Quick start](#quick-start) · [Host](#host-a-match) · [Join](#join-a-match) · [Watch](#watch-a-match) · [Resume](#resume-a-match-from-a-replay) · [Performance](#performance-and-networking) · [Troubleshooting](#troubleshooting) · [Limitations](#known-limitations)
 
-### LAN or Global?
-
-- **LAN:** you are in the same house, on the same router.
-- **Global:** you play over the internet, without a VPN.
-
-### What the connection badge means
-
-- **`Direct IPv4` / `Direct IPv6`:** a straight connection between both PCs. This is the best one, and both work the same for you.
-- **`Relayed (TURN)`:** a router blocked the straight connection, so a Global match automatically uses a backup relay. You can still play, with a little more delay.
-
-## Project Progress
-
-`[█████████░] ~90%` of the core networking and match features (rough estimate: they are built, but the current version still needs testing between real PCs). The UI redesign and Discord login come after Phase 5 and are not counted here.
-
-**What's done** (built and tested on one PC; matches between real PCs are Phase 5)
-
-- [x] **Helper app foundation.**
-  - [x] A desktop launcher that opens the app in its own window and finds your StarCraft II by itself.
-  - [x] Host or join a lobby, pick a map, choose races and click Ready.
-  - [x] Lobbies on your own network (LAN) show up by themselves. Global lobbies work over the internet without port forwarding.
-  - [x] Normal mouse control for the Guest, and full game speed at high ping.
-- [x] **Phases 1–3: watching matches live (Virtual Observer).**
-  - [x] **Phase 1:** the app learned to read and write SC2's own multiplayer messages.
-  - [x] **Phase 2:** a Virtual Observer, a small stand-in inside the app, joins the match in place of the spectators, so the players never have to wait for them.
-  - [x] **Phase 3:** up to 6 spectators watch in their own StarCraft II. They can join late, crash or leave without slowing down or desyncing the players.
-  - [x] **Phase 3B:** spectators can follow the Caster's camera.
-- [x] **Phases 4a–4f: better connections.**
-  - [x] Tries IPv4 and IPv6 at the same time and uses whichever connects first.
-  - [x] Gets through home routers more often, without port forwarding.
-  - [x] Switches to a backup relay (TURN) by itself if a Global match cannot connect directly.
-  - [x] A badge shows how you are connected.
-  - [x] One-click **Copy Debug Bundle** for bug reports.
-- [x] **Safety and privacy.** The backup relay has limits against abuse: 200 credentials a day for everyone together, 10 an hour per public IP address, and only for lobbies with people on at least 2 different IP addresses. Real public IP addresses were removed from the test files.
-- [x] **Auto-leave on close.** Closing the app window or its console leaves or unlists a waiting lobby, so old lobbies don't linger in the list.
-- [x] **Own-lobby guard.** You can no longer join your own lobby by mistake, which used to close it.
-
-**What's left**
-
-- [ ] **Phase 5: matches on real PCs.** Two players over the internet, then with a spectator, including a full-length game.
-- [ ] **After Phase 5: major UI redesign**, before the public release. The current UI is experimental and temporary.
-- [ ] **After Phase 5: Discord login**, only for using the hosted Global relay / TURN servers, to help prevent abuse. Your Discord nickname is the default, and you can set your own. You stay signed in between app launches. **LAN and direct P2P will not need a login.**
-- [ ] *Optional, after Phase 5:* hide the Host's IP address from the public lobby list (`/api/lobbies`), so only people who join can see it.
-
-More ideas for later are in the [Roadmap](docs/ROADMAP.md).
-
-## Technical overview
-
-A standalone 1v1 LAN and internet multiplayer client for **StarCraft II**, inspired by ShieldBattery for Brood War. It drives `SC2_x64.exe` through Blizzard's official `s2clientprotocol` API, without a Battle.net login.
-
-It is written in Node.js with **zero `npm` dependencies**. A small memory helper runs on the official, signed portable Python, which the app downloads once (see [Portable Python](#portable-python)).
+> The current interface is temporary. A redesign is planned before the public release.
 
 ## Features
 
-- **1v1 over LAN or internet.** The app bridges the two SC2s through its own tunnel, with IPv4 and IPv6 hole punching, a TURN relay if no direct connection is possible, forward error correction and reliable TCP-over-UDP.
-- **Lobbies without port forwarding.** If a direct connection to the host fails, the lobby itself runs over a relay (a Cloudflare Worker, or `ntfy.sh` if no relay URL is set). See [What the relay does](#what-the-relay-does).
-- **Native 3D input for the Guest.** SC2 normally ignores 3D clicks, drag-box selection and building placement for the player who joins. The helper turns them on, checks that they stay on, and logs each run.
-- **Full game speed at high ping.** Before launch, both PCs measure their connection and agree on a turn length: 62 ms (SC2's default), 100 ms above 100 ms RTT, or 150 ms above 165 ms RTT. Longer turns add input delay.
-- **Live view for spectators.** Up to 6 spectators watch in their own SC2, usually about a second behind, with sound, full frame rate and SC2's observer panels. They cannot slow or freeze the players: they can join late, crash or leave at any time. Someone who joins during a match watches it from the start. Anyone who cannot be connected to the lobby host, directly or through TURN, cannot watch; the lobby shows `UNAVAILABLE` and the reason.
-- **Lobby tools.** LAN discovery, a global lobby list, direct IP connect, optional passwords, Observer / Caster / Referee roles, map sync in LAN lobbies, chat, Ready gating, match history and saved replays.
-- **SC2 auto-detection.** Finds StarCraft II on any fixed drive and prefers the supported build, `Base98745`.
+| Status | Meaning |
+|---|---|
+| ✅ **Available** | Built and working with the real StarCraft II. The details say where a test is still missing |
+| 🧪 **Experimental** | Built and usable, but tested on one PC only, with simulated ping or automated tests. Between real PCs it may still surprise you |
+| 📌 **Planned** | Not built yet |
 
-## What has been tested
+### Playing
 
-| Area | Tested | Still open |
+| Feature | Status | Details |
 |---|---|---|
-| Guest 3D input | Localhost match, Smart App Control (SAC) on and off | One external Guest had no 3D input in an earlier build; the fix is not confirmed on that PC |
-| Turn scaling | Localhost with simulated ping up to 250 ms, SAC on and off | Two real PCs; ping above 250 ms |
-| Live view | Localhost with three SC2s: joining, killing the viewer, following the Caster's camera, match end | Real PCs; two or more viewers at once; matches over a minute; a relay lobby |
-| Internet play | One cross-country match (Netherlands - Lithuania), before turn scaling and the live view | The current version between real PCs; IPv6, router port mapping and the TURN fallback (tested on one PC against a fake server only) |
+| 1v1 between two PCs | ✅ | Played over the internet between two countries. A match between two PCs on one home network has no recorded test yet |
+| Practice against the AI | ✅ | Choose the AI's race and difficulty |
+| Mouse control for the joining player | ✅ | SC2 normally ignores unit clicks, drag selection and building placement for the player who joins this way. The app turns them on and keeps checking |
+| Automatic host swap | 🧪 | If the helper for that cannot run on one PC, that PC creates the match instead, which does not need it |
+| Your own graphics, sound, gameplay settings and hotkeys | ✅ | Copied from Battle.net at the first launch, then kept separately. Battle.net's files are only read |
+| Hotkey profiles and display mode | ✅ | Choose a `.SC2Hotkeys` profile, and fullscreen, windowed fullscreen or windowed |
+| Automatic replay saving | ✅ | In the app's `replays` folder, with a match history in the app. Not for resumed matches |
+| Automatic turn length | 🧪 | Keeps the game near full speed at high ping ([details](#turn-length-speed-against-input-delay)) |
+| Resuming a match from a replay | 🧪 | Both PCs are checked for the same game state before play goes on ([guide](#resume-a-match-from-a-replay)) |
+
+### Lobbies
+
+| Feature | Status | Details |
+|---|---|---|
+| Lobby list for LAN and internet | ✅ | LAN lobbies are found by broadcast. Only Global lobbies are published |
+| Join by address, optional password | ✅ | For VPNs and forwarded ports |
+| Slots, races, ready check, chat, ping | ✅ | The host can add, close and move slots and remove people. The launch waits until both players are Ready and have the right map |
+| Map check by content | ✅ | LAN lobbies send the map to whoever needs it; Global lobbies only compare ([rules](#maps-and-observer-mods)) |
+| Spectator roles | ✅ | Observer, Caster, Referee; up to 6 spectators. A Referee can also move and remove people |
+| Clean exit | ✅ | Closing the app leaves or unlists a waiting lobby. You cannot join your own lobby by mistake |
+| Discord login for the hosted relay | 📌 | Against abuse. LAN and direct play will not need a login |
+| Bo3 / Bo5 / Bo7 series and referee tools | 📌 | |
+
+### Watching
+
+| Feature | Status | Details |
+|---|---|---|
+| Live view in your own SC2 | 🧪 | With sound, free camera and SC2's observer panels |
+| Virtual Observer | 🧪 | A stand-in inside the host's app joins the match in place of the spectators |
+| Joining late | 🧪 | You see the match from its first turn, and stay that far behind |
+| Following the Caster's camera | 🧪 | Position, zoom and rotation, through the `LeadObs` player (the Lead Observer) in SC2 |
+| Watching a resumed match | 🧪 | Same live view; needs the replay on your PC |
+| In step after the 3-2-1 | 🧪 | A spectator's game leaves the countdown in the same turn as the players' |
+| Even motion for spectators who are behind | 🧪 | Turns are timed on the spectator's PC only |
+
+### Connecting
+
+| Feature | Status | Details |
+|---|---|---|
+| Direct connection without port forwarding | ✅ | Hole punching between home routers |
+| Lobby messages through a relay | ✅ | When the host cannot be reached directly. The game itself never goes through it |
+| Packet loss recovery | ✅ | Packets carry copies of the ones before, so a single loss needs no resend |
+| IPv6, automatic router ports (UPnP / NAT-PMP) | 🧪 | IPv4 and IPv6 are tried at the same time |
+| TURN fallback | 🧪 | If no direct path works in a relay lobby |
+| Timing report | 🧪 | For testers, off by default. Only reports ([details](#one-timing-controller)) |
+| Automatic reconnect after a crash | 📌 | Today you can [resume from the replay](#resume-a-match-from-a-replay), if one was saved |
 
 ## Quick start
 
-> **One map is included:** **At Eternity's Edge LE**, created by **depressed1**, is the default starter map, so you can host a match right away. This project is not affiliated with or endorsed by the map's creator or Blizzard ([credits](maps/README.md)).
->
-> **Want other maps?** See [Adding maps](#adding-maps). In a LAN lobby only the Host needs the map; in a Global lobby everyone does.
+### What you need
 
-1. **Requirements**
-   - Windows x64 with **StarCraft II** installed (free through Battle.net). The Guest unlock, turn scaling and live view work only on build `Base98745` (`5.0.17.98745`).
-   - **Node.js 22.2 or later** (`node -v`). With an older one the app offers to update it.
-   - A map: the included one works as is. To play another, the **Host** needs its `.SC2Map` file. In a **Global** lobby, the Guest and the spectators need the same file ([Adding maps](#adding-maps)).
-2. **Start the app:** double-click `Launch-SC2-LAN.bat`. The server runs hidden. **Quit App** at the bottom of the sidebar, or closing the window, stops it and leaves your lobby (a lobby you host closes for everyone). Reloading the page (F5) does not. If you close the window during a match, the server keeps running until the match is over, then leaves the lobby and stops; start the `.bat` again before that to get the window back.
-   - The window is Edge (or Chrome) with its own profile in `data/browser-profile/`, separate from your normal browser. In a normal browser tab only **Quit App** stops the server.
-   - The server log is `data/server.log`; the previous run's is `data/server.prev.log`.
-   - To see the log live in a terminal, run the line below. `npm start` also works; then open `http://127.0.0.1:7777` yourself.
-   ```powershell
-   .\Launch-SC2-LAN.bat --console
-   ```
-3. **Both players:** in **Settings**, check the SC2 folder, pick the same SC2 version, and select your network adapter.
-4. **Host:** open **Host Game**, choose a map and create the lobby.
-5. **Guest:** pick the lobby from the list, or enter the host's IP and port under Direct IP Connect.
-6. Choose races and click **Ready**. The host then clicks **Launch Match**.
+| | |
+|---|---|
+| **Windows x64** and **StarCraft II** | Free through Battle.net. Every special feature needs build `5.0.17.98745` (`Base98745`): mouse control for the joining player, longer turns, live view and resuming |
+| **Node.js 22.2 or later** | From [nodejs.org](https://nodejs.org/). With an older one the app offers to update it |
+| **A map** | One is included: **At Eternity's Edge LE** by **depressed1** ([credits](maps/README.md)). [Add more](#maps-and-observer-mods) |
 
-## Adding maps
+### Install and start
+
+1. On this project's GitHub page, choose **Code > Download ZIP** and extract it to a folder of your own.
+2. Double-click `Launch-SC2-LAN.bat`. The app opens in its own window and looks for StarCraft II.
+3. Open **Settings**: check the StarCraft II folder and version, and under **Local LAN / VPN Adapter IP** choose the network you play on. Both players need the same version.
+
+On the first start the app downloads a small, signed copy of Python (about 12 MB) for its helper ([why](#the-helper)).
+
+**Quit App** in the sidebar, or closing the window, stops the app and leaves your lobby. If you close it during a match, it waits for the end of the match first.
+
+### Playing without internet
+
+The app itself needs no internet for a LAN match once these are in place on both PCs:
+
+- StarCraft II is installed and updated.
+- Node.js is installed.
+- The helper's Python is there: start the app once online, or download [python-3.14.11-embed-amd64.zip](https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip) elsewhere and put the zip in the app's `data\python\` folder before starting it.
+
+**Local LAN / VPN** is the default for new installations. In this mode the app looks up no public IP address and no Global lobby list, and a match in a LAN lobby asks no server on the internet. The same holds with internet, until you click **Show Global Games**, host or join a Global lobby, or test the relay in Settings.
+
+Other programs are not under the app's control: StarCraft II was seen opening connections of its own, Windows may check a certificate online, and the app's window is an Edge or Chrome window (its background services are switched off as far as its options allow).
+
+A match with both PCs fully offline has no recorded test yet.
+
+## Host a match
+
+1. Open **Host Game**.
+2. Choose the **Network Mode**. It is preset to LAN; you can change that in **Settings > Default Host Mode**. An older installation keeps the mode it had.
+   - **Local LAN / VPN:** same network, or a VPN such as Tailscale or ZeroTier. Never published.
+   - **Global Internet:** listed for everyone. This **publishes your public IP address**.
+3. Choose a map and, if you like, a password and an observer mod. Click **Create LAN Lobby** or **Create Global Lobby**.
+4. Wait for your friend, choose races, and both click **Ready**.
+5. Click **Launch Match**. If the button is grey, the text beside it says what is missing.
+
+Lobbies can have up to 8 slots, but a match starts with two human players at most. Move others to the spectators. Start positions cannot be chosen in the app.
+
+## Join a match
+
+1. Start the app and pick the lobby from the list. For a Global lobby, first click **Show Global Games** (not needed if your default mode is Global). If it is not there, use **Direct IP Connect** with the host's address (port 7780).
+2. In a **Global** lobby you need the host's exact map file. If it is missing or different, the lobby says so; add it and click **Check again**.
+3. Choose your race and click **Ready**. StarCraft II starts by itself.
+
+| Badge | Meaning |
+|---|---|
+| `Direct IPv4`, `Direct IPv6` | From PC to PC. Always tried first; both are equally good |
+| `Relayed (TURN)` | No direct path was possible, so the match goes through a relay, with some extra delay. If a direct path opens later, the match moves to it |
+
+## Watch a match
+
+1. In the lobby list click **Obs**, or let the host move you to the spectators. The host has to be one of the two players and cannot watch their own lobby.
+2. Your row shows whether you can watch: `WAITING`, `LIVE`, `UNAVAILABLE` with the reason, or `ENDED`.
+3. When the match starts, your own StarCraft II opens. Close it whenever you like.
+
+- **Delay:** usually about a second if you were there before the launch. It never shrinks: every hitch on your PC adds to it, and if you join late you stay that far behind.
+- **Follow the Caster:** press **`3`** in SC2 to follow `LeadObs`; **`C`** stops and starts it again. A Caster should be in the lobby before the launch.
+- **Observer mods:** the host can choose an `.SC2Interface`. Whether the live view shows it has not been tested.
+
+More: [Observer and referee guide](docs/OBSERVER_AND_REFEREE_GUIDE.md)
+
+## Resume a match from a replay
+
+For a match that was interrupted, or a position you want to play out.
+
+1. The host creates a lobby with **the replay's map**. The replay has to be in the app's `replays` folder.
+2. Under **Resume from replay**, choose the replay, enter the game time as `m:ss`, and choose whether SC2 counts down 3-2-1. Click **Use replay**.
+3. **Player 1 takes over the replay's first player, Player 2 the second.** The lobby shows who that is.
+4. Both click **Ready**, and the host launches. Both PCs play the replay up to that moment, compare their game state and hand over control.
+
+| Rule | |
+|---|---|
+| Replay | 1v1, recorded with build 98745 |
+| Moment | At least 20 seconds after the start and 5 seconds before the end |
+| Players | Two people, one of them the host, with a working helper on both PCs |
+| Files | In a LAN lobby the replay is sent to the others. In a Global lobby everyone needs the same file |
+| If the PCs do not match | Both games close and it tries again, three times at most. It never goes on out of step |
+| Afterwards | SC2 cannot save a replay of a resumed match |
+
+Spectators can watch a resumed match too.
+
+## Maps and observer mods
 
 Who needs the map depends on the lobby:
 
@@ -137,41 +197,114 @@ The **Maps** tab lists what was found and has a **Host This Map** button. It has
 
 Extract zip files first; the app does not read maps inside a zip.
 
-## What the relay does
+## Performance and networking
 
-The lobby relay carries **lobby messages only**. It never carries maps, observer mods or the game itself. If two PCs cannot reach each other directly, the game goes through a separate **TURN relay** (Cloudflare).
+### Turn length: speed against input delay
 
-| How the Guest joined the lobby | Path of the match traffic |
+SC2 runs a LAN match in turns. If a turn is too short for the connection, the whole game slows down; if it is longer than needed, your commands take longer. So before each launch both PCs measure the connection and agree on one length for both players.
+
+| Ping between the players | Turn, new match |
 |---|---|
-| Directly (LAN, VPN, forwarded port) | Direct UDP for SC2's UDP, with the lobby WebSocket as fallback; SC2's TCP goes over the lobby WebSocket |
-| Through the relay | Direct UDP over IPv4 or IPv6, whichever connects first. If neither works within about 5 s: UDP through a TURN relay |
+| Up to 70 ms, or unknown | 62 ms (SC2's default) |
+| 71 to 165 ms | 100 ms |
+| Above 165 ms | 150 ms |
 
-The app shows how a match or live view is connected:
+An unsteady connection moves up one step. Resumed matches have their own lengths: 65, 78, 91 or 143 ms. The length does not change during a match.
 
-| Label | Meaning |
+**Your choice as host:** **Settings > Online Match Timing**. *Smoother* is the default; *Lower Input Delay* keeps the short turns up to 100 ms ping, where the game may run slightly slow.
+
+### Measured results
+
+One PC, real StarCraft II, simulated ping. Your connection and PC will differ.
+
+| Situation | Result |
 |---|---|
-| `Direct IPv4`, `Direct IPv6` | PC to PC. Always tried first |
-| `Relayed (TURN)` | Through Cloudflare, with some extra delay. Works on networks that block UDP too, over TLS on port 443 or 5349. If a direct path opens later, the match moves to it |
+| 250 ms ping, SC2's default turns | 47% game speed |
+| 250 ms ping, the app's 150 ms turns | 101% game speed |
+| Same, with unsteady ping and 2% packet loss, 3 minutes | 99% game speed |
+| 150 ms turns: motion standing still, before and after the app's fix | 12% → 0.5% of the time |
+| Typical time from command to action: 62 ms turns without delay / 100 ms at 164 ms ping / 150 ms at 250 ms ping | 121 / 195 / 239 ms |
+| Spectator 0.8 s behind, 100 ms turns: motion standing still, before and after | 14-17% → 0% (0.1% in the first 2 seconds) |
+| Longest wait between turns for the players, before / after a spectator's SC2 was killed | 94 / 93 ms |
 
-TURN needs a lobby that both joined through a Cloudflare relay with TURN set up, as the default one has. It is not available over `ntfy.sh`. The relay hands out a limited number of credentials: 2 per person in 10 minutes, 10 per lobby in an hour, 10 per public IP address in an hour and 200 a day for everyone together; the app reuses them. It gives none while everyone in the lobby has the same public IP address.
+SC2 runs its default turns slightly fast, at about 101-102%. How these were measured, and where the limits are: [Latency notes](docs/LATENCY_OPTIMIZATION_NOTES.md).
 
-**A running match sends nothing through the lobby relay.** From launch until the lobby is waiting again:
-- The lobby is off the Global list. It returns after the match. LAN discovery is not affected.
-- Pings are measured over the match's own connection on each PC. Someone who joined through the relay sees their own ping live; the other pings may be old.
-- If the relay connection is lost, the match goes on and the app reconnects by itself. Someone who does not return is removed from the lobby about a minute after the match.
+### One timing controller
 
-Only events cause a message, such as a chat line, a spectator joining, a lost connection coming back, or new TURN credentials after about 55 minutes on a TURN relay. Everyone needs a current app version for this.
+New matches, resumed matches and spectators share one controller for the agreed turn length, the match phase and the timing of turns, with separate rules:
 
-If you always get `Relayed (TURN)` and want lower ping, forward the ports below on the host's router or use a VPN such as Tailscale or ZeroTier.
+- **Players:** every turn is passed on at once. Nothing is held back, and nothing from a spectator can reach this decision.
+- **Spectators:** a turn may be held for part of its length, on the spectator's PC only, so that motion stays even.
+- **Adaptive timing for players is not active.** **Settings > Record a timing report** works out what it would do, and why turns came late, and adds that to the debug bundle. The match is not changed.
 
-## Ports and Windows Firewall
+### How your match travels
+
+```mermaid
+flowchart LR
+  A["Player 1: SC2 + app"] <-->|"direct connection, or TURN if none works"| B["Player 2: SC2 + app"]
+  A -->|"match history"| S["Spectators: SC2 + app"]
+  A <-.->|"Global lobby: messages only"| R["Lobby relay"]
+  B <-.-> R
+```
+
+| How the other player joined | Path of the match |
+|---|---|
+| Directly (LAN, VPN, forwarded port) | From PC to PC |
+| Through the lobby relay | From PC to PC over IPv4 or IPv6, whichever answers first. If neither works within about 5 seconds: TURN |
+
+The lobby relay carries messages only: never maps, replays or the game. During a match it is not used, apart from single events such as a chat line, and the lobby is off the global list. If its connection breaks, the match goes on.
+
+TURN needs a Global lobby that the other player joined through the relay, and the project's relay gives out a limited number of TURN sessions. If you always see `Relayed (TURN)`, forward the ports below on the host's router or use a VPN.
+
+You can run your own lobby relay on Cloudflare: [Relay deployment](cloudflare-relay/README.md). Without one, set the relay address empty to use `ntfy.sh`, which has no TURN.
+
+## Major improvements and fixes
+
+| Problem | Now |
+|---|---|
+| The joining player could not click units on some PCs | All 16 variants SC2 uses to store the setting are handled (two confirmed in live matches), and it is checked again during the first minutes of a match |
+| The game ran at half speed at high ping | Turn length fits the connection |
+| Motion rushed and froze within each turn at 150 ms | Even motion for the players |
+| A spectator's crash stopped both players for 15 seconds or more | Spectators are no longer part of the players' match |
+| After a hitch in the 3-2-1, a spectator could run ahead of the real match | The countdown ends in the players' turn |
+| Spectators who were behind saw stop-and-go motion | Their turns are timed; at 150 ms turns some of it remains |
+| LAN games and Battle.net overwrote each other's settings | LAN games have their own copy |
+| A match depended on the lobby relay | A running match no longer needs it |
+
+## Troubleshooting
+
+| Problem | Try this |
+|---|---|
+| Another PC cannot see or join your lobby | Check that both chose the right network adapter in **Settings**, then add the [firewall rules](#ports-and-windows-firewall) |
+| **Launch Match** stays grey | The lobby names the person and what is missing |
+| Map is `missing` or `different` | Get the exact file from the host, then **Check again** |
+| You joined and cannot click units | Click **Re-apply Unlock**, and check that SC2 is build 98745 |
+| The helper cannot run | Go online and restart the app, or add the [Python zip](#playing-without-internet) yourself. In a 1v1 the app swaps the host automatically |
+| The game feels slow or your commands late | Hover over the turn badge to see the turn length and why it was chosen |
+| Your SC2 settings do not appear | **Settings > Re-import from Battle.net**, with SC2 closed |
+
+**Reporting a problem:** **Copy Debug Bundle** copies versions, connection type, turn length and recent logs. Nothing is sent; you paste it yourself. Your Windows user folder and public IP addresses are left out, but player names and local addresses can be in it.
+
+To see the log live, start the app from a terminal:
+
+```powershell
+.\Launch-SC2-LAN.bat --console
+```
+
+With a match running, this checks the SC2 build and the mouse control of the joining player:
+
+```powershell
+node scripts\unlock-diag.js
+```
+
+### Ports and Windows Firewall
 
 | Port | Use |
 |---|---|
-| TCP 7777 | App UI, this PC only |
-| TCP 7780 | Lobby and file sync (the next free port if it is taken) |
-| UDP 41234 | LAN discovery |
-| TCP/UDP 5677-5695 | Match ports; UDP 5685-5687 carry the tunnels, over IPv4 and IPv6 |
+| TCP 7777 | The app's own window, this PC only |
+| TCP 7780 | Lobby and LAN file transfer (the next free port if it is taken) |
+| UDP 41234 | Finding LAN lobbies |
+| TCP/UDP 5677-5695 | Match; UDP 5685-5687 carry it between PCs |
 
 If another PC cannot see or join your lobby, run these once in an **administrator** PowerShell:
 
@@ -187,50 +320,62 @@ netsh advfirewall firewall add rule name="SC2 LAN Match UDP" dir=in action=allow
 netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow protocol=UDP localport=41234
 ```
 
-## Portable Python
+## Security and privacy
 
-- The helper is readable Python in `src/sc2/helper/`. It runs on the official Python 3.14.11 embeddable package, signed by the Python Software Foundation, so Smart App Control can allow it.
-- **First run:** the app downloads the package from python.org (about 12 MB) into `data/python/`.
-- **Offline PC:** download [python-3.14.11-embed-amd64.zip](https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip) elsewhere and put the zip in `data\python\` before starting the app. After that, LAN play needs no internet.
-- **Every start:** each runtime file must match a pinned SHA-256, extra files are refused, and every executable file must carry its vendor's signature. If a check fails, the helper does not run.
-- **If the helper cannot run on one PC,** the app makes that PC the SC2 match host, which does not need the Guest unlock. If it cannot run on either PC, the Guest has no 3D input. Turn scaling needs the helper on both players' PCs; the live view needs it on the SC2 match host's and the spectator's PC.
-
-## Network and privacy
-
-There is no analytics or telemetry. The app does contact these services:
+- **No analytics or telemetry, and no Battle.net login.** The app never reads your Battle.net credentials.
+- **Nothing is encrypted by the app.** On TURN, Cloudflare could read the match traffic.
+- **People you play with learn your IP address.** The two players see each other's, and so do a spectator and the host. In a relay lobby that includes local addresses.
+- **LAN lobbies are never published.** Global ones are, with the host's public IP address.
 
 | Service | When | Why |
 |---|---|---|
-| Relay in Settings (default: the project's Cloudflare Worker), or `ntfy.sh` | From app start | Lobby list; also lobby messages for relay lobbies |
-| `api.ipify.org`, then `ifconfig.me` | App start and IP refresh | Find your public IP |
-| `python.org` | First run | Portable Python |
-| Google and Cloudflare STUN servers | Match launch; joining a relay lobby as spectator | Hole punching |
-| Your router (UPnP, NAT-PMP) | Hosting or joining a Global lobby | Open ports automatically; closed again afterwards |
-| `turn.cloudflare.com` | Only if a direct connection fails in a relay lobby | Relays the match or live view |
+| Lobby relay (the project's own on Cloudflare, or the one you set) or `ntfy.sh` | Global mode: from app start. LAN mode: only after **Show Global Games**, or in a Global lobby | Lobby list, and messages of relay lobbies |
+| `api.ipify.org`, then `ifconfig.me` | Same, unless you entered the address yourself. Also the **Refresh** button in Settings | Your public IP address |
+| `python.org` | First start, in both modes, unless the zip is there | The helper's Python |
+| STUN servers of Google and Cloudflare | Match launch in a Global lobby; watching through a relay lobby | Direct connections |
+| Your router (UPnP, NAT-PMP) | Global lobbies | Opens ports, and closes them afterwards |
+| `turn.cloudflare.com` | Only if no direct path works | Relays the match or live view |
 
-Hosting in Global mode **publishes your lobby to the relay, including your public IP address**. A lobby hosted in **LAN mode is never sent to the relay** or a directory server: it is announced only by UDP broadcast (port 41234) and can be joined only by direct connection. The app still reads the global lobby list in both modes, except while your lobby is in a match. The two players, and a spectator and the lobby host, learn each other's public IP addresses (IPv4 and IPv6); in a relay lobby also the addresses in the local network. Through TURN, Cloudflare sees the match traffic, which is not encrypted by the app. The memory helper makes no network connections. SC2 itself was seen opening its own outside connections during tests.
+### The helper
 
-## Testing and troubleshooting
+StarCraft II has no setting for some of this, so a small helper changes a few values in the memory of the running game.
+
+- It only touches a StarCraft II that was started for offline play through the API, and only the exact build it knows. On any other build it does nothing.
+- It changes no program code, adds no files to the game and leaves fog of war, units and resources alone.
+- It is readable Python in `src/sc2/helper/`, run by the official signed Python. Each of Python's files is checked at every start. It works with Windows Smart App Control on.
+
+Details: [Architecture and safety](docs/ARCHITECTURE_AND_SAFETY.md)
+
+> This project is not affiliated with or endorsed by Blizzard Entertainment. It is meant for matches between people who know each other: it has no anti-cheat.
+
+## Known limitations
+
+- **1v1 only.** SC2's API allows two human players at most.
+- **One StarCraft II build.** After a game update, the features that need the helper stop until the app supports the new build.
+- **Little testing between real PCs.** One pair of players in two countries played both ways, at about 90 and 150 ms ping; which kind of connection they had was not recorded. Live view, resuming, IPv6, router port mapping and TURN have no recorded match between separate PCs.
+- **Long matches** with spectators or after resuming have not been tested.
+- **Uneven motion can remain:** for a spectator who is behind at 150 ms turns (10-12% standing still in tests), and from slow frames on any PC.
+- **Above 275 ms ping** the lobby warns that the game may run slowly.
+- **An unsteady connection is judged from about a second of measuring** before the match. Later trouble does not change the turn length.
+- **If the host's PC or app stops,** the lobby is gone, and so is the live view.
+- **If Windows keeps your Documents folder elsewhere** (OneDrive, another drive), LAN games cannot have separate settings. Settings then says so.
+
+Planned work: [Roadmap](docs/ROADMAP.md)
+
+## For developers
+
+Node.js without any `npm` package, plain HTML, CSS and JavaScript for the interface, and Python only for the helper. Along the way the project got its own reader and writer for SC2's LAN messages, a reliable connection over UDP with loss recovery, a TURN client and a replay converter.
 
 ```powershell
 node --test test\*.test.js
 ```
 
-With an SC2 match running, this checks the SC2 build and the Guest input flags:
-
-```powershell
-node scripts\unlock-diag.js
-```
-
-Helper runs are logged to `data/guest-unlock.log` (not in git). The app's **Copy Unlock Log** button copies it.
-
-**Copy Debug Bundle**, next to it, copies everything needed for a bug report: app version, SC2 build, Smart App Control state, how you were connected, the last 200 lines of `data/server.log` and `data/server.prev.log`, and the last 40 Guest unlock entries. Nothing is sent; you paste it yourself. Your Windows user folder and public IP addresses are left out, but player names and local addresses can be in it.
-
-## Documentation
-
-- [Architecture and safety](docs/ARCHITECTURE_AND_SAFETY.md)
-- [Guest native input](docs/GUEST_NATIVE_INPUT_SPEC.md)
-- [Observer and referee guide](docs/OBSERVER_AND_REFEREE_GUIDE.md)
-- [Latency notes](docs/LATENCY_OPTIMIZATION_NOTES.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Relay deployment](cloudflare-relay/README.md)
+| Document | About |
+|---|---|
+| [Architecture and safety](docs/ARCHITECTURE_AND_SAFETY.md) | Modules, course of a match, traffic paths, safety model |
+| [Latency notes](docs/LATENCY_OPTIMIZATION_NOTES.md) | Turn length, measurements, timing controller, tunnel |
+| [Observer and referee guide](docs/OBSERVER_AND_REFEREE_GUIDE.md) | Live view, roles, findings about the engine |
+| [Virtual Observer](docs/VIRTUAL_OBSERVER_PLAN.md) | Design and tests of the stand-in |
+| [Mouse control for the joining player](docs/GUEST_NATIVE_INPUT_SPEC.md) | Cause and solution |
+| [Relay deployment](cloudflare-relay/README.md) | Your own lobby relay |
+| [Roadmap](docs/ROADMAP.md) | What is not built yet |
