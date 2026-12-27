@@ -9,9 +9,10 @@ Only work that is **not built yet**, unless a line says otherwise. What exists t
 | **B** | [Active adaptive timing controller](#milestone-b-active-adaptive-timing-controller) | Exact speed, even motion, low and fair input delay | Planned; today a report only |
 | **C** | [Unified Match History System](#milestone-c-unified-match-history-system) | Repeated recovery, faster spectator joining, automatic reconnect | Planned; builds on existing parts |
 | **D** | [Competitive integrity](#milestone-d-competitive-integrity) | Fair-play protection | Planned |
+| **E** | [True Native FPVOD](#milestone-e-true-native-fpvod) | Watch a match exactly as one player saw it | Planned, nothing built |
 | | [Other planned work](#other-planned-work) | Interface, login, series, connection | Planned |
 
-A comes before B, because B needs a way to test timing rules. C and D do not depend on them.
+A comes before B, because B needs a way to test timing rules. C, D and E do not depend on them.
 
 ## Checks on real PCs
 One pair of players has played over the internet with the current networking (about 90 and 150 ms ping; connection type and turn length not recorded). Everything else since turn scaling was tested on one PC only.
@@ -101,6 +102,16 @@ One way of recording and rebuilding a match for three features:
 - Fully local. No hosted service is needed.
 - To be examined: use the same records in the [timing simulator](#milestone-a-dedicated-timing-simulator).
 
+### One recorder for every match
+
+Studied 2026-12-27, offline; nothing built. Today a normal match is recorded only while somebody watches, by the Virtual Observer, a silent extra member that both players wait for. Three ways were compared: that one always on, a passive recorder on both players' PCs that reads the players' own link, or both.
+
+- **Recommended:** the passive recorder. It adds no member, records on both PCs independently, and works the same in normal and resumed matches. The gain is reliability and one way instead of two, not speed.
+- **Shown so far:** the lobby data made from the players' link alone equals the real one byte for byte in 6 recorded normal matches, and the recorder of resumed matches took a normal match of two members unchanged. About 2 to 3 MB an hour.
+- **Not shown:** that a spectator's SC2 plays such a record of a normal match to the end. That needs one live test with three SC2s.
+- **Would be lost without a replacement:** the Caster's camera, which travels through the Virtual Observer. It stays until that is solved.
+- **Connection health** does not need the Virtual Observer: each player's PC [works it out itself](ARCHITECTURE_AND_SAFETY.md#when-a-match-stands-still).
+
 ### What a running match needs from the lobby
 
 For automatic reconnect: today the tunnel lives and dies with the lobby connection.
@@ -133,6 +144,19 @@ Today there is no comprehensive anti-cheat ([what was tested](ARCHITECTURE_AND_S
 - **Replay analysis** that flags possible signs of maphack or automation, as advice for a human reviewer.
 
 **Uncertain:** the app is open source and runs on the player's own PC. It can make cheating harder and easier to notice; it cannot rule it out.
+
+## Milestone E: True Native FPVOD
+
+**Planned only; nothing is built or tested.** Watch a match as one player really saw it: their view, cursor, clicks and keys.
+
+- **Real input only.** The player's PC records its real mouse and keyboard (Raw Input, 60 to 120 times a second): cursor movement, clicks and key presses. Nothing is guessed from the replay.
+- **Opt-in for each player,** off by default, and visible while it runs. Only while SC2 is in front; never chat text.
+- **Bound to the game, not the clock:** every sample carries the game loop that the player's SC2 was **showing** at that moment, so playback fits at any speed.
+- **Its own file:** `.fpvod` next to the `.SC2Replay`. The replay stays as it is and works without it.
+- **Its own optional channel,** if sent live. It never delays a turn and is not part of the match history, so apps without it see the normal view.
+- **Native view:** SC2 itself shows the player's perspective and console, with a key back to the normal observer view.
+
+**Open:** showing the player's own interface in an observer's SC2 may need a change to SC2 that goes beyond today's memory writes. That would need a decision of its own.
 
 ## Other planned work
 
