@@ -98,3 +98,19 @@ test('viewer PC: looks for the replay between two SC2s, and collects it once eac
   await v.closing;
   assert.deepEqual(steps, ['SC2 starts', 'SC2 gone'], 'SC2 saves no replay of a resumed match');
 });
+
+test('viewer PC: automatic replay saving switched off also means spectators, and a failure is told', () => {
+  const { LocalAppDaemon } = require('../src/server');
+  const told = [];
+  let autoSaveReplay = false;
+  let asked = 0;
+  const app = { configStore: { get: () => ({ autoSaveReplay }) }, _broadcastUi: (m) => told.push(m.type), _getFullSnapshot: () => ({ type: 'snapshot' }) };
+  const save = (result) => LocalAppDaemon.prototype._saveViewerReplay.call(app, () => { asked++; if (result instanceof Error) throw result; return result; });
+  save('C:/x');
+  assert.deepEqual([asked, told], [0, []]);
+  autoSaveReplay = true;
+  save('C:/x');
+  save(null);
+  save(new Error('damaged'));
+  assert.deepEqual([asked, told], [3, ['snapshot', 'toast']]);
+});

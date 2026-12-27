@@ -27,6 +27,17 @@ const { portBlock } = require('./helper/ports');
 
 const PORT = portBlock(__filename);
 
+test('fair play: the app has no way to send a debug command, and fog of war stays on unless a caller says otherwise', () => {
+  assert.equal(encodeRequest({ debug: { gameState: 5 } }).length, 0, 'RequestDebug is not implemented');
+  const fields = (extra) => encodeRequest({ createGame: { localMap: { mapPath: 'M' }, playerSetup: [], ...extra } });
+  assert.deepEqual(fields({}), fields({ disableFog: false }));
+  assert.notDeepEqual(fields({}), fields({ disableFog: true }));
+  // Only a spectator's own SC2, which is in no match with the players, may ask for it.
+  const src = path.join(__dirname, '..', 'src');
+  const asking = fs.readdirSync(src, { recursive: true }).filter((f) => f.endsWith('.js') && /disableFog: true/.test(fs.readFileSync(path.join(src, f), 'utf8')));
+  assert.deepEqual(asking.map((f) => path.basename(f)), ['resumeViewer.js']);
+});
+
 test('protobuf varint round-trip', () => {
   for (const num of [0, 1, 127, 128, 300, 5677, 98745, 2147483647]) {
     const encoded = encodeVarint(num);
