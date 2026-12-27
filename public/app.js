@@ -724,6 +724,7 @@ function renderRoom() {
         }
       }
       if (slot.type === 'human') badges.push(formatPathBadgeHtml(slot.connectionPath));
+      if (slot.type === 'human') badges.push(formatStillOpenBadgeHtml(slot.stillOpen));
       if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
       if (slot.type === 'human' && !slot.isHost) {
         badges.push(formatFileBadgeHtml('MAP', slot.mapSynced, lobby.fileChecks?.[slot.peerId]?.map));
@@ -780,6 +781,7 @@ function renderRoom() {
             const [cls, label, tip] = observerViewLabel(sp.view);
             badges.push(`<span class="mini-tag ${cls}" title="${escapeHtml(tip)}">${label}</span>`);
           }
+          badges.push(formatStillOpenBadgeHtml(sp.stillOpen));
           badges.push(formatPathBadgeHtml(sp.connectionPath));
           if (sp.steersCamera) badges.push('<span class="mini-tag role-caster" title="Viewers can follow this camera: 3 in StarCraft II, C to stop or go on">CAMERA</span>');
           if (!sp.isHost) {
@@ -1606,6 +1608,12 @@ function renderFilesBanner() {
 }
 
 /** How a spectator sees the match: [css class, label, explanation]. */
+/** Someone who still has the last match open. It only informs: launching closes it on their PC. */
+function formatStillOpenBadgeHtml(stillOpen) {
+  const label = { result: 'STILL ON RESULT', watching: 'STILL WATCHING' }[stillOpen];
+  return label ? `<span class="mini-tag syncing" title="Still has the last match open. Launching a new match closes it.">${label}</span>` : '';
+}
+
 function observerViewLabel({ mode, reason }) {
   const why = reason ? `: ${reason}` : '';
   return {

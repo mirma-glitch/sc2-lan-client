@@ -1058,6 +1058,7 @@ class LocalAppDaemon {
           turnScaling: TURN_PROTOCOL,
           nativeObserver: NATIVE_OBSERVER_PROTOCOL,
           viewerStream: VIEWER_STREAM_PROTOCOL,
+          tellsClosed: true, // sends sc2_closed after a match
           leadObserver: LEAD_OBSERVER_PROTOCOL,
           resume: RESUME_PROTOCOL,
           resumeViewer: RESUME_VIEWER_PROTOCOL,

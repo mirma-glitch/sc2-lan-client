@@ -403,6 +403,41 @@ test('lobby: the connection also stays when the turn length was agreed to be the
   assert.deepEqual([next.stopped, host._lingering], [1, null]);
 });
 
+test('lobby: shows who still has the last match open, and never waits for them', (t) => {
+  const { host, start } = playedLobby(t);
+  const sent = [];
+  host.on('state', (state) => sent.push(state));
+  host.map = { name: 'M', fileName: 'M.SC2Map' };
+  host.peers.set('p1', { ws: { send() {} }, name: 'Guest', files: {}, tellsClosed: true });
+  host.peers.set('s1', { ws: { send() {} }, name: 'Spec', files: {} });
+  Object.assign(host.slots[1], { type: 'human', peerId: 'p1', name: 'Guest', ready: true });
+  host.slots[0].ready = true;
+  host.spectators.push({ peerId: 's1', name: 'Spec', role: 'observer' });
+  const shown = () => { const s = host.getState(); return [...s.slots, ...s.spectators].map((x) => x.stillOpen); };
+  start('m1');
+  host._watching.set('s1', 7);
+  assert.deepEqual(shown(), [null, null, null], 'not during a match');
+  host.endMatch('m1', 'Match finished');
+  assert.deepEqual(shown(), ['result', 'result', 'watching']);
+  assert.equal(host.getLaunchReadiness().blocker?.includes('watching') ?? false, false);
+  host._viewClosed('s1', 6);
+  assert.equal(shown()[2], 'watching', 'news about an older view');
+  host._viewClosed('s1', 7);
+  host.sc2Closed('p1', 'm1');
+  assert.deepEqual(shown(), ['result', null, null]);
+  assert.equal(sent.at(-1).slots[1].stillOpen, null, 'everybody hears it');
+
+  // An older app never says that it is done, and a launch that failed has no result.
+  host.peers.get('p1').tellsClosed = false;
+  start('m2');
+  host.endMatch('m2', 'Match finished');
+  assert.deepEqual(shown(), ['result', null, null]);
+  start('m3');
+  host.status = 'launching';
+  host.resetToWaiting('Launch stopped');
+  assert.deepEqual(shown(), [null, null, null]);
+});
+
 test('lobby: late news and timers of an older match do not touch the next one', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { host, start } = playedLobby(t);
