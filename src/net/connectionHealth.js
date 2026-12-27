@@ -48,6 +48,7 @@ function routeTo(peer) {
 class ConnectionHealth {
   constructor({ now = () => performance.now() } = {}) {
     this._now = now;
+    this.onLeave = null; // () => void: one of the two SC2s has just left the match
     this.reset();
   }
 
@@ -89,7 +90,10 @@ class ConnectionHealth {
     for (const frame of frames) {
       const op = opcode(frame);
       if (IDLE_OPS.has(op)) continue; // what SC2 sends while it waits
-      if (op === OP.LEAVE) this._left = true;
+      if (op === OP.LEAVE) {
+        this._left = true;
+        this.onLeave?.();
+      }
       this._movedAt = this._now();
       const turn = turnHeader(frame);
       if (!turn || turn.relayed) continue;
@@ -104,12 +108,15 @@ class ConnectionHealth {
   /** Anything at all came from the other PC. */
   heard() { this._heardAt = this._now(); }
 
+  /** False once a stream could not be followed any more: then a leave frame may be missed. */
+  get readable() { return !this._out.unread && !this._in.unread; }
+
   get armed() { return this._in.turns >= ARM_TURNS && this._out.turns >= ARM_TURNS; }
 
   /** The other SC2 owes a turn that ours has sent already. */
   get _peerIsBehind() {
     const [ours, theirs] = [this._out.newest, this._in.newest];
-    if (this._out.unread || this._in.unread) return false;
+    if (!this.readable) return false;
     const owed = (ours - theirs) & 0xffff;
     return ours !== null && theirs !== null && owed > 0 && owed < 0x8000;
   }

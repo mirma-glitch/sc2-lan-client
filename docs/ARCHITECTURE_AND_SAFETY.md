@@ -58,6 +58,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/turnBarrier.js](../src/net/turnBarrier.js), [resumeLink.js](../src/net/resumeLink.js) | Holds back SC2's turns in a tunnel and compares their hashes; carries the steps over the lobby connection |
 | [src/replay/replayFile.js](../src/replay/replayFile.js) | Reads map, players and length of an `.SC2Replay`; makes the copy SC2 can be stepped through |
 | [src/sc2/guestInputUnlock.js](../src/sc2/guestInputUnlock.js) | Guest unlock, its watchdog and log, startup helper probe |
+| [src/sc2/matchEnd.js](../src/sc2/matchEnd.js) | Notices the end of a player's match, normal or resumed |
 | [src/sc2/waitingWindow.js](../src/sc2/waitingWindow.js) | Opens SC2's own waiting window through its helper; makes sure that the value is put back |
 | [src/sc2/pythonRuntime.js](../src/sc2/pythonRuntime.js) | Installs and verifies portable Python |
 | [src/sc2/helperRunner.js](../src/sc2/helperRunner.js) | Runs one helper subcommand: JSON lines, timeout, abort |
@@ -91,7 +92,7 @@ Turn scaling is built into `observer-gate` and `observer-attach`, so only one he
 3. **Roles.** Player 1 normally becomes the SC2 match host (`CreateGame`), whoever owns the lobby. If the helper cannot run on one player's PC, that PC becomes the match host, because only the Guest needs the unlock. This is a fallback: the helper works with Smart App Control on.
 4. **Agreement.** `launch_prepare` opens the tunnels. The players' PCs measure their connection and agree on the turn length and on whether the match gets a Virtual Observer. SC2 starts only after that.
 5. **Start.** The helpers are armed before `CreateGame` or `JoinGame`. Once the Guest is in the match, the unlock runs, is re-checked after 1, 3, 10 and 30 s, then every 10 s for 3 minutes.
-6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms.
+6. **Match.** Viewers' SC2s start with the players' and play the match history; they are not connected to the players. Players' SC2s get only a small ping every 750 ms, or 250 ms without a tunnel ([why](#after-the-match)).
 7. **End.** The result goes into the match history and the lobby is open again at once, then the replay is saved to `replays/`. SC2 stays on the result screen until the player leaves it, presses Stop, or a new match starts ([details](#after-the-match)).
 
 If either PC cannot confirm a scaled turn length or an observed start, `launch_abort` closes SC2 on both. The next launch in that lobby then uses 62 ms turns or no Virtual Observer.
@@ -104,9 +105,23 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 |---|---|
 | Result, match history (`decided`) | At once. Written before the replay, and completed by it |
 | Lobby | Open again as soon as the match is decided on the lobby host's PC, whoever still looks at the result |
-| Replay (`replay`) | Up to 10 s; after Stop, a new launch or quitting up to 3 s more. A failure is shown and logged; a half-written file never gets the replay's name, and no replay replaces another (`_2`, `_3`, ...) |
+| Replay (`replay`) | Up to 10 s. SC2 can answer without a replay at first and have it 0.1 s later, so it is asked again every 0.1 s, 30 times at most; only a whole file counts (`checkReplay`: archive structure and checksums, more than 0 loops); after Stop, a new launch or quitting up to 3 s more. A failure is shown and logged; a half-written file never gets the replay's name, and no replay replaces another (`_2`, `_3`, ...) |
 | SC2 (`ended`) | Below. Once the player has left or pressed Stop: `RequestQuit`, and ended by force. Never more than 5 s, saving included |
 | Players' connection, Virtual Observer | Stay until both SC2s are closed (the guest's app sends `sc2_closed`), because an SC2 that loses them stops, also on the result screen. A new launch, an abort or closing the lobby ends them at once; without news, 11 minutes |
+
+**How the end is noticed** ([matchEnd.js](../src/sc2/matchEnd.js), one implementation for normal and resumed matches). After a surrender the loser's SC2 leaves the match by itself within about 0.7 s, and the result and the replay go with it. So it must be asked in time, and the API tells nothing unasked.
+
+| Match | How | Asked while playing |
+|---|---|---|
+| Through a tunnel, normal or Rehost | SC2 sends the other player a leave frame (`12`) with the surrender; the winner's SC2 sends one too. The tunnel reads it in passing (`ConnectionHealth.onLeave`) and passes it on unchanged. From then on SC2 is asked every 50 ms for 3 s | `RequestPing` every 750 ms, for an end without a leave frame |
+| Without a tunnel (AI, two players on one PC), or the tunnel's stream could not be read | No frame to see | `RequestPing` every 250 ms |
+| Spectator | Their SC2 answers no API request during a match. Its resident helper reports the end when that SC2 closes ([after the match](#after-the-match)) | Nothing |
+
+- The frame is only a hint. What counts is SC2's own status, so a frame alone ends nothing.
+- One ping at a time, never two at once; the end is handled once; Stop ends the watch. The timing report's extra pings keep their own 750 ms and wait while the end is near.
+- **Why the replay is asked for again so quickly:** asked right after the end, the loser's SC2 mostly had no replay yet (4 of 6 live surrenders, all 4 through a tunnel, two empty answers each) and had it about 0.33 s after the surrender. Noticing the end sooner without asking again would have lost more replays, not fewer.
+- **Measured live, 2026-12-27:** result 72 to 95 ms after the leave frame, the loser's replay saved after 348 to 372 ms. Before, with a question every 750 ms: 2 of 4 losers got "Completed" and no replay. Simulated over the whole cycle: 6 of 39 lost before, 20 of 39 if SC2 also answered once without a replay; now 0 of 39 with and without a tunnel.
+- **Cost of asking more often:** none that could be measured ([numbers](LATENCY_OPTIMIZATION_NOTES.md#asking-sc2-for-the-end-of-the-match)). The slower question stays where a frame tells us, because it needs no more.
 
 **When a player's SC2 crashes.** This ends the match in order; it is no reconnect. The players can Rehost by hand from a saved replay, but a Rehost leaves no replay for a second try ([planned](ROADMAP.md#milestone-c-unified-match-history-system)). Checked live on one PC, 2026-12-27, by ending SC2:
 

@@ -388,6 +388,9 @@ test('SC2 is asked for its frame time only for the report, and a failing ping en
   runner.timing = { watching: true, frameGap: (ms) => gaps.push(ms) };
   await runner._timeFrames();
   await runner._timeFrames();
+  assert.deepEqual([pings, gaps.length], [3, 3], 'not more often than every 750 ms, however often the end is asked for');
+  runner._framesAt = -Infinity;
+  await runner._timeFrames();
   assert.deepEqual([pings, gaps.length], [5, 4]);
 });
 

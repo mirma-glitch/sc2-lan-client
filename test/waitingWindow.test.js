@@ -9,6 +9,8 @@ const { EventEmitter } = require('events');
 const { WaitingWindow } = require('../src/sc2/waitingWindow');
 const { StallNotice } = require('../src/net/connectionHealth');
 const { SC2MatchRunner } = require('../src/sc2/launcher');
+const { checkReplay } = require('../src/replay/replayFile');
+const { makeReplay } = require('./helper/replayFixture');
 const { Status } = require('../src/proto/sc2proto');
 
 const later = () => new Promise((resolve) => { setImmediate(resolve); });
@@ -192,4 +194,48 @@ test('the end of the match asks SC2 nothing before the value is back', async (t)
   restore();
   await ticks();
   assert.deepEqual(log.slice(0, 3), ['settle', 'restored', 'observation']);
+});
+
+// --- Replays right after the end ---
+
+function saver(t, answers) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const { runner } = running(t);
+  let asked = 0;
+  const run = runner._saveReplay({ saveReplay: async () => { asked += 1; return answers.length > 1 ? answers.shift() : answers[0]; } }, 'Map').then((file) => ({ file }), (err) => ({ error: err.message }));
+  return { result: async () => { for (let i = 0; i < 80; i++) { t.mock.timers.tick(250); await ticks(2); } return run; }, asked: () => asked };
+}
+const answer = (data) => ({ saveReplay: { data } });
+
+test('an empty or cut-off replay is asked for again until it is whole', async (t) => {
+  const whole = makeReplay();
+  const { result, asked } = saver(t, [answer(Buffer.alloc(0)), {}, answer(whole.subarray(0, whole.length - 200)), answer(whole)]);
+  const { file } = await result();
+  assert.ok(fs.readFileSync(file).equals(whole));
+  assert.equal(asked(), 4);
+});
+
+test('a replay that never comes ends in a reason after a few seconds, with no file', async (t) => {
+  const { result, asked } = saver(t, [answer(Buffer.alloc(0))]);
+  assert.deepEqual(await result(), { error: 'StarCraft II returned no replay' });
+  assert.equal(asked(), 30);
+});
+
+test('when SC2 says that there is no replay, it is asked once', async (t) => {
+  const { result, asked } = saver(t, [{ errors: ['Game not initialized.'] }]);
+  assert.deepEqual([await result(), asked()], [{ error: 'Game not initialized.' }, 1]);
+});
+
+test('checkReplay: whole, cut off, damaged, empty, and formats it does not know', () => {
+  const whole = makeReplay();
+  assert.equal(checkReplay(whole), null);
+  assert.match(checkReplay(whole.subarray(0, 1100)), /incomplete/);
+  assert.match(checkReplay(Buffer.from('replay')), /not a StarCraft II replay/);
+  const damaged = Buffer.from(whole);
+  damaged[damaged.length - 5] ^= 0xff;
+  assert.ok(checkReplay(damaged));
+  assert.match(checkReplay(makeReplay({ loops: 0 })), /empty/);
+  const other = Buffer.from(whole);
+  other.writeUInt16LE(9, other.readUInt32LE(8) + 12);
+  assert.equal(checkReplay(other), null);
 });
