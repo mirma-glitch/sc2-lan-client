@@ -4,15 +4,20 @@ Only work that is **not built yet**, unless a line says otherwise. What exists t
 
 | | Milestone | Goal | Status |
 |---|---|---|---|
-| | [Checks on real PCs](#checks-on-real-pcs) | Confirm on two and three PCs what was tested on one | Open |
-| **A** | [Dedicated timing simulator](#milestone-a-dedicated-timing-simulator) | Test timing without starting StarCraft II | Planned; loose models and recordings exist |
-| **B** | [Active adaptive timing controller](#milestone-b-active-adaptive-timing-controller) | Exact speed, even motion, low and fair input delay | Planned; today a report only |
-| **C** | [Unified Match History System](#milestone-c-unified-match-history-system) | Repeated recovery, faster spectator joining, automatic reconnect | Planned; builds on existing parts |
-| **D** | [Competitive integrity](#milestone-d-competitive-integrity) | Fair-play protection | Planned |
-| **E** | [True Native FPVOD](#milestone-e-true-native-fpvod) | Watch a match exactly as one player saw it | Planned, nothing built |
+| | [Checks on real PCs](#checks-on-real-pcs) | Confirm on two and three PCs what was tested on one | Open; at any time, needs a second player |
+| **A** | [Architecture review](#milestone-a-architecture-review-and-feature-parity-audit) | Know what is shared, what is double and what is missing where | **Next** |
+| **B** | [Step-by-step consolidation](#milestone-b-step-by-step-consolidation) | One implementation for shared behaviour | Planned; partly done |
+| **C** | [Timing and networking simulator](#milestone-c-timing-and-networking-simulator) | Test timing and connections without starting StarCraft II | Planned; loose models and recordings exist |
+| **D** | [Fixed timing](#milestone-d-fixed-timing-for-full-speed-and-even-motion) | 100% speed and even motion with fixed values | Planned; experiments exist |
+| **E** | [Dynamic adaptation](#milestone-e-adapting-to-frame-rate-and-network) | Follow frame rate and ping during a match | Planned; today a report only |
+| **F** | [Unified match lifecycle and history](#milestone-f-unified-match-lifecycle-and-history) | Repeated recovery, faster spectator joining, automatic reconnect | Planned; builds on existing parts |
+| **G** | [Competitive integrity](#milestone-g-competitive-integrity) | Fair-play protection | Planned |
+| **H** | [True Native FPVOD](#milestone-h-true-native-fpvod) | Watch a match exactly as one player saw it | Planned, nothing built |
 | | [Other planned work](#other-planned-work) | Interface, login, series, connection | Planned |
 
-A comes before B, because B needs a way to test timing rules. C, D and E do not depend on them.
+**Why this order:** A finds what B has to merge. B gives the simulator (C) one piece of code to run instead of several. C tests timing rules before a player meets them, first with fixed values (D), then with changing ones (E). F needs one recorder and one lifecycle, which A and B prepare. G and H do not depend on the others, and neither do small fixes.
+
+What A to F lead to is drawn in [Where the architecture is going](ARCHITECTURE_AND_SAFETY.md#5-where-the-architecture-is-going).
 
 ## Checks on real PCs
 One pair of players has played over the internet with the current networking (about 90 and 150 ms ping; connection type and turn length not recorded). Everything else since turn scaling was tested on one PC only.
@@ -23,47 +28,96 @@ One pair of players has played over the internet with the current networking (ab
 - **A crash during a match** (checked live on one PC by ending SC2: Host, Guest and both, normal and resumed, with a live spectator; [rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)): on two PCs still to do, also a PC that loses power, an app that is closed, and a network that breaks between the players, where each side may record a Victory.
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
 - **A connection that breaks** ([notice](ARCHITECTURE_AND_SAFETY.md#when-a-match-stands-still)): pull the cable or turn off the Wi-Fi on one PC, for 5, 15 and 60 s. Does the right side read that its own network is gone, does play go on, and when does the lobby connection give up?
-- **Moving the lobby to Player 1:** between real PCs, with Windows Firewall on Player 1's, and over the internet.
+- **Moving the lobby to Player 1:** between real PCs, with Windows Firewall on Player 1's, and over the internet. The move in a Global lobby has only met a simulated relay so far.
+- **The end of a match:** surrender and base destroyed on two PCs, result and replay on both; a surrender against the AI has only been simulated.
 - **Even motion at 150 ms turns:** built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: motion, speed and input delay by hand at 170-275 ms RTT.
 - **Timing reports** from one normal and one resumed match, then one with a spectator (step 1 of the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active)).
 - **A 20-minute match with spectators:** the last open point of the [Virtual Observer plan](VIRTUAL_OBSERVER_PLAN.md), whose phases 1 to 4 are built.
 
-## Milestone A: Dedicated timing simulator
+## Milestone A: Architecture review and feature parity audit
+
+A review with written results. **It changes no production code.**
+
+| Result | Contents |
+|---|---|
+| **Feature parity matrix** | Every feature and safeguard against normal match, Rehost, match against the AI and two players on one PC; and against Host, Guest, Observer, Lead Observer and Referee. Each cell: same code, own code with a reason, missing, or does not apply. With the test that covers it |
+| **List of duplicated logic** | Where, whether the copies can differ in result, and the risk of merging them |
+| **Stable interfaces for the simulator** | Which production modules it runs unchanged, and what they get from outside: time, SC2's behaviour, the network |
+| **Order for Milestone B** | Small steps, each useful and reversible by itself |
+
+**Known starting points** (not a complete list):
+- Two recorders: `VirtualObserver` for normal matches, `ResumeRecorder` for resumed ones.
+- Two ways to lead a launch: `TurnCoordinator` and `ResumeCoordinator`. How much they share is open.
+- The number of game loops per second stands in `turnSettings.js` and in `replayFile.js`; the Python helper has its own copy of the turn values, compared by a test.
+- Different on purpose today: turn lengths of normal and resumed matches, no replay after a Rehost, and spectators whose SC2 answers no API request.
+- Two players on one PC have no tunnel in a normal match, but one in a Rehost. So the notice for a match that stands still works only in the Rehost.
+
+## Milestone B: Step-by-step consolidation
+
+- **No rewrite.** One piece at a time, and working code is replaced only when the new path does the same.
+- Every step keeps the behaviour, or says what changes and why, and has regression tests that run for each mode it concerns.
+- Shared numbers and formulas get one home.
+- A difference that has to stay is documented where it is.
+- Already shared: end-of-match detection, the notice for a match that stands still, result screen, timing controller, countdown lock and spectator pacing.
+
+## Milestone C: Timing and networking simulator
 
 A permanent test framework in the repository that runs on virtual time: the same input always gives the same result, and minutes of play take seconds.
 
+**What it compares**
+
+| Question | Variants |
+|---|---|
+| How SC2's turns travel | TCP against the tunnel's reliable UDP |
+| Who records a match | Virtual Observer, passive recording, no recording |
+| Timing rules | Fixed against adaptive |
+| Conditions | Changing frame rates, independent for each player; ping, jitter, single and burst packet loss, short stalls of a PC |
+| Kind of match | Normal and Rehost, with and without spectators |
+
+**How**
+- **Run the real code** wherever practical: the production `TimingController` with its rules, the tunnel's reliable UDP, the recorders. Not copies of them. Milestone A defines where they connect.
 - **Reuse what exists:** the simulated players and spectators in the tests, the mathematical models of SC2's clock, saved measurements and earlier experiments.
-- **Run the real code:** the production `TimingController` with its rules, not a copy of it.
-- **Changing conditions:** frame rates that vary continuously and independently for each player, together with ping, jitter, packet loss and short stalls.
 - **Search and guard:** find good parameters automatically, and turn known results into regression tests.
-- **Check against reality:** compare its predictions with SC2 recordings that were not used to build or tune it. Without that, it only shows what the model believes.
 - **Later:** CPU load and performance in the late game.
+
+**When its answers count**
+1. **Calibrated** against recordings of the real SC2.
+2. **Validated** against other recordings, which were used neither to build nor to tune it. How close it has to come is written down before looking.
+3. Until both are done, its results are predictions and are labelled so. A rule that passes still needs a test in SC2.
 
 **Uncertain:** SC2 is not open source, so its clock and catch-up are modelled from measurements. The present models are good for comparing rules, but poor at predicting how many stops a real match has.
 
-## Milestone B: Active adaptive timing controller
+## Milestone D: Fixed timing for full speed and even motion
 
-One timing architecture for normal matches, Rehost and spectators. The [shared controller](ARCHITECTURE_AND_SAFETY.md#match-timing) exists; for players it only reports. The way to switching it on, with approvals and stop rules, is in the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active).
+Turn values and delivery rules that are fixed before the match, the same in normal matches and Rehost where possible.
+
+- **Exactly 100% simulation speed** as the engineering goal. Today 62 ms turns run at about 102%.
+- **No avoidable microfreezes.** Hitches of the PC itself remain.
+- **The lowest input delay that can be kept up,** and the same for both players.
+- **No FPS caps** as a solution for players.
+- Players and spectators calculate with the same numbers; only the delivery rules differ.
+
+**Uncertain:** no solution is known yet for some steady frame rates, about 77 to 92 FPS with the turn values tested. The best experimental values are not in the app, and some need memory writes that a normal match does not use today; those need approval. [What the experiments showed](LATENCY_OPTIMIZATION_NOTES.md#4-experimental-timing-research-not-in-the-app).
+
+## Milestone E: Adapting to frame rate and network
+
+Only after D, because it needs a good fixed state to start from and to fall back to. The [shared controller](ARCHITECTURE_AND_SAFETY.md#match-timing) exists; for players it only reports. The steps to switching it on, with approvals and stop rules, are in the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active).
 
 - **Follow frame time and network continuously,** without fixed FPS or ping steps.
 - **Calibrate during the 3-2-1,** so that play starts in step.
-- **Exactly 100% simulation speed** as the engineering goal.
-- **No avoidable microfreezes.** Hitches of the PC itself remain.
-- **The lowest input delay that can be kept up,** and the same for both players.
 - **Change the timing during a match** only when both PCs switch on the same turn, with a safe way back.
-- **No FPS caps** as a solution for players.
 
-**Uncertain:** no solution is known yet for some steady frame rates, about 77 to 92 FPS with the turn values tested. The best experimental values are not in the app. An agreement to change timing has not been made over a network yet. [What the experiments showed](LATENCY_OPTIMIZATION_NOTES.md#4-experimental-timing-research-not-in-the-app).
+**Uncertain:** an agreement to change timing has not been made over a network yet.
 
-## Milestone C: Unified Match History System
+## Milestone F: Unified match lifecycle and history
 
-One way of recording and rebuilding a match for three features:
+One course for every match, and one way of recording and rebuilding it, for three features:
 
 1. **Repeatable recovery:** resume again after every crash, also after a crash in a resumed match.
 2. **Faster joining for spectators,** and watching with a delay.
 3. **Automatic reconnect** after a network interruption or a crash.
 
-**Today:** a crash ends the match cleanly, and one can resume by hand from a saved replay. A resumed match leaves no replay, spectators start at the first turn and never catch up, and nothing reconnects.
+**Today:** a short interruption heals by itself as long as the connection between the apps and both games survive; a crash ends the match cleanly, and one can resume by hand from a saved replay. A resumed match leaves no replay, spectators start at the first turn and never catch up, and nothing reconnects.
 
 ### Existing parts to build on
 
@@ -76,6 +130,11 @@ One way of recording and rebuilding a match for three features:
 | `ResumeViewer` | The same for a spectator |
 
 ### Planned
+
+**Lifecycle**
+- The same phases for normal matches and Rehost: preparing, loading, countdown, play, pause, interruption, result, replay, rematch or lobby, clean-up.
+- Roles and permissions in one place.
+- Lifecycle and history stay separate modules. If recording fails, the match goes on.
 
 **Recording**
 - Saved on both players' PCs during the match, also without spectators.
@@ -100,7 +159,7 @@ One way of recording and rebuilding a match for three features:
 
 **Everywhere**
 - Fully local. No hosted service is needed.
-- To be examined: use the same records in the [timing simulator](#milestone-a-dedicated-timing-simulator).
+- To be examined: use the same records in the [simulator](#milestone-c-timing-and-networking-simulator).
 
 ### One recorder for every match
 
@@ -133,19 +192,19 @@ So a direct game connection could survive the loss of the lobby in principle, an
 | How fast can a match be rebuilt? | Playback at higher speed works for replays before a takeover. Late-game speed was not measured |
 | How long can the surviving SC2 wait? | It drops the lost player after its own timeout, 14 to 32 seconds in the tests. Holding it longer without freezing or ending the match is not solved |
 
-## Milestone D: Competitive integrity
+## Milestone G: Competitive integrity
 
 Today there is no comprehensive anti-cheat ([what was tested](ARCHITECTURE_AND_SAFETY.md#fair-play)).
 
 - **Defensive improvements:** warn both players when a command that has no place in a match shows up in the match traffic.
 - **Match integrity:** a signed release manifest, checked at startup; lobby members compare app versions by hash; both PCs' game states compared during a match.
-- **Protect information spectators have:** a delay for them (Milestone C), and control over who may watch.
+- **Protect information spectators have:** a delay for them (Milestone F), and control over who may watch.
 - **Detect and report unauthorized changes where feasible:** an opt-in tournament check of the app's own SC2 process, and an automated check of the app for input hooks, new dependencies and unexpected network calls.
 - **Replay analysis** that flags possible signs of maphack or automation, as advice for a human reviewer.
 
 **Uncertain:** the app is open source and runs on the player's own PC. It can make cheating harder and easier to notice; it cannot rule it out.
 
-## Milestone E: True Native FPVOD
+## Milestone H: True Native FPVOD
 
 **Planned only; nothing is built or tested.** Watch a match as one player really saw it: their view, cursor, clicks and keys.
 
@@ -165,7 +224,7 @@ Today there is no comprehensive anti-cheat ([what was tested](ARCHITECTURE_AND_S
 - The others agree on a new host among themselves, without the lost PC, and keep the Referee, map, seats and chat.
 - Only one new lobby may come out of it, also if the lost PC comes back or the group is split.
 - In a Global lobby the new host has to agree first.
-- A match that was running is a matter for automatic reconnect (Milestone C), which decides who still has the game.
+- A match that was running is a matter for automatic reconnect (Milestone F), which decides who still has the game.
 
 ### Major UI overhaul (before the public release)
 The current UI is experimental and temporary.

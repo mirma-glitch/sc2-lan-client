@@ -124,7 +124,7 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 - **Measured live, 2026-12-27:** result 72 to 95 ms after the leave frame, the loser's replay saved after 348 to 372 ms. Before, with a question every 750 ms: 2 of 4 losers got "Completed" and no replay. Simulated over the whole cycle: 6 of 39 lost before, 20 of 39 if SC2 also answered once without a replay; now 0 of 39 with and without a tunnel.
 - **Cost of asking more often:** none that could be measured ([numbers](LATENCY_OPTIMIZATION_NOTES.md#asking-sc2-for-the-end-of-the-match)). The slower question stays where a frame tells us, because it needs no more.
 
-**When a player's SC2 crashes.** This ends the match in order; it is no reconnect. The players can Rehost by hand from a saved replay, but a Rehost leaves no replay for a second try ([planned](ROADMAP.md#milestone-c-unified-match-history-system)). Checked live on one PC, 2026-12-27, by ending SC2:
+**When a player's SC2 crashes.** This ends the match in order; it is no reconnect. The players can Rehost by hand from a saved replay, but a Rehost leaves no replay for a second try ([planned](ROADMAP.md#milestone-f-unified-match-lifecycle-and-history)). Checked live on one PC, 2026-12-27, by ending SC2:
 
 | Who | What happens |
 |---|---|
@@ -413,7 +413,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - Players join with `raw: false`: no bot-style observation data. Fog of war is on in every match; only a resumed match's spectator turns it off, in their own SC2.
 - **Typed cheat codes** (four tested on build 98745, 2026-12-27, for resources, vision and damage): they work against the AI. Between two people, also after a Rehost, SC2 treats them as chat: resources did not change on either PC, and fog of war stayed on.
 - **Text in the game:** the [notice for a match that stands still](#when-a-match-stands-still) uses SC2's `RequestDebug`, which can also create units or end a match. This app can encode only one part of it: up to 6 short lines of plain text at a place on the screen. No text in the game world, no shapes, no other debug command; a test keeps it so. The text says nothing about the game itself, only the player's own SC2 shows it, and nothing of it enters the match: in a recorded match both PCs had the same hash in all 227 turns, through two notices, and no command was sent. SC2 showed no cheat message.
-- **There is no comprehensive anti-cheat.** SC2 does not stop every unfair command in a match between two people by itself. This app sends none, but it cannot tell whether the other PC runs a modified app or game. A warning is [planned](ROADMAP.md#milestone-d-competitive-integrity).
+- **There is no comprehensive anti-cheat.** SC2 does not stop every unfair command in a match between two people by itself. This app sends none, but it cannot tell whether the other PC runs a modified app or game. A warning is [planned](ROADMAP.md#milestone-g-competitive-integrity).
 - SC2 takes one API connection at a time. While the app has it, others are refused, web pages included. SC2 does not check the `Origin`, so in the second or so before the app connects, something else on the PC could take the connection; the match would then not start.
 
 ### Network exposure
@@ -427,7 +427,65 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - The app never signs in to Battle.net or reads its credentials. SC2 itself was seen opening outside connections on ports 80 and 443 during tests; these were not investigated.
 - Contacted services are listed in the [README](../README.md#security-and-privacy).
 
-## 5. Related documents
+## 5. Where the architecture is going
+
+**A goal, not a description of today.** Sections 1 to 4 say what exists. The way there is in the [roadmap](ROADMAP.md), milestones A to F, in small steps and without rewriting what works.
+
+Two systems work together under one match controller, the same for normal matches and Rehost, players and spectators:
+
+```mermaid
+flowchart TB
+  C["Match controller"]
+  C --> L["Match lifecycle"]
+  C --> H["Match history"]
+  C --> T["Timing controller"]
+  L -. "phases and events" .-> H
+  L -. "phases" .-> T
+  T -. "timing values used" .-> H
+```
+
+Lifecycle and history belong together but stay separate modules. **A failed recording, or a spectator, never blocks the players.** This rule holds between all of them: what serves spectators or the record only listens.
+
+### Match lifecycle and history
+
+| Part | Today | Goal |
+|---|---|---|
+| Start, loading, countdown | Normal: `launcher`, `TurnCoordinator`. Rehost: `ResumeCoordinator`, `ResumePlayer`. Spectators end the 3-2-1 in the players' turn (`countdownLock`) | One course with a step that differs: a new match or a rebuilt one |
+| State, roles, permissions | `LobbyHost` and `server.js`; one rule for who is in charge (`_isAdmin`, `mayLaunch`) | One place that everything asks |
+| Recorded turns | Only with spectators, in memory, on the lobby host's PC: `VirtualObserver` (normal) or `ResumeRecorder` (Rehost), into the same `MatchHistory` | One recorder on both players' PCs, saved, also without spectators. It keeps confirmed turns and the timing values in use |
+| Pause, interruption, disconnect | **Shared by normal and Rehost:** `ConnectionHealth`, `WaitingWindow` | The same, as a phase of the match that reconnect can use |
+| Victory, Defeat, results | **Shared:** `MatchEndWatch`, `resultScreen`. Spectators' results come by another way, since their SC2 answers no request | Same, reported to one place |
+| Replay | Normal: SC2's own. Rehost: none, SC2 cannot save one | The original replay plus the recorded continuation |
+| Rematch, return to the lobby, clean-up | **Shared,** in `server.js` and `LobbyHost` | A part of the lifecycle |
+| Recovery | Once, by hand, from an SC2 replay | Repeatedly, from the history |
+| Reconnect | None; short interruptions heal by themselves | Automatic, after the players' own rules |
+| Late spectators | From the first turn at normal speed; they never catch up | Catch up at higher speed |
+
+### Timing controller
+
+| Part | Today | Goal |
+|---|---|---|
+| Turn length, what a turn is worth, buffer | **Shared table** (`turnSettings`), with different values for normal and Rehost. The Python helper has a copy, compared by a test | One source, and the same values where possible |
+| Speed, input delay, even motion | Normal up to about 2% fast, Rehost made for 100%; 150 ms turns smoothed | Exactly 100% as the aim, first with fixed values |
+| Calculation for players and spectators | One `TimingController` class. It decides for spectators; for players it only reports | The same calculation for both |
+| Delivery | Players: every turn at once. Spectators: `viewerPacer` may hold a turn | Still separate rules, each with a reason |
+| Frame rate and ping during a match | Measured only for the report | Followed by the controller, agreed by both PCs |
+
+## 6. Development principles
+
+1. **Think of every mode.** Each feature and bug fix is checked against normal match, Rehost, Host, Guest and spectators, and against matches without a tunnel (the AI, two players on one PC). Either it works there, or it is written down why not.
+2. **Same behaviour, same code.** No second copy for another mode.
+3. **A difference needs a reason,** and the reason stands in the code or in this document. Example: [how the end of a match is noticed](#after-the-match).
+4. **Common regression tests.** One test runs for every mode it concerns, instead of a copy per mode.
+5. **One home for settings and formulas.** Turn values belong in `turnSettings.js`. Where a copy cannot be avoided, a test compares the two.
+6. **LAN first.** Everything needed for a match on one network works without a hosted service. Hosted parts are optional and as few as possible.
+7. **Merge step by step.** Working systems are not rewritten; each step is small, tested and can be undone.
+8. **Players come first.** Recording, reports and spectators never hold up a player's turn.
+
+The coming [architecture review](ROADMAP.md#milestone-a-architecture-review-and-feature-parity-audit) checks the code against these. It has to deliver a feature parity matrix, a list of duplicated logic and stable interfaces for the simulator.
+
+## 7. Related documents
+- [Passive recording study](PASSIVE_RECORDING_STUDY.md): one recorder for every match; not built.
 - [Guest native input](GUEST_NATIVE_INPUT_SPEC.md): root cause, addresses, helper contract.
 - [Observer and referee guide](OBSERVER_AND_REFEREE_GUIDE.md): live view, engine findings.
 - [Latency notes](LATENCY_OPTIMIZATION_NOTES.md): turn scaling, tunnel design, measurements.

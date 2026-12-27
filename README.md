@@ -1,6 +1,6 @@
 # SC2 LAN Client
 
-**Play StarCraft II 1v1 with a friend, on your own network or over the internet, without logging in to Battle.net.** Create a lobby, let your friend join, click Ready and play. Friends can watch live in their own StarCraft II, and an interrupted match can go on from its replay.
+**Play StarCraft II 1v1 with a friend, on your own network or over the internet, without logging in to Battle.net.** Create a lobby, let your friend join, click Ready and play. Friends can watch live in their own StarCraft II, and a match that broke off can go on from its saved replay.
 
 `Windows x64` · `StarCraft II build 98745` · `Node.js 22.2+` · `zero npm dependencies` · `MIT license`
 
@@ -8,7 +8,7 @@
 
 - **LAN first.** Your lobby, map and match stay on your network. The internet is an option, not a requirement ([what it needs once](#playing-without-internet)).
 - **The real game.** Two normal copies of StarCraft II, started through Blizzard's own `s2clientprotocol` API, with your graphics settings and hotkeys.
-- **Spectators cannot slow the players down.** They watch in their own StarCraft II and can join late, crash or leave: the players never wait for them.
+- **Nobody waits for a spectator.** They watch in their own StarCraft II and can join late, crash or leave while the match goes on.
 - **Matches can be resumed.** Pick a replay and a moment, and both players take over from there (called a *Rehost*).
 - **Built for distance.** The app looks for the best path between two PCs and fits the game's turn length to your ping.
 
@@ -34,7 +34,8 @@
 | Automatic host swap | 🧪 | If the helper for that cannot run on one PC, that PC creates the match instead, which does not need it |
 | Your own graphics, sound, gameplay settings and hotkeys | ✅ | Copied from Battle.net at the first launch, then kept separately. Battle.net's files are only read |
 | Hotkey profiles and display mode | ✅ | Choose a `.SC2Hotkeys` profile, and fullscreen, windowed fullscreen or windowed |
-| Victory and Defeat screens stay open | 🧪 | Up to 10 minutes. Everyone leaves on their own; nobody waits for anybody ([details](#after-the-match)). First contributed by [Nish07](https://github.com/Nish07) |
+| Victory and Defeat screens stay open | 🧪 | Up to 10 minutes. Everyone leaves on their own; nobody waits for anybody ([details](#after-the-match)). Originally contributed by [Nish07](https://github.com/Nish07) in [PR #1](https://github.com/mirma-glitch/sc2-lan-client/pull/1) |
+| StarCraft II's own *Waiting for players* window | 🧪 | When the other player goes silent. A short interruption can heal by itself ([details](#if-the-match-stands-still)) |
 | Automatic replay saving | ✅ | In the app's `replays` folder, with a match history in the app. No replay overwrites another. Not for resumed matches |
 | Rematches | 🧪 | In the same lobby, with other races, maps or roles, or as a Rehost, even while the last result is still open |
 | A crash ends the match cleanly | 🧪 | The other player gets StarCraft II's own Victory after its timeout, and the lobby is ready for the next match. [This is not a reconnect](#if-starcraft-ii-crashes) |
@@ -51,7 +52,7 @@
 | Ready is cleared after a match between two people | 🧪 | So no rematch starts while somebody is not looking. A launch that failed keeps it |
 | `STILL ON RESULT` and `STILL WATCHING` | 🧪 | Labels for people who still have the last match open. They only inform |
 | Map check by content | ✅ | LAN lobbies send the map to whoever needs it; Global lobbies only compare ([rules](#maps-and-observer-mods)) |
-| Spectator roles | ✅ | Observer, Caster, Referee; up to 6 spectators. The host or a Referee can move people between playing and watching from match to match |
+| Spectator roles | ✅ | Observer, Caster, Referee; up to 6 spectators ([who may do what](#who-is-in-charge)) |
 | Organizing without playing | 🧪 | Put two others in Player 1 and 2: when Player 1 clicks Ready, the lobby moves to that PC, so that the players are connected directly. You stay in charge as Referee. In a Global lobby Player 1 is asked first. Not yet played between real PCs |
 | Clean exit | ✅ | Closing the app leaves or unlists a waiting lobby. You cannot join your own lobby by mistake |
 | Discord login for the hosted relay | 📌 | Against abuse. LAN and direct play will not need a login |
@@ -82,7 +83,7 @@
 | TURN fallback | 🧪 | If no direct path works in a relay lobby |
 | Reliable choice of ports | 🧪 | Ports that are taken, or that Node.js refuses to connect to, are skipped, so a launch no longer fails on them |
 | Timing report | 🧪 | For testers, off by default. Only reports ([details](#one-timing-controller)) |
-| Automatic reconnect after a crash | 📌 | Today you can [resume from the replay](#resume-a-match-from-a-replay) by hand, if one was saved |
+| Automatic reconnect | 📌 | After a crash you can [resume from the replay](#resume-a-match-from-a-replay) by hand, if a replay was saved |
 
 ## Quick start
 
@@ -126,9 +127,25 @@ A match with both PCs fully offline has no recorded test yet.
    - **Global Internet:** listed for everyone. This **publishes your public IP address**.
 3. Choose a map and, if you like, a password and an observer mod. Click **Create LAN Lobby** or **Create Global Lobby**.
 4. Wait for your friend, choose races, and both click **Ready**. After a match, both click it again for a rematch.
-5. Click **Launch Match**. If the button is grey, the text beside it says what is missing.
+5. Click **Launch Match**. If the button is grey, the text beside it says what is missing. If there is a Referee, only the Referee has this button.
 
 Lobbies can have up to 8 slots, but a match starts with two human players at most. Move others to the spectators. Start positions cannot be chosen in the app.
+
+### Who is in charge
+
+| | Launch | Map, replay, observer mod, slots | Move and remove people |
+|---|---|---|---|
+| **Host**, no Referee in the lobby | ✅ | ✅ | ✅ |
+| **Host**, with a Referee | - | ✅ | ✅ |
+| **Referee** | ✅ | ✅ | ✅ |
+| **Player 1 after the lobby moved to them** | Only if no Referee is left | Only if no Referee is left | Only if no Referee is left |
+| Other players, Observers, Casters | - | - | - |
+
+**To organize a match without playing,** put two others in Player 1 and Player 2. When Player 1 clicks **Ready**, the lobby moves to Player 1's PC, because the match runs there, and you become its Referee.
+
+- Everyone has to reach Player 1's PC. If somebody cannot, nothing changes, and the lobby chat says who.
+- In a **Global** lobby, Player 1 is asked first, because their public IP address then appears in the lobby list. Without their yes the lobby does not move.
+- In a LAN lobby the Referee's map is sent to the others. In a Global one everybody needs the file.
 
 ## Join a match
 
@@ -143,7 +160,7 @@ Lobbies can have up to 8 slots, but a match starts with two human players at mos
 
 ## Watch a match
 
-1. In the lobby list click **Obs**, or let the host move you to the spectators. Whoever hosts the lobby is one of the two players. To watch your own lobby, put two others in Player 1 and 2: it moves to Player 1's PC once they click Ready.
+1. In the lobby list click **Obs**, or let the host move you to the spectators. To watch a lobby of your own, [let two others play](#who-is-in-charge).
 2. Your row shows whether you can watch: `WAITING`, `LIVE`, `UNAVAILABLE` with the reason, or `ENDED`.
 3. When the match starts, your own StarCraft II opens. Close it whenever you like.
 
@@ -166,7 +183,7 @@ For a match that was interrupted, or a position you want to play out.
 |---|---|
 | Replay | 1v1, recorded with build 98745 |
 | Moment | At least 20 seconds after the start and 5 seconds before the end |
-| Players | Two people, one of them the host, with a working helper on both PCs |
+| Players | Two people, with a working helper on both PCs |
 | Files | In a LAN lobby the replay is sent to the others. In a Global lobby everyone needs the same file |
 | If the PCs do not match | Both games close and it tries again, three times at most. It never goes on out of step |
 | Afterwards | SC2 cannot save a replay of a resumed match, so if it breaks off too, only the original replay is left |
@@ -175,7 +192,7 @@ Spectators can watch a resumed match too.
 
 ## If the match stands still
 
-After about 4 seconds without a sign of the other player, StarCraft II shows its own **Waiting for players** window. The match goes on by itself if the connection returns.
+After about 4 seconds without a sign of the other player, StarCraft II shows its own **Waiting for players** window. If the connection returns in time, the match goes on by itself with nothing lost; a cut of 14 seconds healed that way in a test. If a game or an app was closed, or the lobby connection itself broke in a LAN lobby, the match ends.
 
 - **The name in it is the player this PC is waiting for, not who is to blame.** In a cut connection both players see each other's name. After a Rehost it is the name from the replay.
 - If your own PC has lost its network, a line above the window says so.
@@ -187,7 +204,7 @@ After about 4 seconds without a sign of the other player, StarCraft II shows its
 - **The result stays open** until you leave it, press **Stop**, or the next match starts; 10 minutes at most. **Return to Game** lets you look around: the match is already decided, and its replay is saved without waiting for you.
 - **The lobby opens again as soon as the match is decided** on the host's PC. Players and spectators leave whenever they like.
 - **For a rematch** both click **Ready** again. The next match closes any StarCraft II that is still open, also a spectator's. The labels `STILL ON RESULT` and `STILL WATCHING` show whom that would hit.
-- **Replays:** the players' are saved when the match is decided. A spectator's is saved when they leave StarCraft II themselves. It is not saved after a Rehost, if Stop or a new match closed their game, if automatic saving is off, or if StarCraft II has to use Battle.net's settings folder.
+- **Replays:** the players' are saved when the match is decided, also after a surrender. A spectator's is saved when they leave StarCraft II themselves. It is not saved after a Rehost, if Stop or a new match closed their game, if automatic saving is off, or if StarCraft II has to use Battle.net's settings folder.
 
 ### If StarCraft II crashes
 
@@ -198,7 +215,7 @@ After about 4 seconds without a sign of the other player, StarCraft II shows its
 | **Spectators** | Get the same Victory. If there is no official result, for example because both players crashed, they read `Match interrupted` and the view closes |
 | **The lobby** | Opens again, and both click **Ready** for the next match |
 
-**This handles a crash; it does not undo it.** The app does not reconnect anyone, and nobody can get back into the match. If the other player has a replay, you can [resume from it](#resume-a-match-from-a-replay) by hand. But the resumed match has no replay of its own, so a second crash loses what was played since. Automatic reconnect and repeated recovery are [planned](docs/ROADMAP.md#milestone-c-unified-match-history-system).
+**This handles a crash; it does not undo it.** The app does not reconnect anyone, and nobody can get back into the match. If the other player has a replay, you can [resume from it](#resume-a-match-from-a-replay) by hand. But the resumed match has no replay of its own, so a second crash loses what was played since. Automatic reconnect and repeated recovery are [planned](docs/ROADMAP.md#milestone-f-unified-match-lifecycle-and-history).
 
 ## Maps and observer mods
 
@@ -251,23 +268,25 @@ An unsteady connection moves up one step. Resumed matches have their own lengths
 
 ### Measured results
 
-Everything here was measured with the real StarCraft II **on one PC**. The ping was simulated by delaying the packets between the players; it is not a test over the internet. Runs were short (about 20 seconds) unless noted, and your PC and connection will differ.
+Everything here was measured with the real StarCraft II **on one PC**. The ping was simulated by delaying the packets between the players; it is not a test over the internet. Runs were short (about 20 seconds) unless noted, and your PC and connection will differ. No comparison with Battle.net was made.
 
-**A. Players, as the app works today** (250 ms ping)
+**A. Players at 250 ms ping**
 
-| | StarCraft II's 62 ms turns | 150 ms turns, before smoothing | 150 ms turns, today |
+| | StarCraft II's own 62 ms turns | Earlier version: 150 ms turns, no smoothing | **Today:** 150 ms turns, smoothed |
 |---|---|---|---|
 | Game speed | 46.8% | 101% | 100.9% |
 | Motion standing still | - | 12% of the time | 0.5% |
 | Typical time from command to action | - | 196 ms | 239 ms |
 
-The smoother motion costs some input delay. Before smoothing was added, a three-minute test with ±25 ms of jitter each way and 2% packet loss ran at 98.85% speed, and all 503 commands arrived.
+**Smoothing is a trade:** the motion is even, but commands take a little longer. In these runs the typical delay was 43 ms higher; compared with all runs without smoothing, about 15 ms.
+
+**With a bad connection** (earlier version, not repeated since): three minutes with ±25 ms of jitter each way and 2% of the packets lost ran at 98.85% speed on average and 97% in the slowest 15 seconds. All 503 commands arrived.
 
 Without any delay, StarCraft II's default turns take about 121 ms from command to action.
 
-**B. Spectators, as the app works today** (a spectator who is behind; motion standing still)
+**B. Spectators who are behind** (how much of the time the motion stands still)
 
-| Match | Turns | Before | Today |
+| Match | Turns | Earlier version | Today |
 |---|---|---|---|
 | Normal | 62 ms | 0.8-2.3% | 0% |
 | Normal | 100 ms | 14-17% | 0% (0.1% in the first 2 seconds) |
@@ -325,11 +344,14 @@ You can run your own lobby relay on Cloudflare: [Relay deployment](cloudflare-re
 
 | Problem | Now |
 |---|---|
+| After a surrender, the loser sometimes got no result and no replay | The app notices the end in a quarter of a second or less, and asks again until the replay is whole |
+| When the other player went silent, the game just froze | StarCraft II's own *Waiting for players* window, with the reason in the app |
+| An organizer who does not play could not run the lobby | The lobby moves to Player 1, and the organizer stays in charge |
 | The joining player could not click units on some PCs | All 16 variants SC2 uses to store the setting are handled (two confirmed in live matches), and it is checked again during the first minutes of a match |
 | The game ran at half speed at high ping | Turn length fits the connection |
 | Motion rushed and froze within each turn at 150 ms | Even motion for the players |
 | A spectator's crash stopped both players for 15 seconds or more | Spectators are no longer part of the players' match |
-| StarCraft II closed about a second after the match | The result stays open, and the lobby does not wait for it |
+| StarCraft II closed about a second after the match | The result stays open, and the lobby does not wait for it (from [Nish07](https://github.com/Nish07)'s contribution) |
 | After a crash in a resumed match, spectators waited for players who were gone | They get the real result, or `Match interrupted` |
 | A match could pick a port that cannot be connected to | Such ports are skipped |
 | After a hitch in the 3-2-1, a spectator could run ahead of the real match | The countdown ends in the players' turn |
@@ -421,15 +443,16 @@ Details: [Architecture and safety](docs/ARCHITECTURE_AND_SAFETY.md)
 - **Fog of war is on for both players.** Spectators see everything, so agree on what they may tell you.
 - **There is no comprehensive anti-cheat.** The app cannot detect a modified game or app on the other PC. Play with people you trust.
 
-Protection is [planned](docs/ROADMAP.md#milestone-d-competitive-integrity).
+Protection is [planned](docs/ROADMAP.md#milestone-g-competitive-integrity).
 
 ## Known limitations
 
 - **1v1 only.** SC2's API allows two human players at most.
 - **One StarCraft II build.** After a game update, the features that need the helper stop until the app supports the new build.
-- **Little testing between real PCs.** One pair of players in two countries played both ways, at about 90 and 150 ms ping; which kind of connection they had was not recorded. Live view, resuming, the result screen, crash handling, IPv6, router port mapping and TURN have no recorded match between separate PCs.
-- **No reconnect.** A crash or lost connection ends the match. If the connection between the players breaks while both games go on, each side may record a Victory.
-- **Long matches** with spectators or after resuming have not been tested.
+- **Little testing between real PCs.** One pair of players in two countries played both ways, at about 90 and 150 ms ping; which kind of connection they had was not recorded. Live view, resuming, the result screen, crash handling, the *Waiting for players* window, moving the lobby, IPv6, router port mapping and TURN have no recorded match between separate PCs.
+- **No reconnect.** Only a short interruption can heal by itself; a crash or a longer loss ends the match. If the connection between the players breaks while both games go on, each side may record a Victory.
+- **Long matches** with spectators or after resuming have not been tested, and neither has a match with both PCs fully offline.
+- **Speed is close to 100%, not exact:** with 62 ms turns the game runs about 2% fast.
 - **Uneven motion can remain:** for a spectator who is behind at 150 ms turns (10-12% standing still in tests), and from slow frames on any PC.
 - **Above 275 ms ping** the lobby warns that the game may run slowly.
 - **An unsteady connection is judged from about a second of measuring** before the match. Later trouble does not change the turn length.
@@ -453,6 +476,7 @@ node --test test\*.test.js
 | [Latency notes](docs/LATENCY_OPTIMIZATION_NOTES.md) | Turn length, measurements, timing controller, timing research, tunnel |
 | [Observer and referee guide](docs/OBSERVER_AND_REFEREE_GUIDE.md) | Live view, roles, findings about the engine |
 | [Virtual Observer](docs/VIRTUAL_OBSERVER_PLAN.md) | Design and tests of the stand-in |
+| [Passive recording](docs/PASSIVE_RECORDING_STUDY.md) | A study for one recorder for every match; not built |
 | [Mouse control for the joining player](docs/GUEST_NATIVE_INPUT_SPEC.md) | Cause and solution |
 | [Relay deployment](cloudflare-relay/README.md) | Your own lobby relay |
 | [Roadmap](docs/ROADMAP.md) | What is not built yet |
@@ -461,6 +485,6 @@ node --test test\*.test.js
 
 | | |
 |---|---|
-| [Nish07](https://github.com/Nish07) | The original result screen that stays open after a match, the detection of its end by the game clock, and the handling of rematches ([PR #1](https://github.com/mirma-glitch/sc2-lan-client/pull/1)) |
+| [Nish07](https://github.com/Nish07) | **The original idea and code for the result screen that stays open after a match**, with the detection of its end by the game clock and the handling of rematches ([PR #1](https://github.com/mirma-glitch/sc2-lan-client/pull/1)). Today's version for resumed matches and spectators is built on it. Thank you! |
 
 **You are welcome to join in.** Bug reports, feature ideas and pull requests all help, and so does a report from a match between two real PCs. For a bug, add the text from **Copy Debug Bundle** and check it for names you do not want to share. For a larger change, open an issue first; the [roadmap](docs/ROADMAP.md) shows where the project is going. Code changes need no npm packages and should come with a test.

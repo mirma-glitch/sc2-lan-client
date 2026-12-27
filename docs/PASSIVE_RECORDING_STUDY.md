@@ -142,7 +142,7 @@ All 12 blocks each: 0.18 % frozen and 8.5 stops a minute with the value set, 0.1
 
 ## Order
 
-1. Timing simulator (Milestone A), with the recorded turns as input.
+1. Timing simulator (Milestone C of the [roadmap](ROADMAP.md)), with the recorded turns as input.
 2. **Live test of a passive record** (needs approval): one normal match of two players, one spectator fed from `MatchRecorder`; compare the hashes to the end. About 5 minutes, three SC2s.
 3. Match connection independent of the lobby, LAN over UDP, behind a switch; then a pulled cable on two PCs.
 4. `MatchRecorder` on both PCs, saved to disk, for normal and resumed matches; the Virtual Observer still serves spectators.

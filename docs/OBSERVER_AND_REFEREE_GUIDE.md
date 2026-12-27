@@ -12,9 +12,9 @@ Up to 6 spectators can join a lobby. They take no player slot and need no Ready,
 |---|---|---|
 | Observer | Live view, or `UNAVAILABLE` with the reason | None |
 | Caster | Same, and shares their camera ([below](#following-the-casters-camera)) | None |
-| Referee | Same | Same role controls as the host: move peers between slots and roles, kick |
+| Referee | Same | Starts the match; the host cannot while there is a Referee. Same control as the host over map, replay to resume, observer mod, slots, roles and kicking. After the lobby has moved, the only one with this control |
 
-- The lobby host can take a spectator role but cannot watch their own lobby.
+- The lobby host can take a spectator role. The match needs a player as host, so the lobby [moves to Player 1's PC](ARCHITECTURE_AND_SAFETY.md#moving-the-lobby-to-player-1), and the former host watches from there.
 - Every member's ping is shown in the lobby and during the match.
 - The host can pick an `.SC2Interface` observer mod; spectators download it in LAN lobbies and need their own copy in Global ones. It is set in their `Variables.txt`. SC2 ignores that setting for API replays. Whether the live view shows it was not tested.
 

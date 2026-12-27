@@ -6,22 +6,31 @@ What limits speed and responsiveness at high ping, what is built, and which idea
 
 ## Performance summary
 
-Three kinds of results, not to be mixed: what players get today, what spectators get today, and research that is not in the app.
+| Kind | Meaning | Where |
+|---|---|---|
+| **Production** | Measured with the values and rules the app uses today | A (bold row), B (paced), [end of the match](#asking-sc2-for-the-end-of-the-match) |
+| **Historical** | An earlier version of the app, or SC2 without it, for comparison | A (other rows), B (unpaced) |
+| **Experimental** | A real SC2 with test programs that are not in the app | [Section 4](#4-experimental-timing-research-not-in-the-app), *measured* |
+| **Model** | Calculated, not measured | Section 4, *model*; marked where it is used elsewhere |
+| **Not built** | No result at all | [Section 5](#5-ideas-not-built), [roadmap](ROADMAP.md) |
+
+No number here says that the game always runs at 100%, that it never stops, or that it is better than Battle.net, which was never measured.
 
 ### A. Players, as built
 
-250 ms simulated RTT, build 98745. Checked again on 2026-12-27 against the saved logs and recordings.
+250 ms simulated RTT, build 98745. Recomputed on 2026-12-27 from the original logs and recordings; all agree.
 
 | Turns, `ClientTurnBuffer` | Test | Speed | Frozen motion | Input delay p50 | Commands |
 |---|---|---|---|---|---|
-| 62 ms, 0 (SC2's default) | 20 s | 46.83% | - | - | - |
+| 62 ms, 0 (SC2 without the app's turn length) | 20 s | 46.83% | - | - | - |
 | 150 ms, 0 (first version) | 20 s | 101.07% | - | - | - |
 | 150 ms, 0 | 3 runs | 101.0% | 12.0% | 196 ms | 42 |
 | **150 ms, 1024 (today)** | 3 runs | **100.9%** | **0.5%** | **239 ms** | 41 |
-| 150 ms, 0, +/-25 ms jitter each way, 2% loss | 3 min | 98.85% | - | 229 / 241 ms (Host / Guest) | 503 sent, none lost |
+| 150 ms, 0, +/-25 ms jitter each way, 2% loss | 3 min | 98.85%, slowest 15 s 96.7% | - | 229 / 241 ms (Host / Guest) | 503 sent, none lost |
 
 - The stress test was run with the **earlier** buffer of 0. It has not been repeated with 1024.
-- 196 against 239 ms are medians of about 40 commands each. Against all runs with 0 the difference is smaller: [+15 ms, -3 to +49](#even-motion-at-150-ms-built).
+- **The smoothing costs input delay.** 196 against 239 ms are medians of about 40 commands each. Against all runs with 0 the difference is smaller: [+15 ms, -3 to +49](#even-motion-at-150-ms-built).
+- **A few commands took about 2 s:** two of the 41 with 1024, both in one run, and two in a separate run at 150 ms turns with 0. The cause is not known. The two with 1024 are included in the medians and p90 here.
 - In the stress test 2% of the UDP packets between the tunnels were dropped on purpose. The tunnel recovered them; "none lost" means commands.
 
 ### B. Spectators, as built
@@ -228,6 +237,8 @@ Active means one thing: a player's own PC hands an arrived turn to its SC2 a lit
 - median input delay up by more than one frame
 - a desync, or a difference between the two players' turns
 
+**Order since 2026-12-27:** steps 1 and 2 can be done at any time. The rest belongs to [Milestone E](ROADMAP.md#milestone-e-adapting-to-frame-rate-and-network) and waits for the simulator and for good fixed values.
+
 **Known risk:** 62 ms turns run about 2% fast. Holding that back should cost input delay, so at low ping the right answer may be to leave it off.
 
 **Not part of this plan:** other turn values, writes to game memory, and moving a player during the 3-2-1. The last would be a decision of its own after step 6.
@@ -275,7 +286,7 @@ Everything ran on one PC, mostly in resumed matches, with turn values the app do
 - **Only low ping.** One step per turn is expected to work up to about 60-70 ms RTT.
 - **No comparison with Battle.net** was made, and no test ran on two PCs.
 
-Next steps: a [simulator](ROADMAP.md#milestone-a-dedicated-timing-simulator) that runs the production code, then the [active controller](ROADMAP.md#milestone-b-active-adaptive-timing-controller).
+Next steps: a [simulator](ROADMAP.md#milestone-c-timing-and-networking-simulator) that runs the production code, then [fixed timing](ROADMAP.md#milestone-d-fixed-timing-for-full-speed-and-even-motion), then [adaptation](ROADMAP.md#milestone-e-adapting-to-frame-rate-and-network).
 
 ## 5. Ideas, not built
 
