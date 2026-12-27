@@ -9,6 +9,7 @@ One pair of players has played over the internet with the current networking (ab
 - **Two PCs on one network, both without internet:** find the lobby, map transfer, a full match. Never tested.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
 - **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, a Caster whose camera another viewer follows, and the match end.
+- **Result screen** (built, simulated tests only since the contribution was adapted): leaving first and second, pause, rewind, AI, resumed matches, spectators, a second SC2 on the PC, `-clientapi` ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
 
 ### 2. Turn pacing at 150 ms

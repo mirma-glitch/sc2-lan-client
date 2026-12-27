@@ -352,7 +352,7 @@ Code and captures: `probes/phase0/` (git-ignored). 36 launches. The first two hu
 - **Both players on one PC:** no tunnel to watch, so `LocalPlayerRelay` (`nativeMesh.js`) passes their UDP and the Guest's TCP through own ports, as the Phase 0 tap did.
 - **`04` and `100d`** are also taken from a player's frame that arrives after its turn was answered, and then go into the next turn. `100d` is counted per player instead of being reset by a `12`, because the winner's new `100d` can arrive before the leaver's `12`.
 - **Unreadable bytes from one player during a match:** that link is no longer read but still served, because closing it would freeze both players.
-- **Match end:** the VO and the players' tunnel stay up to 20 s, until both links close. A new launch, an abort or closing the lobby ends them at once.
+- **Match end:** the VO and the players' tunnel stay until both links close or both apps say that their SC2 is closed; at most 11 minutes, because players can stay on the result screen (20 s if the match did not get that far). A new launch, an abort or closing the lobby ends them at once.
 - **VO failure before the start:** the launch stops on both PCs with the reason. The host has to press Launch again; that launch goes without a VO.
 - The three-SC2 code in `lobbyHost.js` was no longer reached; removed in 4b.
 

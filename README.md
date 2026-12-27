@@ -34,6 +34,7 @@
 | Automatic host swap | 🧪 | If the helper for that cannot run on one PC, that PC creates the match instead, which does not need it |
 | Your own graphics, sound, gameplay settings and hotkeys | ✅ | Copied from Battle.net at the first launch, then kept separately. Battle.net's files are only read |
 | Hotkey profiles and display mode | ✅ | Choose a `.SC2Hotkeys` profile, and fullscreen, windowed fullscreen or windowed |
+| Result screen stays open | 🧪 | Look at Victory or Defeat as long as you like (up to 10 minutes); the lobby is open again meanwhile. SC2 closes when you leave, press Stop, or the next match starts. First contributed by [Nish07](https://github.com/Nish07) |
 | Automatic replay saving | ✅ | In the app's `replays` folder, with a match history in the app. Not for resumed matches |
 | Automatic turn length | 🧪 | Keeps the game near full speed at high ping ([details](#turn-length-speed-against-input-delay)) |
 | Resuming a match from a replay | 🧪 | Both PCs are checked for the same game state before play goes on ([guide](#resume-a-match-from-a-replay)) |
