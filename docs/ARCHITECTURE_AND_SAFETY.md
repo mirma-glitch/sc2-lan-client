@@ -105,6 +105,19 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 | SC2 (`ended`) | Below. Once the player has left or pressed Stop: `RequestQuit`, and ended by force. Never more than 5 s, saving included |
 | Players' connection, Virtual Observer | Stay until both SC2s are closed (the guest's app sends `sc2_closed`), because an SC2 that loses them stops, also on the result screen. A new launch, an abort or closing the lobby ends them at once; without news, 11 minutes |
 
+**When a player's SC2 crashes** (nobody is reconnected; the players can Rehost from a saved replay):
+
+| Who | What happens |
+|---|---|
+| Survivor | SC2 waits for the lost player until its own timeout (14 to 32 s measured on one PC), then shows its own Victory. Match history: Victory. Replay saved, except in a resumed match, which never has one |
+| Crashed player | Match history: Closed, no replay |
+| Spectators | Play to the last turn, wait with the survivor, then get the same Victory in SC2 |
+| Lobby | Open again at once if the lobby host's SC2 crashed, else with the survivor's result. Everybody has to click Ready again |
+
+In a normal match the survivor's SC2 tells the Virtual Observer whom it dropped. In a resumed match it has nobody left to tell, so the apps pass it on: `ResumeRecorder` adds that message once the lost player's SC2 is closed **and** the survivor's SC2 reports Victory (`sc2_won` from the guest's app).
+
+Without an official result (both SC2s gone, the survivor quits first, the lobby host is lost, or a broken connection in a resumed match after which both SC2s claim the victory) none is made up: the spectator reads "Match interrupted: ..." and the view closes 5 s later.
+
 **When has the player left?** SC2's API status says `ended` before and after, and started through the API SC2 has no menus: what remains is a black screen. [resultScreen.js](../src/sc2/resultScreen.js) looks every half second:
 
 - **Asking for the replay** (`RequestSaveReplay`) tells, on build 98745:

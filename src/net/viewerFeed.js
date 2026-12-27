@@ -17,11 +17,7 @@ const { OP, LEAVE_REASON } = wire;
 const LOCAL = '127.0.0.1';
 const NONE = Buffer.alloc(0);
 const NAME = 'Observer'; // must be the Virtual Observer's name, see rewriteRoster()
-const LEAVE_CODES = {
-  host: { memberCode: 1, member: 1 },
-  guest: { memberCode: 3, member: 2 },
-  lead: { memberCode: 5, member: 3 }, // the Lead Observer, if the match has one
-};
+const { LEAVE_CODES } = wire;
 const PLAYERS = ['host', 'guest'];
 // Host's lobby announcement; the same bytes in every capture of this build.
 const ANNOUNCE = Buffer.from('01000533020105100100181b0900181b09000000010570', 'hex');

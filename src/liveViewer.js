@@ -6,6 +6,7 @@ const { StreamReader, DirectPath, encodeCameraMessage } = require('./net/observe
 const STATE_MS = 1000;
 const CAMERA_RETRY_MS = 50;
 const CUT_CLOSE_MS = 5000; // SC2 shows only "Waiting for players" by then
+const INTERRUPTED = 'Match interrupted: a player or the lobby host was lost before there was a result';
 
 /**
  * A spectator's PC: receives the match history from the lobby host and plays it in this PC's own
@@ -21,13 +22,14 @@ class LiveViewer {
    * @param {(launch: object) => () => void} [o.watchForReplay]  called before SC2 starts; what it returns, once SC2 is gone
    * @param {(view: object|null) => void} o.onView  { state: waiting|live|ended, behindMs, lead: null|'follow'|'steer' } or null
    * @param {(runner: object|null, message: string, failed: boolean) => void} o.onRunner  a view opened (runner) or closed
+   * @param {(message: string) => void} [o.onInterrupted]  the match has no result; the view closes a few seconds later
    * @param {(pingMs: number) => void} [o.onPing]  measured on the UDP path of a relay lobby
    * @param {(label: string) => void} [o.onPath]  how that path runs, see DirectPath
    * @param {() => object} [o.network]  the DirectPath's `network`
    * @param {() => { send: Function, queued: Function }|null} o.directLink  the lobby connection, if it is not a relay
    */
-  constructor({ send, createRunner, createResumeViewer = null, prepareFiles, onView, onRunner, onPing = () => {}, onPath = () => {}, network = () => ({}), directLink = () => null, watchForReplay = () => () => {} }) {
-    Object.assign(this, { send, createRunner, createResumeViewer, prepareFiles, onView, onRunner, onPing, onPath, network, directLink, watchForReplay });
+  constructor({ send, createRunner, createResumeViewer = null, prepareFiles, onView, onRunner, onPing = () => {}, onPath = () => {}, network = () => ({}), directLink = () => null, watchForReplay = () => () => {}, onInterrupted = () => {} }) {
+    Object.assign(this, { send, createRunner, createResumeViewer, prepareFiles, onView, onRunner, onPing, onPath, network, directLink, watchForReplay, onInterrupted });
     this.session = null; // { id, feed, runner, lead, camera }
     this.path = null;
     this._socketReader = new StreamReader();
@@ -106,7 +108,8 @@ class LiveViewer {
       session.ended = true;
       this._publish();
       if (!cut) return; // SC2 shows the result until the user closes it
-      setTimeout(() => { if (current()) this._close('The match data stopped before the match was decided'); }, CUT_CLOSE_MS);
+      if (current()) this.onInterrupted(INTERRUPTED);
+      setTimeout(() => { if (current()) this._close(INTERRUPTED); }, CUT_CLOSE_MS);
     });
     runner.on('ended', (info) => {
       if (!current()) return;

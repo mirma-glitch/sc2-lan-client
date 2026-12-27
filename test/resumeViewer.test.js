@@ -107,6 +107,80 @@ test('recorder: a missing turn or an unseen lobby ends the recording, never the 
   assert.match(late.error.message, /was not seen/);
 });
 
+/** What a recording says after its last turn, as [type, member, via, turn, reason]. */
+const endOf = (recorder) => recorder.history.records.filter((r) => !['start', 'turn'].includes(r.type))
+  .map((r) => [r.type, r.member, r.via, r.turn, r.reason].filter((x) => x !== undefined));
+
+test('recorder: a player whose SC2 vanished is dropped once the survivor\'s SC2 says Victory, on either PC', () => {
+  const N = J + 3;
+  for (const side of ['host', 'guest']) {
+    for (const lost of ['host', 'guest']) {
+      const survivor = lost === 'host' ? 'guest' : 'host';
+      const recorder = new ResumeRecorder({ side });
+      const from = (who) => who !== side; // inbound
+      recorder.hostUdp(offer());
+      for (const f of [hex(frames.helloReply), LOBBY, ROSTER]) recorder.frame(f, from('host'));
+      for (let n = J; n <= N; n++) {
+        recorder.frame(turnOf(GUEST, n), from('guest'));
+        recorder.frame(turnOf(HOST, n), from('host'));
+      }
+      recorder.frame(turnOf(survivor === 'host' ? HOST : GUEST, N + 1), from(survivor)); // it waits with this one
+      recorder.closed(lost === side);
+      assert.deepEqual(endOf(recorder), [], 'nothing is decided yet');
+      recorder.won(survivor === side);
+      assert.deepEqual(endOf(recorder), [['closed', lost, N], ['leave', lost, survivor, N, wire.LEAVE_REASON.DROPPED], ['end']]);
+      const leave = wire.parseLeave(recorder.history.records.at(-2).frame);
+      assert.deepEqual([leave.member, leave.memberCode, leave.lastTurn, leave.reason], [...(lost === 'host' ? [1, 1] : [2, 3]), N, 12]);
+      recorder.closed(survivor === side);
+      assert.equal(endOf(recorder).length, 3);
+    }
+  }
+});
+
+test('recorder: no result is made up when both SC2s are gone or both claim the victory', () => {
+  const both = recording();
+  both.closed(true);
+  both.closed(false);
+  both.end();
+  assert.deepEqual(endOf(both), [['end']]);
+
+  const split = recording(); // the connection broke, and each SC2 dropped the other one
+  split.won(true);
+  split.won(false);
+  split.closed(true);
+  assert.deepEqual(endOf(split), [['end']]);
+
+  const early = new ResumeRecorder({ side: 'host' }); // before the lobby was complete
+  early.closed(true);
+  early.won(false);
+  assert.deepEqual(early.history.records, []);
+});
+
+test('recorder: a proper goodbye stays the only one; a winner whose opponent is killed on the result gets one', () => {
+  const N = J + 3;
+  const recorder = recording();
+  recorder.frame(wire.buildLeave({ seq: 1, ack: 1, sender: GUEST, memberCode: 3, member: 2, lastTurn: N & 0xffff }), true);
+  recorder.won(true);
+  recorder.closed(false);
+  recorder.closed(true);
+  assert.deepEqual(endOf(recorder), [['leave', 'guest', 'guest', N, 0]]);
+
+  const killed = recording();
+  killed.won(true);
+  assert.deepEqual(endOf(killed), [], 'both still look at the result');
+  killed.closed(false);
+  assert.deepEqual(endOf(killed).map(([type]) => type), ['closed', 'leave', 'end']);
+
+  // New SC2s after a retry start without the old reports.
+  const retried = recording();
+  retried.closed(false);
+  retried.reset();
+  openLobby(retried);
+  for (let n = J; n <= N; n++) { retried.frame(turnOf(GUEST, n), true); retried.frame(turnOf(HOST, n), false); }
+  retried.won(true);
+  assert.deepEqual(endOf(retried), []);
+});
+
 test('barrier: gives the recorder every frame, also those it holds back, and starts it anew with new SC2s', () => {
   const recorder = new ResumeRecorder({ side: 'host' });
   const barrier = new TurnBarrier({ recorder });
@@ -331,6 +405,28 @@ function spectator(t) {
   const launch = (stream, marks) => { v.launch({ type: 'observer_launch', stream, turnMs: 62, map: { name: 'M' }, slots: [], resume: { loop: 1344 }, marks }); };
   return { v, made, failed, launch };
 }
+
+test('spectator: a match without a result says so at once, then the view closes; one with a result stays open', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { v, made, failed, launch } = spectator(t);
+  const told = [];
+  const closed = [];
+  v.onInterrupted = (m) => told.push(m);
+  v.onRunner = (r, message) => { if (!r) closed.push(message); };
+  launch(1, []);
+  await settle();
+  made[0].options.feed.emit('finished', { cut: true });
+  assert.match(told[0], /^Match interrupted: .*before there was a result/);
+  assert.deepEqual([v.active, closed], [true, []]);
+  t.mock.timers.tick(5000);
+  assert.deepEqual([v.active, made[0].killed, closed, failed], [false, true, told, []]);
+
+  launch(2, []);
+  await settle();
+  made[1].options.feed.emit('finished', { cut: false });
+  t.mock.timers.tick(60000);
+  assert.deepEqual([v.active, told.length], [true, 1]);
+});
 
 test('spectator: gets earlier and later marks of its own stream; a retry starts a new viewer', async (t) => {
   const { v, made, launch } = spectator(t);

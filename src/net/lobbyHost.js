@@ -496,6 +496,11 @@ class LobbyHost extends EventEmitter {
         return;
       }
 
+      if (msg.type === 'sc2_won') {
+        if (this._sc2Open.has(peerId)) this.sc2Won(peerId, msg.launchId);
+        return;
+      }
+
       if (msg.type === 'lobby_ping') {
         ws.send({ type: 'lobby_pong', ts: msg.ts });
         return;
@@ -1594,8 +1599,14 @@ class LobbyHost extends EventEmitter {
   sc2Closed(peerId, launchId) {
     if (!launchId || launchId !== this.launchId) return;
     const known = this._sc2Open.delete(peerId);
+    if (known) this._recorder?.closed(peerId === 'host');
     if (this._lingering && !this._sc2Open.size) this.stopTunnels();
     if (known && this.status === 'waiting') this._broadcastState();
+  }
+
+  /** A player's SC2 of this launch says that they won. Only spectators of a resumed match need it. */
+  sc2Won(peerId, launchId) {
+    if (launchId && launchId === this.launchId) this._recorder?.won(peerId === 'host');
   }
 
   _viewClosed(peerId, stream) {

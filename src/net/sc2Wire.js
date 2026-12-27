@@ -18,6 +18,11 @@ const OP = Object.freeze({
 });
 const ROLE = Object.freeze({ PLAYER: 0, OBSERVER: 4 });
 const LEAVE_REASON = Object.freeze({ LEFT: 0, DROPPED: 12 });
+const LEAVE_CODES = Object.freeze({
+  host: { memberCode: 1, member: 1 },
+  guest: { memberCode: 3, member: 2 },
+  lead: { memberCode: 5, member: 3 }, // the Lead Observer, if the match has one
+});
 
 const SHORT = 11; // header only
 const TURN_HEADER = 15;
@@ -566,7 +571,7 @@ class FrameSplitter {
 }
 
 module.exports = {
-  OP, ROLE, LEAVE_REASON, MAX_PENDING,
+  OP, ROLE, LEAVE_REASON, LEAVE_CODES, MAX_PENDING,
   at, bitsAt, putBits, randomId,
   parseOffer, withOfferPort,
   opcode, seqOf, ackOf, senderOf, next, newer, unwrap,

@@ -95,6 +95,9 @@ class ResumeRecorder {
     this._early = []; // turns from before the start record
     this._started = false;
     this._countdownTurn = null;
+    this._left = new Set(); // said goodbye
+    this._closed = new Set(); // their SC2 is gone
+    this._won = new Set(); // their SC2 says Victory
   }
 
   /** The players start over with new SC2s. Viewers of the old try get nothing more. */
@@ -106,6 +109,37 @@ class ResumeRecorder {
 
   end() {
     this.history.append({ type: 'end' });
+  }
+
+  /**
+   * Whose SC2 is gone and whose reports a victory. Needed for a player whose SC2 vanished without a
+   * goodbye: the players' link closes with it, so what the survivor's SC2 says after its timeout goes
+   * to nobody. (In a normal match it goes to the Virtual Observer.)
+   * @param {boolean} ours  the player on this PC, or the other one
+   */
+  closed(ours) { this._note(this._closed, ours); }
+
+  won(ours) { this._note(this._won, ours); }
+
+  _note(set, ours) {
+    const member = ours ? this._ours : this._theirs;
+    const other = ours ? this._theirs : this._ours;
+    set.add(member);
+    if (!this._started || this.history.ended || this._left.size) return;
+    // The connection broke, and each SC2 has dropped the other player: that is no result.
+    if (this._won.has(member) && this._won.has(other)) this.end();
+    else if (this._won.has(member) && this._closed.has(other)) this._dropped(other, member);
+    else if (this._won.has(other) && this._closed.has(member)) this._dropped(member, other);
+  }
+
+  /** What a Virtual Observer would have heard from the survivor's SC2. */
+  _dropped(member, survivor) {
+    const turn = this._newest[member];
+    const { DROPPED: reason } = wire.LEAVE_REASON;
+    const frame = wire.buildLeave({ seq: 0, ack: 0, sender: 0, ...wire.LEAVE_CODES[member], lastTurn: turn & 0xffff, reason });
+    this.history.append({ type: 'closed', member, turn });
+    this.history.append({ type: 'leave', via: survivor, member, turn, reason, frame });
+    this.end();
   }
 
   /**
@@ -191,6 +225,7 @@ class ResumeRecorder {
     const leave = wire.parseLeave(frame);
     if (!leave || !this._started) return;
     const member = { 1: 'host', 2: 'guest' }[leave.member] ?? null;
+    if (member) this._left.add(member);
     const turn = wire.unwrap(leave.lastTurn, this._newest[via] ?? leave.lastTurn);
     this.history.append({ type: 'leave', via, member, turn, reason: leave.reason, frame: Buffer.from(frame) });
   }

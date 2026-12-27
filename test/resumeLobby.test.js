@@ -379,6 +379,52 @@ test('two apps: normal, Rehost, Rehost, normal: each starts while both still loo
   assert.deepEqual([alice.history.length, bob.history.length, alice.matchRunner, bob.matchRunner], [4, 4, null, null]);
 });
 
+test('two apps: a crashed SC2 in a resumed match: result, history, lobby and spectators, whoever crashes', async (t) => {
+  const { alice, bob, lobby, play, ready } = await twoRealApps(t);
+  let expected = [0, 0];
+  for (const [who, survives] of [['guest', true], ['host', true], ['guest', false], ['host', false]]) {
+    const pair = await play();
+    const [lost, other] = who === 'host' ? pair : [...pair].reverse();
+    other.runner.client.observation = async () => ({ observation: { playerResult: [1, 2].map((playerId) => ({ playerId, resultName: playerId === (who === 'host' ? 2 : 1) ? 'Victory' : 'Defeat' })) } });
+    const recorder = lobby._recorder;
+    Object.assign(recorder, { _started: true, _newest: { host: 300, guest: 300 } }); // as if their link had been seen
+    const crash = ({ runner }, game) => {
+      Object.assign(game, { open: false });
+      runner._endedEmitted = true;
+      runner._cleanup(false);
+      runner.emit('ended', { reason: 'process_exit', code: 1, results: [] });
+    };
+    crash(lost, lost);
+    await until(() => !lobby._sc2Open.has(who === 'host' ? 'host' : [...lobby.peers.keys()][0]), 'the lobby host knows');
+    assert.deepEqual(recorder.history.records, [], 'the survivor\'s SC2 is still waiting');
+    if (survives) {
+      other.status = Status.ended;
+      await until(() => recorder.history.ended, 'the result reaches the spectators');
+      const [, leave] = recorder.history.records;
+      assert.deepEqual([leave.type, leave.member, leave.via], ['leave', who, who === 'host' ? 'guest' : 'host']);
+      assert.equal(other.open, true, 'the survivor still looks at the result');
+    } else {
+      crash(other, other);
+      await until(() => recorder.history.ended, 'the recording ends');
+      assert.deepEqual(recorder.history.records.map((r) => r.type), ['end'], 'no result is made up');
+    }
+    expected = expected.map((n) => n + 1);
+    await until(() => lobby.status === 'waiting' && alice.history.length === expected[0] && bob.history.length === expected[1], 'one record each');
+    const outcomes = [alice, bob].map((a) => a.history.at(-1).outcome);
+    const winner = survives ? 'Victory' : 'Closed';
+    assert.deepEqual(outcomes, who === 'host' ? ['Closed', winner] : [winner, 'Closed']);
+    assert.deepEqual(lobby.slots.map((s) => [s.type, s.ready]), [['human', false], ['human', false]], 'both still in the lobby');
+    if (who === 'host') assert.ok(lobby.chat.some((c) => /Alice's StarCraft II closed before the match was decided/.test(c.text)));
+
+    // The next one starts at once, also while the survivor still looks at the result.
+    await ready();
+  }
+  const last = await play();
+  assert.deepEqual(last.map((g) => g.open), [true, true]);
+  await Promise.all([alice._stopMatch(), bob._stopMatch()]);
+  await until(() => !lobby.tunnels.size && !lobby._recorder && !lobby._lingering && !bob.guestTunnel, 'nothing is left over');
+});
+
 test('two apps: an error on the other PC stops both, says why, and the lobby can launch again', async (t) => {
   let fail = true;
   const { alice, bob, lobby, ready } = await twoApps(t, { step: (step) => { if (step === 'load' && fail) throw Object.assign(new Error('the map is not on this PC'), { fatal: true }); } });

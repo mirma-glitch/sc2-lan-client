@@ -2281,6 +2281,10 @@ class LocalAppDaemon {
         this.liveView = view;
         this._broadcastUi({ type: 'live_view', liveView: view });
       },
+      onInterrupted: (message) => {
+        this._setMatchStatus('ended', message);
+        this._broadcastUi({ type: 'toast', level: 'warn', message });
+      },
       onRunner: (runner, message, failed) => {
         this.matchRunner = runner;
         runner?.on('status', (st) => this._setMatchStatus(st.phase, st.message, st));
@@ -2338,17 +2342,21 @@ class LocalAppDaemon {
 
   /** The lobby is open again as soon as the match is decided. The players' connection stays, see LobbyHost. */
   _followForLobby(runner, lobby, { launchId }) {
-    const over = () => { if (this.lobbyHost === lobby) lobby.endMatch(launchId, 'Match finished. Returned to lobby.'); };
-    runner.on('decided', over);
+    const over = (reason) => { if (this.lobbyHost === lobby) lobby.endMatch(launchId, reason); };
+    runner.on('decided', (info) => {
+      if (this._outcomeOf(info) === 'Victory') lobby.sc2Won('host', launchId);
+      over('Match finished. Returned to lobby.');
+    });
     runner.on('ended', () => {
       lobby.sc2Closed('host', launchId);
-      over();
+      over(`${this.configStore.get().playerName}'s StarCraft II closed before the match was decided. Returned to lobby.`);
     });
   }
 
   /** The guest's SC2 is gone: the lobby host hears it, and this PC's end of the connection closes. */
   _followForGuest(runner, { launchId }) {
     const tunnel = this.guestTunnel;
+    runner.on('decided', (info) => { if (this._outcomeOf(info) === 'Victory') this._sendToHost({ type: 'sc2_won', launchId }); });
     runner.on('ended', () => {
       this._sendToHost({ type: 'sc2_closed', launchId });
       this._drainGuestTunnel(tunnel);

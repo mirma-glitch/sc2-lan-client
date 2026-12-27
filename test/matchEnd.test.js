@@ -609,7 +609,7 @@ test('guest: the end of a replaced match closes neither the new tunnel nor the n
   await app._closingOld;
   await tick();
   assert.deepEqual([oldTunnel.closed, newTunnel.closed, app.guestTunnel, app.matchRunner], [true, false, newTunnel, next]);
-  assert.deepEqual(sent, [{ type: 'sc2_closed', launchId: 'm1' }]);
+  assert.deepEqual(sent, [{ type: 'sc2_won', launchId: 'm1' }, { type: 'sc2_closed', launchId: 'm1' }]);
   old.emit('status', { phase: 'error', message: 'late' });
   assert.notEqual(app.matchStatus.message, 'late');
 
