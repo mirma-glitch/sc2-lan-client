@@ -147,6 +147,11 @@ function writeNewFile(base, ext, data) {
   throw lastError || new Error('no free file name');
 }
 
+function replayBaseName(mapName) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  return `${stamp}_${(mapName || 'match').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+}
+
 /**
  * Manages launching SC2_x64.exe, connecting via s2clientprotocol,
  * creating/joining a LAN match, monitoring match completion, and saving replays.
@@ -712,9 +717,7 @@ class SC2MatchRunner extends EventEmitter {
   async _saveReplay(client, mapName) {
     const { saveReplay, errors } = await this._unlessStopped(client.saveReplay(SAVE_REPLAY_MS));
     if (!saveReplay?.data?.length) throw new Error(errors?.join('; ') || 'StarCraft II returned no replay');
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const safeMap = (mapName || 'match').replace(/[^a-zA-Z0-9_-]/g, '_');
-    return writeNewFile(path.join(getReplaysDir(this.projectRoot), `${stamp}_${safeMap}`), '.SC2Replay', saveReplay.data);
+    return writeNewFile(path.join(getReplaysDir(this.projectRoot), replayBaseName(mapName)), '.SC2Replay', saveReplay.data);
   }
 
   /** Resolves once the player has left the result screen (see resultScreen.js), closed SC2, or pressed Stop. */
@@ -901,6 +904,7 @@ class SC2MatchRunner extends EventEmitter {
 module.exports = {
   SC2MatchRunner,
   writeNewFile,
+  replayBaseName,
   resolveSc2Version,
   buildPortConfig,
   findFreePort,

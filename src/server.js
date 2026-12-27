@@ -49,6 +49,7 @@ const {
   SC2MatchRunner,
   resolveSc2Version,
 } = require('./sc2/launcher');
+const { watchForReplay } = require('./sc2/viewerReplay');
 const { ResumePlayer } = require('./sc2/resumePlayer');
 const { LOOPS_PER_SECOND } = require('./replay/replayFile');
 const { ResumeCoordinator, RESUME_PROTOCOL } = require('./sc2/resumeCoordinator');
@@ -2271,6 +2272,10 @@ class LocalAppDaemon {
         const observerInterfacePath = observerInterface ? await this._syncGuestInterface(observerInterface).catch(() => null) : null;
         return { mapFullPath: await this._guestMapPath(map), observerInterfacePath, replayPath: resume ? this.guestSyncedReplayPath : null };
       },
+      watchForReplay: ({ map }) => {
+        const save = watchForReplay({ projectRoot: PROJECT_ROOT, mapName: map.name });
+        return () => this._saveViewerReplay(save);
+      },
       onView: (view) => {
         this.liveView = view;
         this._broadcastUi({ type: 'live_view', liveView: view });
@@ -2282,6 +2287,16 @@ class LocalAppDaemon {
         if (!runner) this._askHost();
       },
     });
+  }
+
+  _saveViewerReplay(save) {
+    if (this.configStore.get().autoSaveReplay === false) return;
+    try {
+      if (save()) this._broadcastUi(this._getFullSnapshot());
+    } catch (err) {
+      console.warn(`[SC2 LAN Client] The replay of the live view was not saved: ${err.message}`);
+      this._broadcastUi({ type: 'toast', level: 'warn', message: `The replay could not be saved: ${err.message}` });
+    }
   }
 
   _watchLive(msg) {
