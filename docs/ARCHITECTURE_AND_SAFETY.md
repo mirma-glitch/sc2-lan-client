@@ -41,7 +41,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players and `LeadObs` towards the viewer's SC2, on ports from 5740 up; reads the Caster's camera |
 | [src/net/countdownLock.js](../src/net/countdownLock.js) | Makes a spectator's SC2 leave the 3-2-1 in the same turn as the players |
 | [src/net/timingController.js](../src/net/timingController.js) | The timing of one match on one PC, for a player or a spectator: agreed turn, phase, delivery rules ([below](#match-timing)) |
-| [src/net/connectionHealth.js](../src/net/connectionHealth.js) | On each player's PC: why the match stands still, and the notice about it inside SC2 ([below](#when-a-match-stands-still)) |
+| [src/net/connectionHealth.js](../src/net/connectionHealth.js) | On each player's PC: why the match stands still, and which notice the player gets ([below](#when-a-match-stands-still)) |
 | [src/net/playerShadow.js](../src/net/playerShadow.js) | Optional report on what adaptive timing would do for a player; changes nothing |
 | [src/net/viewerPacer.js](../src/net/viewerPacer.js) | Decides when a spectator's SC2 gets its next turn, for even motion, in normal and resumed matches |
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
@@ -58,6 +58,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/turnBarrier.js](../src/net/turnBarrier.js), [resumeLink.js](../src/net/resumeLink.js) | Holds back SC2's turns in a tunnel and compares their hashes; carries the steps over the lobby connection |
 | [src/replay/replayFile.js](../src/replay/replayFile.js) | Reads map, players and length of an `.SC2Replay`; makes the copy SC2 can be stepped through |
 | [src/sc2/guestInputUnlock.js](../src/sc2/guestInputUnlock.js) | Guest unlock, its watchdog and log, startup helper probe |
+| [src/sc2/waitingWindow.js](../src/sc2/waitingWindow.js) | Opens SC2's own waiting window through its helper; makes sure that the value is put back |
 | [src/sc2/pythonRuntime.js](../src/sc2/pythonRuntime.js) | Installs and verifies portable Python |
 | [src/sc2/helperRunner.js](../src/sc2/helperRunner.js) | Runs one helper subcommand: JSON lines, timeout, abort |
 | [src/sc2/helper/](../src/sc2/helper/main.py) | Python `ctypes` helper; `profiles.json` holds the SHA-256 and all addresses |
@@ -77,6 +78,7 @@ Helper subcommands:
 | `turn-interval` | Both players, scaled turns only | Set the turn length |
 | `resume-match` | Both players, resumed match only | Playback speed, turn length and start of the live match; takes commands until then |
 | `resume-view` | Spectator, resumed match only | Observer role, playback up to each mark, end of the replay, view, input and turn length; stays until that SC2 exits |
+| `waiting-window` | Player, while the match stands still | Lets SC2's own *Waiting for players* window open ([how](#when-a-match-stands-still)); `--restore` only puts the value back |
 | `observer-gate` | SC2 match host, with a Virtual Observer only | Hold the start until all three are ready |
 | `observer-attach` | Observer | Observer role, view, sound and input; stays until that SC2 exits |
 
@@ -164,14 +166,19 @@ Measured on one PC, 2026-12-27: from the click until the process is gone 3.1 to 
 
 SC2 runs in lockstep: if one side is silent, the other stands still until SC2's own timeout, or for good if that SC2 is only frozen (99 s seen). Until 2026-12-27 the waiting player saw nothing of that.
 
-**Why SC2's own window does not appear.** It opens *Waiting for Players* for a player too, 4 s after the last turn, and hides it at once: its routine for showing any dialog ends with "started with `-listen`? then hide it" (value at RVA `0x3A07B80`; read only, build 98745). A player's SC2 needs `-listen` for the API. A spectator's SC2 has that value cleared by its helper, so there the window stays. The tunnel, its pings and the number of members have no part in this: the player's SC2 does put the silent player on its own list.
+**Why SC2's own window does not appear by itself.** SC2 opens *Waiting for players* for a player too, 4 s after the last turn, and hides it within about 2 ms: its routine for showing any dialog ends with "started with `-listen`? then hide it" (value at RVA `0x3A07B80`, build 98745). A player's SC2 needs `-listen` for the API. No setting avoids this (the API's address and the value that hides dialogs are the same variable), and no packet can.
 
-- **No setting avoids it:** the address the API listens on and the value that hides dialogs are the same variable.
-- **No packet can either:** SC2 has noticed the silence already.
-- **Showing it would take the spectators' memory write in the players' SC2.** Not done; it needs its own decision. The least risky form: clear the value only while the match stands still, and restore it when turns come again. Risks: 63 places in SC2 ask for it, among them the API itself and the result screen, so losing the result or the replay is possible; and the window has a button to drop the other player, which would end a match that could still recover.
-- **SC2 has no "you are losing the connection" of its own for such a match** that we could find. Its window names whoever is missing, so each side would read the other's name. Its separate *Disconnected* dialog was found in code that looks like the Battle.net connection (not confirmed), and `-listen` would hide that one too.
+**How the app lets it open.** SC2 asks for the value only at the moment of opening, and tries again and again while the match stands still. So `waiting-window` clears it, waits until the window is open and stays open, and puts it back: 23 to 28 ms in the live tests. The window then stays, counts down, offers `Drop!` at 0 and closes by itself when turns come again. All of that is SC2's own.
 
-**What the app does.** [connectionHealth.js](../src/net/connectionHealth.js) runs on each player's PC, in normal and resumed matches alike, and draws a few lines into its own SC2 through the API (`RequestDebug`, text only). That is part of SC2's picture, so it shows in exclusive full screen; the browser shows the same.
+- **Trigger:** the health monitor below, never SC2 itself. Per stall one try, and one more after 5 s if the window did not open.
+- **Checked first:** build and SHA-256, a player's match (API state 5), the expected kind of value, the window object, and 150 ms without a game loop. Otherwise nothing is written.
+- **Put back** when the window is open, when the match moves or ends, on any error, and after 1 s at the latest. If the helper is killed in between, the app starts a second one that only restores (up to 3 tries); it knows the value because the helper announces it before the write.
+- **Leaving, result, replay, Stop and Quit App wait** until the value is back (`WaitingWindow.settle`). If the app itself dies, the helper still finishes.
+- **Never leave it cleared:** then the API is not told that the match has ended (no result, no replay), after a surrender SC2 goes on to its Battle.net login, and it crashed once on the result screen.
+
+**What the window means.** It names whoever is missing. In a cut connection each side therefore reads the other's name, which blames nobody in particular; after a Rehost it is the name from the replay. SC2 has no "you are losing the connection" for such a match, so the app adds its own line for that. The window lists no spectators and no Virtual Observer. Its countdown starts at about 45 s and goes on over several interruptions. **`Drop!` is a real choice for the player:** it ends the match as a Victory, also one that could still have recovered.
+
+**What the app does.** [connectionHealth.js](../src/net/connectionHealth.js) runs on each player's PC, in normal and resumed matches alike. It has SC2's window opened as above. **Only if that fails** it draws a few lines into its own SC2 through the API (`RequestDebug`, text only), never both. One exception: if this PC itself is cut off, "This PC has lost its network. Check your cable or Wi-Fi." stands above the window. Both are part of SC2's picture, so they show in exclusive full screen. The browser always shows the full text:
 
 | Shown | From what this PC sees |
 |---|---|
@@ -182,13 +189,16 @@ SC2 runs in lockstep: if one side is silent, the other stands still until SC2's 
 | `WAITING FOR PLAYERS`, "The match is waiting." | None of these is certain |
 | `NOT RESPONDING` (browser only) | This PC's SC2 does not answer. A frozen game cannot draw |
 
+- This PC's own network counts as lost only if its address towards the other PC was known before the cut and is now gone or another one. It is looked up every 10 s; a look-up made after the cut does not count.
 - Shown after 4 s without turns, with the time that has passed; gone within a second once turns come again. It asks nobody, sends nothing to the other PC and works without internet.
 - It ends no match and gives nobody the victory. SC2 still decides that.
 - No false alarm from: loading and the start (both sides must have played for a second first), a pause and the 3-2-1 (turns go on), spikes below 4 s, this app itself standing still (it counts anew), and a normal end or surrender.
-- **Not covered:** two players on one PC in a normal match (no tunnel, so nothing to look at), and a PC that is frozen as a whole.
+- **Not covered:** two players on one PC in a normal match (no tunnel, so nothing to look at), and a PC that is frozen as a whole. While this PC's own SC2 does not answer, no window is tried.
 - **How long a cut may last:** a cut of 14 s was healed with nothing lost, on one PC. If the lobby connection breaks too, the app ends the tunnel and SC2 the match ([why](ROADMAP.md#what-a-running-match-needs-from-the-lobby)).
 
 Checked live on one PC through real tunnels, 2026-12-27, in a normal and a resumed match: connection cut with both games responsive, one game frozen, one game ended by force. The lost network was simulated.
+
+The window, same day, real app code: normal match, rematch and Rehost; cut and frozen opponent, several in a row; with a live spectator (normal match: window opened by hand, because two players on one PC have no tunnel then); input of host and Guest, Guest unlock, surrender, results and replays afterwards; helper killed while the value was cleared, also together with Stop and with Quit App: SC2 was told to leave only after the value was back. **Not tested:** two PCs, a real cable, sound.
 
 ### Resuming a replay
 
@@ -359,12 +369,14 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 | `turn-interval` | 4 bytes, heap, once before match init; at 150 ms turns also 4 bytes, `.data`, once after it ([pacing](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)) | Yes |
 | `resume-match` | Loops per turn, turn buffer, realtime byte; before live play also turn length and turn timer: `.data` and heap, each up to 4 bytes. All 8 state checks of `profiles.json` must pass before every write; old values are checked, new ones read back, a partly failed write is undone, and after a failure it writes nothing more | Yes |
 | `resume-view` | The observer role; loops per turn, turn buffer, realtime byte; replay flag off and takeover flag on; API state 6 to 3, `-listen` value (or a render flag), Guest unlock; turn length and turn timer. Same rules as `resume-match` | All but the role |
+| `waiting-window` | `-listen` value, `.data`, 4 bytes: to 0 and back within 1 s. Everything else is only read | No: SC2 has to open the window meanwhile |
 | `observer-gate` | 3 bytes, `.data` and heap, plus the `turn-interval` writes | Yes |
 | `observer-attach` | Role, API state, `-listen` value (or a render flag), then the Guest unlock | Unlock and turn length only: suspending could miss the role window of a few ms |
 
 `observer-attach` and, once live, `resume-view` stay resident and repeat their view and input writes if the engine undoes them. The other subcommands exit when done.
 
 ### Fair play
+- `waiting-window` shows the player only what SC2 itself would show without `-listen`. It changes nothing in the match.
 - The writes do not touch fog of war, vision, units, resources or random numbers.
 - Both players must use the same turn length. It changes input delay equally for both.
 - A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. Only a Caster's camera leaves it, as position, zoom, pitch and rotation. The lobby host decodes it, accepts only plain camera events and builds a new one from the values. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.

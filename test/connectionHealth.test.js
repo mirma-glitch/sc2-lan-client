@@ -234,21 +234,30 @@ test('an SC2 that refuses the text is asked again, never twice at once', async (
   assert.equal(most, 1);
 });
 
-test('our own network: only if the way to the other PC was there and is gone or another one', async () => {
-  let address = '10.0.0.1';
-  const { states, tick } = notice({ route: async () => address });
-  await tick(null);
-  await tick({ kind: 'link', seconds: 6 });
-  await tick({ kind: 'link', seconds: 6 });
-  assert.equal(states.at(-1).routeLost, false);
-  address = null;
-  await tick({ kind: 'link', seconds: 7 });
-  await tick({ kind: 'link', seconds: 7 });
-  assert.equal(states.at(-1).routeLost, true);
-
-  const never = notice({ route: async () => null });
-  for (let i = 0; i < 4; i++) await never.tick({ kind: 'link', seconds: i });
-  assert.equal(never.states.at(-1).routeLost, false);
+test('our own network: only if the way to the other PC was there and is gone or another one', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const cut = async (address, { checks = [1000], at = 20000, seconds = 6 } = {}) => {
+    now = 0;
+    const own = { address: '10.0.0.1' };
+    const { states, tick } = notice({ route: async () => own.address });
+    for (const time of checks) { // the last ones may already see the cut
+      now = time;
+      if (time >= at) own.address = address;
+      await tick(null);
+    }
+    own.address = address;
+    now = at + seconds * 1000 + 100;
+    await tick({ kind: 'link', seconds });
+    await tick({ kind: 'link', seconds });
+    return states.at(-1).routeLost;
+  };
+  assert.equal(await cut('10.0.0.1'), false);
+  assert.equal(await cut(null), true);
+  assert.equal(await cut('192.168.7.7'), true, 'another adapter');
+  assert.equal(await cut(null, { checks: [1000, 12000, 22500] }), true, 'a check between the cut and the notice');
+  assert.equal(await cut('10.0.0.1', { checks: [1000, 12000, 22500] }), false);
+  assert.equal(await cut(null, { checks: [22500] }), false, 'never seen while all was well');
 });
 
 test('the way to a PC is found without sending anything', async () => {

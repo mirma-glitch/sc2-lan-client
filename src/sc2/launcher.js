@@ -12,6 +12,7 @@ const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, 
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { ResultScreen, GameClock, DEFAULT_PORT, whereIs } = require('./resultScreen');
 const { StallNotice } = require('../net/connectionHealth');
+const { WaitingWindow } = require('./waitingWindow');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
 // Once the player has left the result screen or pressed Stop, SC2 has to be gone within 5 seconds: in
@@ -190,6 +191,7 @@ class SC2MatchRunner extends EventEmitter {
     this.link = null; // { lastSentAt }: the tunnel that this SC2's match goes through, if any
     this.peerName = null; // the other player, for messages
     this._stall = null; // StallNotice of a match through a tunnel
+    this._waiting = null; // WaitingWindow for it
     this._clockPorts = [DEFAULT_PORT];
     this._clock = null;
     this._turnAbort = null; // AbortController of the running turn-interval helper
@@ -628,15 +630,30 @@ class SC2MatchRunner extends EventEmitter {
     return payload;
   }
 
+  _createWaitingWindow(opts) { return new WaitingWindow(opts); }
+
+  /** Nothing may end the match, or ask SC2 about its end, while its -listen value is cleared. */
+  async _settleNotice() {
+    this._stall?.stop();
+    await this._waiting?.settle();
+  }
+
   /** Tells this player, in the game itself, why it stands still. Players on one PC have no tunnel to watch. */
   _watchConnection() {
     if (!this.link?.health) return;
     this._answeredAt = Date.now();
+    const { proc } = this;
+    this._waiting = this._createWaitingWindow({
+      pid: proc?.pid,
+      baseBuild: this._activeBaseBuild,
+      alive: () => Boolean(proc?.pid) && (proc.exitCode ?? null) === null && (proc.signalCode ?? null) === null,
+    });
     this._stall = new StallNotice({
       link: this.link,
       peerName: this.peerName,
-      draw: (lines) => this.client.drawText(lines.map((text, i) => ({
-        text, x: 0.36, y: 0.08 + i * 0.04, size: i ? 18 : 22, color: i ? [255, 255, 255] : [255, 210, 60],
+      openWindow: () => this._waiting.open(),
+      draw: (lines, { above }) => this.client.drawText(lines.map((text, i) => ({
+        text, x: above ? 0.31 : 0.36, y: (above ? 0.02 : 0.08) + i * 0.04, size: i || above ? 18 : 22, color: i ? [255, 255, 255] : [255, 210, 60],
       }))),
       sc2Answers: () => Date.now() - this._answeredAt < SC2_SILENT_MS,
       onChange: (state) => this.emit('connection', state),
@@ -693,7 +710,7 @@ class SC2MatchRunner extends EventEmitter {
   async _finishMatch({ mapName, autoSaveReplay, myPlayerId }) {
     const { client } = this;
     this.timing?.end(); // what follows is not the match any more
-    this._stall?.stop();
+    await this._settleNotice();
     let results = [];
     try {
       const obsResp = await this._unlessStopped(client.observation({}, RESULT_MS)); // only now: later it can crash SC2
@@ -885,6 +902,7 @@ class SC2MatchRunner extends EventEmitter {
     this._requestStop();
     if (this._finishing) return this._finishing; // it closes SC2 and reports the result
     this._endedEmitted = true;
+    await this._settleNotice();
     if (this.client && !this.client.closed) {
       try {
         await this.client.leaveGame(LEAVE_MS);
@@ -913,6 +931,8 @@ class SC2MatchRunner extends EventEmitter {
     this._activeIsGuest = false;
     this._stall?.stop();
     this._stall = null;
+    this._waiting?.settle();
+    this._waiting = null;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;

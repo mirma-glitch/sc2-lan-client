@@ -67,7 +67,7 @@ The `realtime` flags are not the cause: `0x043C6361` and `0x043C6AF1` are both 1
 - **Output:** JSON lines: any number of `{"type":"event",...}`, then one `{"type":"result","ok":...}`.
 - **Exit codes:** 0 ok; 1 refused (arguments, build, process name or no `-listen`); 2 codec slot unknown or not set up yet; 3 a value was not as expected (flag copies disagree, turn length not applied, observer step missed); 4 SHA-256 mismatch; 5 Win32 error; 70 helper bug.
 - **Addresses** come only from `profiles.json`. Never change them or the SHA-256 without approval.
-- **New subcommand:** add a module with `add_arguments(parser)` and `run(args, emit)`, and one line in `COMMANDS` in `main.py`. Get process access only through `sc2mem.open_sc2()`. Two helpers must never touch the same SC2 at once.
+- **New subcommand:** add a module with `add_arguments(parser)` and `run(args, emit)`, and one line in `COMMANDS` in `main.py`. Get process access only through `sc2mem.open_sc2()`. Two helpers must never touch the same SC2 at once. One exception: `waiting-window` may meet the unlock watchdog, because it writes only the `-listen` value, which that one never touches, and never suspends SC2.
 
 ## 5. In the app
 

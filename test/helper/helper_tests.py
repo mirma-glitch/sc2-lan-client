@@ -19,6 +19,7 @@ import observer_gate  # noqa: E402
 import resume_match  # noqa: E402
 import sc2mem  # noqa: E402
 import turn_interval  # noqa: E402
+import waiting_window  # noqa: E402
 from sc2mem import HelperError  # noqa: E402
 
 BASE = 0x7FF600000000
@@ -259,6 +260,54 @@ class ObserverApi(TimedApi):
     def slow(self, seconds):
         for _ in range(max(1, round(seconds * 1000))):
             self.sleep()
+
+
+UI, WINDOW = 0x40000000, 0x41000000
+FLAG = WINDOW + PROFILE["offWindowVisible"]
+LOOP = BASE + PROFILE["rvaNetGame"] + PROFILE["offLoop"]
+
+
+class WindowApi(FakeApi):
+    """A match that stands still at loop 500. SC2 tries to open its window all the time and hides it while -listen is set."""
+
+    def __init__(self, image, opens_after=0.05, script=lambda api: None, **kw):
+        super().__init__(image, **kw)
+        self.mem = {LISTEN: u32(0x39), STATE: u32(5), LOOP: u32(500), FLAG: b"\x02",
+                    BASE + PROFILE["rvaGameUi"]: struct.pack("<Q", UI), UI: struct.pack("<Q", BASE + PROFILE["rvaGameUiType"]),
+                    UI + PROFILE["offWaitingWindow"]: struct.pack("<Q", WINDOW)}
+        self.opens_after, self.script = opens_after, script
+        self.now, self.cleared_at, self.cleared_for = 0.0, None, 0
+        self.writes, self.events, self.break_reads = [], [], False
+
+    @property
+    def cleared(self):
+        return self.mem[LISTEN] == u32(0)
+
+    def emit(self, name, **fields):
+        self.events.append({"event": name, **fields, "writes": len(self.writes)})
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.script(self)
+        if self.cleared and self.opens_after is not None and self.now - self.cleared_at >= self.opens_after:
+            self.mem[FLAG] = b"\x03"
+
+    def read(self, handle, address, size):
+        if self.break_reads and self.cleared and address == FLAG:
+            raise HelperError(sc2mem.EXIT_WIN32, "ReadProcessMemory failed")
+        return super().read(handle, address, size)
+
+    def write(self, handle, address, data):
+        self.frozen = True
+        try:
+            super().write(handle, address, data)
+        finally:
+            self.frozen = False
+        self.writes.append((address, int.from_bytes(data, "little")))
+        if self.cleared:
+            self.cleared_at = self.now
+        else:
+            self.cleared_for = self.now - self.cleared_at if self.cleared_at is not None else 0
 
 
 class HelperTest(unittest.TestCase):
@@ -574,6 +623,83 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(ctx.exception.fields["status"], "verify_failed")
         self.assertNotIn("turn", api.names())
 
+    def test_waiting_window_clears_only_until_it_is_open(self):
+        for opens_after in (0, 0.2):
+            api = WindowApi(self.image, opens_after=opens_after)
+            res = self.window(api)
+            self.assertEqual((res["status"], api.writes), ("open", [(LISTEN, 0), (LISTEN, 0x39)]))
+            self.assertEqual(api.events, [{"event": "clearing", "value": 0x39, "writes": 0}], "announced before it is gone")
+            self.assertLess(api.cleared_for, opens_after + 0.04)
+            self.assertNotIn("suspend", api.calls)
+
+    def test_waiting_window_never_leaves_the_value_cleared(self):
+        cases = {
+            "not_opened": {"opens_after": None},
+            "moving": {"opens_after": None, "script": lambda api: api.cleared and api.mem.update({LOOP: u32(501)})},
+        }
+        for status, kw in cases.items():
+            api = WindowApi(self.image, **kw)
+            self.assertEqual((self.window(api)["status"], api.mem[LISTEN]), (status, u32(0x39)))
+            self.assertLessEqual(api.cleared_for, 1.01)
+        ended = WindowApi(self.image, opens_after=None, script=lambda api: api.cleared and api.mem.update({STATE: u32(8)}))
+        self.assertEqual((self.window(ended)["status"], ended.mem[LISTEN]), ("moving", u32(0x39)))
+        self.assertLess(ended.cleared_for, 0.01, "the match is ending")
+
+        for fail_write in (1, 2, 3):  # a write that fails, also the one that puts it back
+            api = WindowApi(self.image, fail_write=fail_write)
+            try:
+                self.window(api)
+            except HelperError:
+                pass
+            self.assertEqual(api.mem[LISTEN], u32(0x39), fail_write)
+
+        api = WindowApi(self.image)
+        api.break_reads = True  # any error while it is cleared
+        with self.assertRaises(HelperError):
+            self.window(api)
+        self.assertEqual(api.mem[LISTEN], u32(0x39))
+
+    def test_waiting_window_touches_nothing_unless_the_match_stands_still(self):
+        def broken(change):
+            api = WindowApi(self.image)
+            api.mem.update(change)
+            return api
+        running = WindowApi(self.image, script=lambda api: api.mem.update({LOOP: u32(500 + int(api.now * 22))}))
+        self.assertEqual((self.window(running)["status"], running.writes), ("moving", []))
+        shown = broken({FLAG: b"\x01"})
+        self.assertEqual((self.window(shown)["status"], shown.writes), ("open", []))
+        for status, change in (("not_playing", {STATE: u32(8)}), ("listen_unknown", {LISTEN: u32(0)}), ("listen_unknown", {LISTEN: u32(0x5000)}),
+                               ("window_unknown", {UI: struct.pack("<Q", 0x99)}), ("window_unknown", {UI + 0xD40: bytes(8)})):
+            api = broken(change)
+            with self.assertRaises(HelperError) as ctx:
+                self.window(api)
+            self.assertEqual((ctx.exception.fields["status"], api.writes), (status, []))
+
+    def test_waiting_window_is_not_fooled_by_the_moment_before_sc2_hides_it(self):
+        def flash(api):  # 2 ms open, 5 ms hidden, whatever -listen is
+            api.mem[FLAG] = b"\x03" if round(api.now * 1000) % 7 < 2 else b"\x02"
+        api = WindowApi(self.image, opens_after=None, script=flash)
+        api.mem[FLAG] = b"\x03"
+        self.assertEqual((self.window(api)["status"], api.mem[LISTEN]), ("not_opened", u32(0x39)))
+        self.assertEqual(api.writes, [(LISTEN, 0), (LISTEN, 0x39)])
+
+    def test_waiting_window_restore_after_a_killed_helper(self):
+        for found, writes in ((0, [(LISTEN, 0x39)]), (0x39, [])):
+            api = WindowApi(self.image)
+            api.mem[LISTEN] = u32(found)
+            with sc2mem.open_sc2(42, self.profile, writable=True, api=api) as sc2:
+                waiting_window.WaitingWindow(sc2, self.profile).restore(0x39, api.sleep)
+            self.assertEqual(api.writes, writes)
+        api = WindowApi(self.image)
+        api.mem[LISTEN] = u32(0x77)  # not ours: leave it
+        with sc2mem.open_sc2(42, self.profile, writable=True, api=api) as sc2, self.assertRaises(HelperError) as ctx:
+            waiting_window.WaitingWindow(sc2, self.profile).restore(0x39, api.sleep)
+        self.assertEqual((ctx.exception.fields["status"], api.writes), ("restore_failed", []))
+
+    def window(self, api):
+        with sc2mem.open_sc2(42, self.profile, writable=True, api=api) as sc2:
+            return waiting_window.WaitingWindow(sc2, self.profile).show(api.emit, clock=lambda: api.now, sleep=api.sleep)
+
     def cli(self, *argv):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -589,6 +715,7 @@ class HelperTest(unittest.TestCase):
                      ("turn-interval", "--pid", "1", "--build", "98745", "--turn-ms", "125"),
                      ("turn-interval", "--pid", "1", "--build", "98745", "--turn-ms", "62"),
                      ("observer-gate", "--pid", "1", "--build", "98745"),
+                     ("waiting-window", "--pid", "1", "--build", "98745", "--restore", "0"),
                      ("observer-attach", "--pid", "1", "--build", "98745", "--turn-ms", "50")):
             code, res = self.cli(*argv)
             self.assertEqual((code, res["ok"], res["code"]), (1, False, 1), argv)

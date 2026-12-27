@@ -10,6 +10,8 @@ const STALL_MS = 4000; // as long as SC2 itself waits before it shows its own wi
 const HEARD_MS = 3000; // the peer's app is there: it sends a ping every 2 s
 const LOST_MS = 5000; // two pings in a row are missing
 const ROUTE_MS = 10000;
+const WINDOW_TRIES = 2; // per stall
+const WINDOW_AGAIN_MS = 5000;
 
 const IDLE_OPS = new Set([OP.KEEPALIVE, OP.KEEPALIVE_REPLY]);
 
@@ -159,28 +161,34 @@ function describe({ kind, seconds }, peerName) {
   }[kind];
 }
 
+// SC2's window names whoever is missing, so here it names the other player although this PC is cut off.
+const OWN_NETWORK_HINT = ['This PC has lost its network.', 'Check your cable or Wi-Fi.'];
+
 /**
  * Watches one match on a player's PC and shows a stall inside SC2 itself, so that it is seen in full
- * screen too. SC2 has a window of its own for this, but hides every dialog while it runs with
- * -listen, which the API needs; the text is drawn through that API instead.
+ * screen too: with SC2's own "Waiting for players" window, or, if that does not open, with a few lines
+ * of text drawn through SC2's API. Never both, except for the hint that this PC itself is cut off.
  */
 class StallNotice {
   /**
    * @param {object} o.link  the SC2Tunnel
-   * @param {(lines: string[]) => Promise} o.draw  into the local SC2; no lines: clears them
+   * @param {(lines: string[], o: { above: boolean }) => Promise} o.draw  into the local SC2; no lines: clears them.
+   *   above: at the top, clear of SC2's window
+   * @param {() => Promise<string>} [o.openWindow]  SC2's own window: 'open', or why it is not
    * @param {() => boolean} o.sc2Answers
    * @param {(state: object|null) => void} o.onChange
    */
-  constructor({ link, peerName, draw, sc2Answers, onChange = () => {}, route = routeTo }) {
-    Object.assign(this, { link, peerName, _draw: draw, _sc2Answers: sc2Answers, _onChange: onChange, _route: route });
+  constructor({ link, peerName, draw, sc2Answers, openWindow = async () => 'none', onChange = () => {}, route = routeTo }) {
+    Object.assign(this, { link, peerName, _draw: draw, _sc2Answers: sc2Answers, _openWindow: openWindow, _onChange: onChange, _route: route });
     this.state = null;
-    this._home = null; // our own address while all was well
+    this._homes = []; // our own address while all was well, the last two checks: { address, at }
     this._routeLost = false;
     this._routeAt = -Infinity;
     this._asking = false;
     this._drawing = false;
     this._shown = '';
     this._timer = null;
+    this._window = null; // of the present stall: { tries, failedAt, open, asking }
   }
 
   start() {
@@ -192,38 +200,65 @@ class StallNotice {
   tick() {
     const { link } = this;
     const state = link.health.tick({ pings: Boolean(link.directUdpReady || link.closed), sc2Answers: this._sc2Answers(), routeLost: this._routeLost });
-    this._checkRoute(state !== null);
+    this._checkRoute(state);
     if (state?.kind !== this.state?.kind || state?.seconds !== this.state?.seconds) {
       this.state = state;
       this._onChange(state && { ...state, lines: describe(state, this.peerName) });
     }
+    this._askForWindow();
     this._show();
+  }
+
+  /** SC2 closes its window by itself. Each stall needs a new one. */
+  async _askForWindow() {
+    if (!this.state) { this._window = null; return; }
+    if (this.state.kind === 'own_game') return; // a frozen SC2 opens nothing
+    const w = this._window ??= { tries: 0, failedAt: null, open: false, asking: false };
+    if (w.open || w.asking || w.tries >= WINDOW_TRIES || (w.failedAt !== null && performance.now() - w.failedAt < WINDOW_AGAIN_MS)) return;
+    w.asking = true;
+    w.tries += 1;
+    try {
+      w.open = await this._openWindow() === 'open';
+    } catch { /* the text is there */ }
+    w.asking = false;
+    if (!w.open) w.failedAt = performance.now();
+    if (this._window === w) this._show();
+  }
+
+  /** What to draw now. While the first try runs, nothing: SC2's window is the better notice. */
+  _lines() {
+    const { state, _window: w } = this;
+    if (!state || state.kind === 'own_game') return [];
+    if (w?.open) return state.kind === 'own_network' ? OWN_NETWORK_HINT : [];
+    return w && w.failedAt === null ? [] : describe(state, this.peerName);
   }
 
   /** One request at a time: a frozen SC2 must not collect them. */
   async _show() {
-    const lines = this.state && this.state.kind !== 'own_game' ? describe(this.state, this.peerName) : [];
+    const lines = this._lines();
     const text = lines.join('\n');
     if (this._drawing || text === this._shown) return;
     this._drawing = true;
     try {
-      await this._draw(lines);
+      await this._draw(lines, { above: Boolean(this._window?.open) });
       this._shown = text;
     } catch { /* the next tick tries again */ } finally {
       this._drawing = false;
     }
   }
 
-  async _checkRoute(stalled) {
+  async _checkRoute(state) {
     const now = performance.now();
     const peer = this.link.remoteUdpPeer;
-    if (this._asking || !peer?.address || (!stalled && now - this._routeAt < ROUTE_MS)) return;
+    if (this._asking || !peer?.address || (!state && now - this._routeAt < ROUTE_MS)) return;
     this._asking = true;
     this._routeAt = now;
     try {
       const address = await this._route(peer);
-      if (!stalled) this._home = address;
-      this._routeLost = stalled && this._home !== null && address !== this._home;
+      if (!state) this._homes = [{ address, at: now }, ...this._homes.slice(0, 1)];
+      // A stall is known only seconds after the cut, so the last check may already have seen the cut.
+      const home = state && this._homes.find(({ at }) => at < now - (state.seconds + 1) * 1000);
+      this._routeLost = Boolean(home?.address) && address !== home.address;
     } catch { /* unknown */ } finally {
       this._asking = false;
     }
