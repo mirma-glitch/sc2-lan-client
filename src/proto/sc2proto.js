@@ -304,6 +304,29 @@ function encodeRequestWarmstartGame({ replayData, playerId, disableFog = false, 
   ]);
 }
 
+function fieldFloat(fieldNumber, value) {
+  const buf = Buffer.alloc(4);
+  buf.writeFloatLE(value);
+  return Buffer.concat([encodeTag(fieldNumber, 5), buf]);
+}
+
+/**
+ * RequestDebug with one draw command. Only this PC's SC2 shows it; nothing of it enters the match.
+ * Each draw replaces the one before, so no lines means none. `x`, `y`: 0 to 1 of the screen.
+ * Fair play: a few lines of plain text on the screen are all of RequestDebug that this app can encode.
+ * No other debug command may ever be added, nor text or shapes at a place in the game world.
+ */
+function encodeRequestDrawText({ lines }) {
+  if (lines.length > 6 || !lines.every(({ text }) => /^[\x20-\x7e]{1,60}$/.test(text))) throw new RangeError('not a short text');
+  const texts = lines.map(({ text, x, y, size, color: [r, g, b] }) => fieldMessage(1, Buffer.concat([
+    fieldMessage(1, Buffer.concat([fieldVarint(1, r), fieldVarint(2, g), fieldVarint(3, b)])),
+    fieldString(2, text),
+    fieldMessage(3, Buffer.concat([fieldFloat(1, x), fieldFloat(2, y)])),
+    fieldVarint(5, size),
+  ])));
+  return fieldMessage(1, fieldMessage(1, Buffer.concat(texts)));
+}
+
 function encodeRequest(payload, id) {
   const parts = [];
   if (payload.createGame) {
@@ -331,6 +354,8 @@ function encodeRequest(payload, id) {
     parts.push(fieldMessage(23, encodeRequestWarmstartGame(payload.warmstartGame)));
   } else if (payload.takeOver) {
     parts.push(fieldMessage(24, Buffer.alloc(0)));
+  } else if (payload.drawText) {
+    parts.push(fieldMessage(20, encodeRequestDrawText(payload.drawText)));
   } else if (payload.ping) {
     parts.push(fieldMessage(19, Buffer.alloc(0)));
   }

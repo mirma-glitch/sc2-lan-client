@@ -124,6 +124,11 @@ class SC2Client extends EventEmitter {
     return this.request({ ping: true }, timeoutMs);
   }
 
+  /** Text over the game, on this PC only. It stays until the next call; no lines clear it. */
+  drawText(lines, timeoutMs = 3000) {
+    return this.request({ drawText: { lines } }, timeoutMs);
+  }
+
   createGame(opts) {
     return this.request({ createGame: opts }, 60000);
   }

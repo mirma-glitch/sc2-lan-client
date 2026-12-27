@@ -21,6 +21,7 @@ One pair of players has played over the internet with the current networking (ab
 - **Result screen** (checked live on one PC: AI, two players, Rehost, spectators, immediate rematches): still to do on two PCs ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
 - **A crash during a match** (checked live on one PC by ending SC2: Host, Guest and both, normal and resumed, with a live spectator; [rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)): on two PCs still to do, also a PC that loses power, an app that is closed, and a network that breaks between the players, where each side may record a Victory.
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
+- **A connection that breaks** ([notice](ARCHITECTURE_AND_SAFETY.md#when-a-match-stands-still)): pull the cable or turn off the Wi-Fi on one PC, for 5, 15 and 60 s. Does the right side read that its own network is gone, does play go on, and when does the lobby connection give up?
 - **Even motion at 150 ms turns:** built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: motion, speed and input delay by hand at 170-275 ms RTT.
 - **Timing reports** from one normal and one resumed match, then one with a spectator (step 1 of the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active)).
 - **A 20-minute match with spectators:** the last open point of the [Virtual Observer plan](VIRTUAL_OBSERVER_PLAN.md), whose phases 1 to 4 are built.
@@ -98,6 +99,17 @@ One way of recording and rebuilding a match for three features:
 **Everywhere**
 - Fully local. No hosted service is needed.
 - To be examined: use the same records in the [timing simulator](#milestone-a-dedicated-timing-simulator).
+
+### What a running match needs from the lobby
+
+For automatic reconnect: today the tunnel lives and dies with the lobby connection.
+
+| | LAN / direct lobby | Global lobby |
+|---|---|---|
+| SC2's turns travel | over the **lobby's WebSocket** (TCP) | over the tunnel's own reliable UDP link |
+| Lobby connection lost during a match | Both apps end the tunnel; SC2 then ends the match | The connection comes back by itself while the match runs, and the match goes on |
+
+So a direct game connection could survive the loss of the lobby in principle, and in Global lobbies it already does for a while. In LAN lobbies it cannot, because it *is* the lobby connection. What is in the way there: the turns would need the reliable UDP link (or a TCP link of their own), the lobby would have to keep a lost player's seat during a match instead of freeing it, and the player would have to come back to it with a ticket. The lobby is really needed only for: a new address of a player, results of a resumed match (`sc2_won`, `sc2_closed`), and spectators.
 
 ### Technical uncertainties
 

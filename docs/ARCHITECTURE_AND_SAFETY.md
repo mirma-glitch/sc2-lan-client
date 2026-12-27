@@ -41,6 +41,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/net/viewerFeed.js](../src/net/viewerFeed.js) | On the viewer's PC: imitates both players and `LeadObs` towards the viewer's SC2, on ports from 5740 up; reads the Caster's camera |
 | [src/net/countdownLock.js](../src/net/countdownLock.js) | Makes a spectator's SC2 leave the 3-2-1 in the same turn as the players |
 | [src/net/timingController.js](../src/net/timingController.js) | The timing of one match on one PC, for a player or a spectator: agreed turn, phase, delivery rules ([below](#match-timing)) |
+| [src/net/connectionHealth.js](../src/net/connectionHealth.js) | On each player's PC: why the match stands still, and the notice about it inside SC2 ([below](#when-a-match-stands-still)) |
 | [src/net/playerShadow.js](../src/net/playerShadow.js) | Optional report on what adaptive timing would do for a player; changes nothing |
 | [src/net/viewerPacer.js](../src/net/viewerPacer.js) | Decides when a spectator's SC2 gets its next turn, for even motion, in normal and resumed matches |
 | [src/liveViewer.js](../src/liveViewer.js) | One live view on the viewer's PC: stream, feed and SC2 together |
@@ -109,7 +110,7 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 
 | Who | What happens |
 |---|---|
-| Survivor | SC2 waits for the lost player until its own timeout (14 to 32 s measured on one PC), then shows its own Victory. Match history: Victory. Replay saved, except in a resumed match, which never has one |
+| Survivor | SC2 shows `PLAYER DISCONNECTED`, waits for the lost player until its own timeout (14 to 32 s measured on one PC), then shows its own Victory. Match history: Victory. Replay saved, except in a resumed match, which never has one |
 | Crashed player | Match history: Closed, no replay |
 | Spectators | Play to the last turn, wait with the survivor, then get the same Victory in SC2 |
 | Lobby | Open again at once if the lobby host's SC2 crashed, else with the survivor's result. Everybody has to click Ready again |
@@ -158,6 +159,36 @@ Measured on one PC, 2026-12-27: from the click until the process is gone 3.1 to 
 **The same ports again:** the last match's Guest SC2 dials the observer's port once more when its observer is gone. A Virtual Observer that has not begun yet therefore forgets a Guest connection that closes, and takes the next one.
 
 **A new match** first closes an SC2 that is still open on this PC (`_closeOldSc2` in `server.js`) and waits for it; so does a live view. What an older match still reports only reaches the history: its events count only while its runner is the current one, and in the lobby only with the current `launchId`. Closing the console or Ctrl+C on the result screen saves the replay and closes SC2 first.
+
+### When a match stands still
+
+SC2 runs in lockstep: if one side is silent, the other stands still until SC2's own timeout, or for good if that SC2 is only frozen (99 s seen). Until 2026-12-27 the waiting player saw nothing of that.
+
+**Why SC2's own window does not appear.** It opens *Waiting for Players* for a player too, 4 s after the last turn, and hides it at once: its routine for showing any dialog ends with "started with `-listen`? then hide it" (value at RVA `0x3A07B80`; read only, build 98745). A player's SC2 needs `-listen` for the API. A spectator's SC2 has that value cleared by its helper, so there the window stays. The tunnel, its pings and the number of members have no part in this: the player's SC2 does put the silent player on its own list.
+
+- **No setting avoids it:** the address the API listens on and the value that hides dialogs are the same variable.
+- **No packet can either:** SC2 has noticed the silence already.
+- **Showing it would take the spectators' memory write in the players' SC2.** Not done; it needs its own decision. The least risky form: clear the value only while the match stands still, and restore it when turns come again. Risks: 63 places in SC2 ask for it, among them the API itself and the result screen, so losing the result or the replay is possible; and the window has a button to drop the other player, which would end a match that could still recover.
+- **SC2 has no "you are losing the connection" of its own for such a match** that we could find. Its window names whoever is missing, so each side would read the other's name. Its separate *Disconnected* dialog was found in code that looks like the Battle.net connection (not confirmed), and `-listen` would hide that one too.
+
+**What the app does.** [connectionHealth.js](../src/net/connectionHealth.js) runs on each player's PC, in normal and resumed matches alike, and draws a few lines into its own SC2 through the API (`RequestDebug`, text only). That is part of SC2's picture, so it shows in exclusive full screen; the browser shows the same.
+
+| Shown | From what this PC sees |
+|---|---|
+| `CONNECTION LOST`, "No signal from X. It may be either connection." | No turns, and nothing at all from the other PC for 5 s |
+| `CONNECTION LOST`, "This PC has lost its network." | The same, and this PC's own way to the other one is gone or has changed |
+| `WAITING FOR PLAYERS`, "Waiting for X" | No turns, but X's app still answers, and X's SC2 owes a turn |
+| `PLAYER DISCONNECTED` | X's app reports that its SC2 closed the match link (a crash, or ended by hand) |
+| `WAITING FOR PLAYERS`, "The match is waiting." | None of these is certain |
+| `NOT RESPONDING` (browser only) | This PC's SC2 does not answer. A frozen game cannot draw |
+
+- Shown after 4 s without turns, with the time that has passed; gone within a second once turns come again. It asks nobody, sends nothing to the other PC and works without internet.
+- It ends no match and gives nobody the victory. SC2 still decides that.
+- No false alarm from: loading and the start (both sides must have played for a second first), a pause and the 3-2-1 (turns go on), spikes below 4 s, this app itself standing still (it counts anew), and a normal end or surrender.
+- **Not covered:** two players on one PC in a normal match (no tunnel, so nothing to look at), and a PC that is frozen as a whole.
+- **How long a cut may last:** a cut of 14 s was healed with nothing lost, on one PC. If the lobby connection breaks too, the app ends the tunnel and SC2 the match ([why](ROADMAP.md#what-a-running-match-needs-from-the-lobby)).
+
+Checked live on one PC through real tunnels, 2026-12-27, in a normal and a resumed match: connection cut with both games responsive, one game frozen, one game ended by force. The lost network was simulated.
 
 ### Resuming a replay
 
@@ -339,6 +370,7 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. Only a Caster's camera leaves it, as position, zoom, pitch and rotation. The lobby host decodes it, accepts only plain camera events and builds a new one from the values. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
 - Players join with `raw: false`: no bot-style observation data. Fog of war is on in every match; only a resumed match's spectator turns it off, in their own SC2.
 - **Typed cheat codes** (four tested on build 98745, 2026-12-27, for resources, vision and damage): they work against the AI. Between two people, also after a Rehost, SC2 treats them as chat: resources did not change on either PC, and fog of war stayed on.
+- **Text in the game:** the [notice for a match that stands still](#when-a-match-stands-still) uses SC2's `RequestDebug`, which can also create units or end a match. This app can encode only one part of it: up to 6 short lines of plain text at a place on the screen. No text in the game world, no shapes, no other debug command; a test keeps it so. The text says nothing about the game itself, only the player's own SC2 shows it, and nothing of it enters the match: in a recorded match both PCs had the same hash in all 227 turns, through two notices, and no command was sent. SC2 showed no cheat message.
 - **There is no comprehensive anti-cheat.** SC2 does not stop every unfair command in a match between two people by itself. This app sends none, but it cannot tell whether the other PC runs a modified app or game. A warning is [planned](ROADMAP.md#milestone-d-competitive-integrity).
 - SC2 takes one API connection at a time. While the app has it, others are refused, web pages included. SC2 does not check the `Origin`, so in the second or so before the app connects, something else on the PC could take the connection; the match would then not start.
 

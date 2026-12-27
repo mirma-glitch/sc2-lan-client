@@ -11,6 +11,7 @@ const { prepareProfile } = require('./settingsProfile');
 const { unlockGuestNativeInput, GuestUnlockWatchdog, formatUnlockResultPayload, describeUnlockFailure } = require('./guestInputUnlock');
 const { DEFAULT_TURN_MS, startTurnInterval, startObserverGate, startObserverAttach } = require('./turnInterval');
 const { ResultScreen, GameClock, DEFAULT_PORT, whereIs } = require('./resultScreen');
+const { StallNotice } = require('../net/connectionHealth');
 const { Race, PlayerType, Difficulty, Status } = require('../proto/sc2proto');
 
 // Once the player has left the result screen or pressed Stop, SC2 has to be gone within 5 seconds: in
@@ -22,6 +23,7 @@ const QUIT_EXIT_MS = 1500; // from then on, to be gone
 const LEAVE_MS = 3000;
 const STOP_SAVE_MS = 3000; // after Stop, a replay that is being saved gets this long
 const STOP_END_MS = 4500; // after Stop, a finished match is closed by then, saving included
+const SC2_SILENT_MS = 4000; // it answers a ping within one frame
 const RESULT_POLL_MS = 500;
 const LEFT_POLL_MS = 125; // once SC2 seems to be black
 const RESULT_PING_MS = 3000;
@@ -186,6 +188,8 @@ class SC2MatchRunner extends EventEmitter {
     this._finishing = null; // from the end of the match until SC2 is gone; never rejects
     this._finished = false; // `ended` has been sent after that
     this.link = null; // { lastSentAt }: the tunnel that this SC2's match goes through, if any
+    this.peerName = null; // the other player, for messages
+    this._stall = null; // StallNotice of a match through a tunnel
     this._clockPorts = [DEFAULT_PORT];
     this._clock = null;
     this._turnAbort = null; // AbortController of the running turn-interval helper
@@ -624,7 +628,24 @@ class SC2MatchRunner extends EventEmitter {
     return payload;
   }
 
+  /** Tells this player, in the game itself, why it stands still. Players on one PC have no tunnel to watch. */
+  _watchConnection() {
+    if (!this.link?.health) return;
+    this._answeredAt = Date.now();
+    this._stall = new StallNotice({
+      link: this.link,
+      peerName: this.peerName,
+      draw: (lines) => this.client.drawText(lines.map((text, i) => ({
+        text, x: 0.36, y: 0.08 + i * 0.04, size: i ? 18 : 22, color: i ? [255, 255, 255] : [255, 210, 60],
+      }))),
+      sc2Answers: () => Date.now() - this._answeredAt < SC2_SILENT_MS,
+      onChange: (state) => this.emit('connection', state),
+    });
+    this._stall.start();
+  }
+
   _startMatchMonitor({ mapName, autoSaveReplay, myPlayerId }) {
+    this._watchConnection();
     // Poll lightweight 2-byte RequestPing instead of heavy RequestObservation so SC2's main
     // game thread never hitches serializing unit/map grids during human gameplay!
     const pollOnce = async () => {
@@ -633,6 +654,7 @@ class SC2MatchRunner extends EventEmitter {
       }
       try {
         const { status } = await this.client.ping();
+        this._answeredAt = Date.now();
         if (this._endedEmitted) return; // stopped meanwhile
         if (status === Status.ended || status === Status.quit) {
           this._endedEmitted = true;
@@ -671,6 +693,7 @@ class SC2MatchRunner extends EventEmitter {
   async _finishMatch({ mapName, autoSaveReplay, myPlayerId }) {
     const { client } = this;
     this.timing?.end(); // what follows is not the match any more
+    this._stall?.stop();
     let results = [];
     try {
       const obsResp = await this._unlessStopped(client.observation({}, RESULT_MS)); // only now: later it can crash SC2
@@ -888,6 +911,8 @@ class SC2MatchRunner extends EventEmitter {
       this.unlockWatchdog = null;
     }
     this._activeIsGuest = false;
+    this._stall?.stop();
+    this._stall = null;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
