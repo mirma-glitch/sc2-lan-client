@@ -9,7 +9,7 @@ One pair of players has played over the internet with the current networking (ab
 - **Two PCs on one network, both without internet:** find the lobby, map transfer, a full match. Never tested.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
 - **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, a Caster whose camera another viewer follows, and the match end.
-- **Result screen** (checked live against the AI, also with two SC2s on one PC): still to do between two players: leaving first and second, pause, rewind, resumed matches, spectators, and Restart in the menu ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
+- **Result screen** (checked live on one PC: AI, two players, Rehost, spectators, immediate rematches): still to do on two PCs. Open: whether a spectator who is behind should see the end before a new match closes the view, a replay for spectators in the app's own folder, Ready after a match ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
 
 ### 2. Turn pacing at 150 ms
