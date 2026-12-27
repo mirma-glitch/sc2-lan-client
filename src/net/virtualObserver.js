@@ -305,6 +305,7 @@ class VirtualObserver extends EventEmitter {
   /** A closed link says nothing to the other player: only SC2's own timeout may drop someone. */
   _closed(who) {
     if (this.stopped) return;
+    if (who === 'guest' && this._next === null) return void this._forgetGuest();
     this._record({ type: 'closed', member: who, turn: this._links[who].newestTurn });
     if (who === 'host' && this._next === null) return this._fail('the SC2 lobby closed the connection');
     const { host, guest } = this._links;
@@ -312,6 +313,16 @@ class VirtualObserver extends EventEmitter {
     if (!this.started) return this._fail('both players closed the connection');
     this.stop();
     return this.emit('closed');
+  }
+
+  /**
+   * It was not the Guest of this match, but most likely their SC2 from the last one: that one may
+   * still show its result, dials the same port again, and is closed only then.
+   */
+  _forgetGuest() {
+    this._links.guest = null;
+    this._pending.guest.clear();
+    this._early = this._early.filter((r) => r.member !== 'guest' && r.via !== 'guest');
   }
 
   _record(record) {

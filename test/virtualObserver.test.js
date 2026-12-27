@@ -206,6 +206,25 @@ test('a second connection to the Guest port is refused', async (t) => {
   await m.both(J + 2);
 });
 
+test('the last match\'s SC2 dials the Guest port and is closed: the Guest of this match still gets in', async (t) => {
+  const m = await match(t, { joined: false });
+  const old = net.connect(m.listenPort, '127.0.0.1');
+  old.on('error', () => {});
+  await new Promise((r) => { old.on('connect', r); });
+  old.write(wire.buildTurn({ seq: 900, ack: 900, sender: GUEST, hash: 1, payload: NONE }));
+  await tick(40);
+  old.destroy();
+  await tick(40);
+  m.announce();
+  await m.dialGuest();
+  await until(() => m.host.got(J + 1) && m.guest.got(J + 1), 'first turn');
+  await m.load();
+  await until(() => m.names().includes('started'), 'started');
+  const records = m.vo.history.records ?? [];
+  assert.ok(records.length, 'there is a history');
+  assert.equal(records.some((r) => r.type === 'closed' || r.turn === 900), false, 'nothing of it reaches the viewers');
+});
+
 // --- Loading: wait for both players ---
 
 test('from J+3 to the state blob, one player alone gets no answer, whoever comes first', async (t) => {
