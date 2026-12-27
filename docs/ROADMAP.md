@@ -1,10 +1,19 @@
 # Roadmap
 
-Only work that is **not built yet**. What exists today is in the [README](../README.md). The longer original plan, with full UI and relay details, is in git: `git show 50fcf2e:docs/OBSERVER_REFEREE_UI_ROADMAP.md`.
+Only work that is **not built yet**, unless a line says otherwise. What exists today is in the [README](../README.md). The longer original plan, with full UI and relay details, is in git: `git show 50fcf2e:docs/OBSERVER_REFEREE_UI_ROADMAP.md`.
 
-## Next
+| | Milestone | Goal | Status |
+|---|---|---|---|
+| | [Checks on real PCs](#checks-on-real-pcs) | Confirm on two and three PCs what was tested on one | Open |
+| **A** | [Dedicated timing simulator](#milestone-a-dedicated-timing-simulator) | Test timing without starting StarCraft II | Planned; loose models and recordings exist |
+| **B** | [Active adaptive timing controller](#milestone-b-active-adaptive-timing-controller) | Exact speed, even motion, low and fair input delay | Planned; today a report only |
+| **C** | [Unified Match History System](#milestone-c-unified-match-history-system) | Repeated recovery, faster spectator joining, automatic reconnect | Planned; builds on existing parts |
+| **D** | [Competitive integrity](#milestone-d-competitive-integrity) | Fair-play protection | Planned |
+| | [Other planned work](#other-planned-work) | Interface, login, series, connection | Planned |
 
-### 1. Real-PC verification
+A comes before B, because B needs a way to test timing rules. C and D do not depend on them.
+
+## Checks on real PCs
 One pair of players has played over the internet with the current networking (about 90 and 150 ms ping; connection type and turn length not recorded). Everything else since turn scaling was tested on one PC only.
 - **Two PCs on one network, both without internet:** find the lobby, map transfer, a full match. Never tested.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
@@ -12,22 +21,109 @@ One pair of players has played over the internet with the current networking (ab
 - **Result screen** (checked live on one PC: AI, two players, Rehost, spectators, immediate rematches): still to do on two PCs ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
 - **A crash during a match** (checked live on one PC by ending SC2: Host, Guest and both, normal and resumed, with a live spectator; [rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)): on two PCs still to do, also a PC that loses power, an app that is closed, and a network that breaks between the players, where each side may record a Victory.
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
+- **Even motion at 150 ms turns:** built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: motion, speed and input delay by hand at 170-275 ms RTT.
+- **Timing reports** from one normal and one resumed match, then one with a spectator (step 1 of the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active)).
+- **A 20-minute match with spectators:** the last open point of the [Virtual Observer plan](VIRTUAL_OBSERVER_PLAN.md), whose phases 1 to 4 are built.
 
-### 2. Turn pacing at 150 ms
-The smoothing write (`0x05686024 = 1024`) is built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: check motion, speed and input delay by hand on two real PCs at 170-275 ms RTT. SC2 does not save the value when it closes (checked).
+## Milestone A: Dedicated timing simulator
 
-### 3. PR 4: clean-up
-The Virtual Observer, the live view for all spectators and the shared Caster camera are built. Left, in [the plan](VIRTUAL_OBSERVER_PLAN.md):
-- [x] **Phase 1:** SC2 wire codec and test fixtures (`30919fd`).
-- [x] **Phase 2:** Virtual Observer in matches with spectators (`0f1f0a9`).
-- [x] **Phase 3:** live view for up to 6 spectators (`4d972e9`).
-- [x] **Phase 3B:** viewers can follow the Caster's camera (`ae0aa7e`).
-- [ ] **Phase 3 exit list:** a 20-minute match, on real PCs in Phase 5. (Two viewers at once passed with 4 SC2s on localhost.)
-- [x] **Phase 4 (4a–4f):** built. The account-wide limits for TURN credentials (200 a day, 10 an hour per public IP, two members on different IPs) are live on `sc2-lan-relay` (`9b8971f`).
+A permanent test framework in the repository that runs on virtual time: the same input always gives the same result, and minutes of play take seconds.
 
-## After Phase 5
+- **Reuse what exists:** the simulated players and spectators in the tests, the mathematical models of SC2's clock, saved measurements and earlier experiments.
+- **Run the real code:** the production `TimingController` with its rules, not a copy of it.
+- **Changing conditions:** frame rates that vary continuously and independently for each player, together with ping, jitter, packet loss and short stalls.
+- **Search and guard:** find good parameters automatically, and turn known results into regression tests.
+- **Check against reality:** compare its predictions with SC2 recordings that were not used to build or tune it. Without that, it only shows what the model believes.
+- **Later:** CPU load and performance in the late game.
 
-### Major UI overhaul (milestone, before the public release)
+**Uncertain:** SC2 is not open source, so its clock and catch-up are modelled from measurements. The present models are good for comparing rules, but poor at predicting how many stops a real match has.
+
+## Milestone B: Active adaptive timing controller
+
+One timing architecture for normal matches, Rehost and spectators. The [shared controller](ARCHITECTURE_AND_SAFETY.md#match-timing) exists; for players it only reports. The way to switching it on, with approvals and stop rules, is in the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active).
+
+- **Follow frame time and network continuously,** without fixed FPS or ping steps.
+- **Calibrate during the 3-2-1,** so that play starts in step.
+- **Exactly 100% simulation speed** as the engineering goal.
+- **No avoidable microfreezes.** Hitches of the PC itself remain.
+- **The lowest input delay that can be kept up,** and the same for both players.
+- **Change the timing during a match** only when both PCs switch on the same turn, with a safe way back.
+- **No FPS caps** as a solution for players.
+
+**Uncertain:** no solution is known yet for some steady frame rates, about 77 to 92 FPS with the turn values tested. The best experimental values are not in the app. An agreement to change timing has not been made over a network yet. [What the experiments showed](LATENCY_OPTIMIZATION_NOTES.md#4-experimental-timing-research-not-in-the-app).
+
+## Milestone C: Unified Match History System
+
+One way of recording and rebuilding a match for three features:
+
+1. **Repeatable recovery:** resume again after every crash, also after a crash in a resumed match.
+2. **Faster joining for spectators,** and watching with a delay.
+3. **Automatic reconnect** after a network interruption or a crash.
+
+**Today:** a crash ends the match cleanly, and one can resume by hand from a saved replay. A resumed match leaves no replay, spectators start at the first turn and never catch up, and nothing reconnects.
+
+### Existing parts to build on
+
+| Part | Today |
+|---|---|
+| `MatchHistory`, `VirtualObserver` | Record every turn of a normal match, in memory on the lobby host's PC, only if there are spectators |
+| `ResumeRecorder` | The same for a resumed match |
+| `ViewerStream`, `ViewerFeed` | Send the record to spectators and play it into their SC2 at normal speed |
+| `ResumeCoordinator`, `TurnBarrier` | Bring both players' SC2s from a replay to the same moment, compare them and hand over control |
+| `ResumeViewer` | The same for a spectator |
+
+### Planned
+
+**Recording**
+- Saved on both players' PCs during the match, also without spectators.
+- The original replay stays as it is; the continuation is linked to it.
+- Verified synchronization points, and the timing values that applied to each part.
+- Recording and spectators never block the players.
+
+**Recovery**
+- Rebuild the match from the record faster than it was played.
+- Works for several crashes in a row.
+
+**Spectators**
+- Join a running match by catching up at higher speed.
+- Adjustable delay, at first about 10 seconds.
+- Someone who is behind can finish the last match before joining the next.
+
+**Reconnect**
+- A short network interruption (both games still running) is handled separately from a crash (one game has to be rebuilt).
+- The player who is still there decides: wait, or end the match.
+- *Auto-hold*, waiting without being asked, is each player's own choice and off by default.
+- Adjustable time limit and, if wanted, a limit on the number of reconnects.
+
+**Everywhere**
+- Fully local. No hosted service is needed.
+- To be examined: use the same records in the [timing simulator](#milestone-a-dedicated-timing-simulator).
+
+### Technical uncertainties
+
+| Question | Why it is open |
+|---|---|
+| Does a recorded continuation play back exactly the same? | SC2 cannot save a replay of a resumed match. Spectators' games follow the recorded turns today, but nobody has rebuilt a *player's* game from them |
+| Can control be taken over more than once? | Today's takeover starts from an SC2 replay file. A second one would start from replay plus recorded turns, which has not been tried |
+| Are both PCs in step after rebuilding? | It has to be proven at every synchronization point before play goes on. Today a mismatch closes both games and tries again |
+| How fast can a match be rebuilt? | Playback at higher speed works for replays before a takeover. Late-game speed was not measured |
+| How long can the surviving SC2 wait? | It drops the lost player after its own timeout, 14 to 32 seconds in the tests. Holding it longer without freezing or ending the match is not solved |
+
+## Milestone D: Competitive integrity
+
+Today there is no comprehensive anti-cheat ([what was tested](ARCHITECTURE_AND_SAFETY.md#fair-play)).
+
+- **Defensive improvements:** warn both players when a command that has no place in a match shows up in the match traffic.
+- **Match integrity:** a signed release manifest, checked at startup; lobby members compare app versions by hash; both PCs' game states compared during a match.
+- **Protect information spectators have:** a delay for them (Milestone C), and control over who may watch.
+- **Detect and report unauthorized changes where feasible:** an opt-in tournament check of the app's own SC2 process, and an automated check of the app for input hooks, new dependencies and unexpected network calls.
+- **Replay analysis** that flags possible signs of maphack or automation, as advice for a human reviewer.
+
+**Uncertain:** the app is open source and runs on the player's own PC. It can make cheating harder and easier to notice; it cannot rule it out.
+
+## Other planned work
+
+### Major UI overhaul (before the public release)
 The current UI is experimental and temporary.
 - Dense desktop layout that works down to 960x640: lobby table, two-column lobby view, short status strip.
 - Replays view with Watch, Rehost and Open Folder; keyboard shortcuts.
@@ -39,31 +135,19 @@ The current UI is experimental and temporary.
 - The player's Discord nickname is used by default, with an option to set a custom nickname.
 - Once signed in, the login persists across app launches.
 
-## Later
-
-### Hide host IPs in the public lobby list (option, after Phase 5)
+### Hide host IPs in the public lobby list (option)
 The public `/api/lobbies` list shows each host's public IP to anyone. Option: leave it out of the list and reveal it only inside the room, once a player joins.
 
-### Referee tools and disconnect recovery
+### Referee tools
 - Bo1 / Bo3 / Bo5 / Bo7 series score, map changes between games, and replays grouped by series.
 - Referee announcements in the game chat, coordinated abort, and pause if a clean method exists.
-- **Late joining:** join a running match as a spectator without delaying anybody, and let a spectator who is behind finish the last match before the next view opens.
-- **Auto-Reconnect:** heal short network drops without restarting SC2; after a crash, resume from the saved replay by itself. Not started.
 
 ### Connection quality
-- **Adaptive timing for players:** today only a [report](LATENCY_OPTIMIZATION_NOTES.md#timing-controller-and-report-built). The way from there, with approvals: [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active).
 - **LAN direct mode:** skip the tunnel when both PCs are on the same physical network.
-- Other ideas and their caveats: [latency notes](LATENCY_OPTIMIZATION_NOTES.md#4-ideas-not-built).
+- Other ideas and their caveats: [latency notes](LATENCY_OPTIMIZATION_NOTES.md#5-ideas-not-built).
 
 ### Maintenance
 - A script that finds the addresses for a new SC2 build. New values still need review before they go into `profiles.json`.
-
-### Integrity and fair play
-- Warn both players when a debug command is in the match traffic. SC2 allows them between two people ([tested](ARCHITECTURE_AND_SAFETY.md#fair-play)).
-- Signed release manifest, checked at startup; lobby members compare app versions by hash.
-- Automated check for global input hooks, new dependencies and unexpected network calls.
-- Replay analysis that flags possible maphack or automation signs, as advice for a human reviewer.
-- Opt-in tournament check of the app's own SC2 process: file hash, unexpected DLLs, fog-of-war flag.
 
 ### Experimental
 - Instant local feedback (selection, move markers) before the lockstep turn runs.

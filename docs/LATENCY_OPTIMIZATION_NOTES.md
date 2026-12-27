@@ -4,6 +4,55 @@ What limits speed and responsiveness at high ping, what is built, and which idea
 
 > **Test status:** measurements are from one PC with simulated ping, unless noted. Two real PCs are still open.
 
+## Performance summary
+
+Three kinds of results, not to be mixed: what players get today, what spectators get today, and research that is not in the app.
+
+### A. Players, as built
+
+250 ms simulated RTT, build 98745. Checked again on 2026-12-27 against the saved logs and recordings.
+
+| Turns, `ClientTurnBuffer` | Test | Speed | Frozen motion | Input delay p50 | Commands |
+|---|---|---|---|---|---|
+| 62 ms, 0 (SC2's default) | 20 s | 46.83% | - | - | - |
+| 150 ms, 0 (first version) | 20 s | 101.07% | - | - | - |
+| 150 ms, 0 | 3 runs | 101.0% | 12.0% | 196 ms | 42 |
+| **150 ms, 1024 (today)** | 3 runs | **100.9%** | **0.5%** | **239 ms** | 41 |
+| 150 ms, 0, +/-25 ms jitter each way, 2% loss | 3 min | 98.85% | - | 229 / 241 ms (Host / Guest) | 503 sent, none lost |
+
+- The stress test was run with the **earlier** buffer of 0. It has not been repeated with 1024.
+- 196 against 239 ms are medians of about 40 commands each. Against all runs with 0 the difference is smaller: [+15 ms, -3 to +49](#even-motion-at-150-ms-built).
+- In the stress test 2% of the UDP packets between the tunnels were dropped on purpose. The tunnel recovered them; "none lost" means commands.
+
+### B. Spectators, as built
+
+A spectator who is behind, pacing off and on. Full tables: [Spectator pacing](#spectator-pacing-built).
+
+| Match | Turns | Frozen, unpaced | Frozen, paced |
+|---|---|---|---|
+| Normal | 62 ms | 0.8-2.3% | 0% |
+| Normal | 100 ms | 14-17% | 0% (0.12% in the first 2 s) |
+| Normal | 150 ms | 30.5% | **10.7-12.0%** |
+| Resumed | 78 ms | 6.6-7.2% | up to 0.12% |
+| Resumed | 143 ms | 12.3-13.0% | 0.17% |
+
+**Still open at 150 ms turns:** about 11% also for a spectator who is on time. Timing alone cannot remove it.
+
+### C. Research, not in the app
+
+[Section 4](#4-experimental-timing-research-not-in-the-app): exact speed, frame-aware delivery, calibration in the 3-2-1, changing the timing during a match.
+
+### How ping was simulated, and which tests count
+
+Simulated ping delays packets between two programs on one PC. It has no real routers, Wi-Fi, bandwidth limits, changing routes or second PC, and three StarCraft IIs share one processor. It shows how SC2 and the tunnel react to delay; it does not show how a match over the internet feels.
+
+| Test | How the delay was made | Valid? |
+|---|---|---|
+| Turn length and stress test (2026-12-24), motion study (2026-12-25) | A UDP proxy between the two tunnels, which carried all match traffic, turn frames included. The tunnels measured 239-274 ms RTT during the runs | Yes |
+| Runs through the finished app at 250, 130 and 165 ms (2026-12-25) | Same idea, but SC2's TCP turn frames probably went around it | Weak; marked in [Results](#results) |
+| First timing runs of resumed matches (2026-12-26) | Only UDP was delayed, but in a LAN lobby the turns travel over the lobby connection. The players really had about 0.2 ms | **No** for any player figure. Not used here |
+| All later runs | The lobby connection itself was delayed, both ways, and every run checked the delay at the sockets | Yes |
+
 ## 1. How SC2 behaves in LAN mode
 
 - Each player sends one turn frame per turn over TCP (`basePort`). A turn is 62 ms, about 16 per second.
@@ -41,12 +90,13 @@ Code: `src/sc2/turnSettings.js` (limits and values, also for resumed matches), `
 | Test | Speed | Notes |
 |---|---|---|
 | 62 ms turns, 250 ms RTT | 0.47x | The original problem |
-| 150 ms turns, 250 ms RTT, 20 s | 1.01x | Through the app |
-| 100 ms turns, 130 and 165 ms RTT, 20 s | 1.01x | Through the app; one run forced to 100 ms at 165 |
-| 150 ms turns, 250 ms RTT +/-25 ms, 2% loss, 3 min | 0.989x | Harness, about 500 commands, none lost, no desync seen |
-| Same, plus `0x05686024 = 4096` | 0.958x | Not used; 1024 is, see below |
+| 150 ms turns, 250 ms RTT, 20 s | 1.01x | Harness with the UDP proxy |
+| 150 ms turns, 250 ms RTT, 20 s | 1.01x | Through the app; delay partly in doubt, see below |
+| 100 ms turns, 130 and 165 ms RTT, 20 s | 1.01x | Through the app; one run forced to 100 ms at 165; delay partly in doubt |
+| 150 ms turns, 250 ms RTT +/-25 ms, 2% loss, 3 min | 0.989x | Harness, buffer 0; 503 commands, none lost, no desync seen |
+| Same, plus `0x05686024 = 4096` | 0.958x | 503 commands, none lost. Not used; 1024 is, see below |
 
-The PR 2 app runs probably bypassed the delayed path for TCP. The later 150 ms runs with an Observer (about 260 ms ping) did go through it and held 1.01x. The 100 ms tier was not repeated that way.
+The runs through the app probably bypassed the delayed path for TCP. The later 150 ms runs with an Observer (about 260 ms ping) did go through it and held 1.01x. The 100 ms tier was not repeated that way.
 
 ### Even motion at 150 ms (built)
 At 150 ms turns the motion used to rush and then freeze within every turn. At 250 ms RTT it stood still 12% of the time, at any FPS. Neither the test setup nor the tunnel caused it.
@@ -183,9 +233,36 @@ Code: `src/net/sc2Tunnel.js`. Which lobby uses which path: [Match traffic](ARCHI
 - `TCP_NODELAY` on every local socket; bundles stay below 1200 bytes.
 - A fixed 80 ms retransmit timeout used to cause resend storms at 250 ms RTT.
 - `test/sc2Tunnel.test.js` holds 16+ frames/s in order at 250 ms RTT with 5% loss.
-- One earlier version was checked on a real cross-country link (Netherlands - Lithuania): about 1 s to punch, low ping.
+- One earlier version was checked on a real link between two countries: about 1 s to punch, low ping.
 
-## 4. Ideas, not built
+## 4. Experimental timing research (not in the app)
+
+Test programs only, 2026-12-26 and 27. **Nothing in this section runs in a match today**; the app passes every turn to a player's SC2 at once. The goal is exactly 100% simulation speed at every frame rate, even motion, and the lowest input delay that is fair to both players.
+
+Everything ran on one PC, mostly in resumed matches, with turn values the app does not use (one game step per turn of about 45 ms). Each result is one or two launches, so read it as a sign, not as a rate. *Measured* means a real SC2; *model* means calculated.
+
+| Subject | Result | Kind |
+|---|---|---|
+| **Speed** | 100.00-100.03% on average over two 60-second battles; 99.88-100.16% over any 10 s | Measured |
+| **Frame-aware delivery**: a turn is handed over one estimated frame before it is needed | Host 13 short stops without it, 2 with it (186 against 28 ms standing still in 60 s); Guest 0 and 0 | Measured, one run each |
+| **Real battle, independent frame rates** | About 65 FPS on the Host's SC2 and 101 on the Guest's, both changing by themselves, no cap. Both games identical in all 1459 and 1457 compared turns | Measured |
+| **Calibration in the 3-2-1** | In 3 of 3 launches the players started within 4 ms of each other instead of 7-34. Speed in the first second 100% instead of 106% (the timing starts earlier) | Measured, 62-111 FPS |
+| **Input delay and fairness** | A new delivery rule cut the 111 FPS player's median from 118 to 105 ms. The mean gap to the 77 FPS player went from 9.5 to 0.1 ms (95% interval -6 to +7) | Measured, two launches; the model does not fully explain it |
+| **Changing the timing during a match** | One launch: from one to two game steps per turn and back. Both games stayed identical, and neither change caused a stop | Measured |
+| **A smoother frame-time estimate** | In three recorded battles 0-0.1 stops per minute instead of 0.5-1.2 for five of six players, no gain for the sixth; 2 to 10 ms more delay. One of the battles was used to choose the rule | Model |
+
+**About the two battles:** the same scene of a resumed match, 60 s each, 20 ms RTT, extra memory load. The first ran with frame-aware delivery switched off by mistake, which made the comparison possible. The recorder counted 3 stops in the second; one turned out to be a reading error. Of the 2 real ones, one was a turn released too late and one is unexplained.
+
+**Limits**
+- **Not zero stops.** An average of 100% says nothing about even motion: the game makes up for a stop by running slightly fast.
+- **Steady frame rates of about 77 to 92 FPS** cannot have both 100% speed and no stops with these turn values (model; in earlier runs at a steady 91 FPS 10 to 25 stops per minute and player). The battles, whose frames vary naturally, did not show this.
+- **Changing the timing:** while the match ran at two steps per turn, each player had 4 stops of about 31 ms in 7 s, and commands took about 50 ms longer. The moment was chosen by one program on one PC, not agreed over a network. Repeated changes, lost messages, spectators and other pings were not tried.
+- **Only low ping.** One step per turn is expected to work up to about 60-70 ms RTT.
+- **No comparison with Battle.net** was made, and no test ran on two PCs.
+
+Next steps: a [simulator](ROADMAP.md#milestone-a-dedicated-timing-simulator) that runs the production code, then the [active controller](ROADMAP.md#milestone-b-active-adaptive-timing-controller).
+
+## 5. Ideas, not built
 
 No gain below has been measured in this app. Earlier versions of this file listed large savings from shrinking an adaptive SC2 buffer; section 1 shows no such buffer in LAN mode, so those numbers were dropped.
 

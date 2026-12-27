@@ -105,7 +105,7 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 | SC2 (`ended`) | Below. Once the player has left or pressed Stop: `RequestQuit`, and ended by force. Never more than 5 s, saving included |
 | Players' connection, Virtual Observer | Stay until both SC2s are closed (the guest's app sends `sc2_closed`), because an SC2 that loses them stops, also on the result screen. A new launch, an abort or closing the lobby ends them at once; without news, 11 minutes |
 
-**When a player's SC2 crashes** (nobody is reconnected; the players can Rehost from a saved replay):
+**When a player's SC2 crashes.** This ends the match in order; it is no reconnect. The players can Rehost by hand from a saved replay, but a Rehost leaves no replay for a second try ([planned](ROADMAP.md#milestone-c-unified-match-history-system)). Checked live on one PC, 2026-12-27, by ending SC2:
 
 | Who | What happens |
 |---|---|
@@ -338,8 +338,8 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - Both players must use the same turn length. It changes input delay equally for both.
 - A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. Only a Caster's camera leaves it, as position, zoom, pitch and rotation. The lobby host decodes it, accepts only plain camera events and builds a new one from the values. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
 - Players join with `raw: false`: no bot-style observation data. Fog of war is on in every match; only a resumed match's spectator turns it off, in their own SC2.
-- **Typed cheats** (tested on build 98745, 2026-12-27: `SpectralTiger`, `RealMenDrillDeep`, `TookTheRedPill`, `TerribleTerribleDamage`): they work against the AI. Between two people, also after a Rehost, SC2 treats them as chat: resources did not change on either PC, and fog of war stayed on.
-- **Debug commands of SC2's API are not blocked by SC2 in a match between two people.** The app cannot send any, but a modified app could. "Give resources" gave them to both players and showed `CHEAT <name>` on both screens. Not tested: whether every debug command shows that line.
+- **Typed cheat codes** (four tested on build 98745, 2026-12-27, for resources, vision and damage): they work against the AI. Between two people, also after a Rehost, SC2 treats them as chat: resources did not change on either PC, and fog of war stayed on.
+- **There is no comprehensive anti-cheat.** SC2 does not stop every unfair command in a match between two people by itself. This app sends none, but it cannot tell whether the other PC runs a modified app or game. A warning is [planned](ROADMAP.md#milestone-d-competitive-integrity).
 - SC2 takes one API connection at a time. While the app has it, others are refused, web pages included. SC2 does not check the `Origin`, so in the second or so before the app connects, something else on the PC could take the connection; the match would then not start.
 
 ### Network exposure

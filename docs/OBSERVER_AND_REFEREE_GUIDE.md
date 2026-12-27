@@ -2,7 +2,7 @@
 
 How spectators watch a match today, what was measured, and the engine findings behind it (`SC2_x64.exe` `Base98745`). Planned referee features are in [ROADMAP.md](ROADMAP.md).
 
-> **Test status:** everything measured here ran on one PC. The live view has not been tried on several real PCs, with real latency, or in a match over a minute.
+> **Test status:** everything measured here ran on one PC. The live view has not been tried on several real PCs, with real latency, or in a long match.
 
 ## 1. Roles
 
@@ -65,7 +65,9 @@ Viewers can close SC2, crash or lose the network at any time. Turn gaps at the p
 A viewer whose connection takes no data for 30 s is dropped and shown as `ENDED`.
 
 ### Match end
-The viewer sees the end as SC2 shows it, up to the "VICTORY!" screen with the winner's name, and closes SC2 whenever they like. Viewers who are behind still get the rest after the players have finished. If the lobby host's app disappears before anyone has won, the view plays what it has and then closes.
+The viewer sees the end as SC2 shows it, up to the "VICTORY!" screen with the winner's name, and closes SC2 whenever they like. Viewers who are behind still get the rest after the players have finished, unless a new match closes their SC2. When they leave SC2 themselves, a replay is saved, except after a Rehost ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
+
+If a player's SC2 crashes, the view waits with the other player and then shows the same Victory, in normal and resumed matches. Without an official result, for example if both players crash or the lobby host's app disappears, the view plays what it has, the app says `Match interrupted: ...`, and SC2 closes 5 s later.
 
 ### The earlier native Observer
 Until the Virtual Observer, one spectator's SC2 joined the match itself. It was part of the lockstep: a crash or lost network on that PC stopped both players for 15-17 s. Leaving through F10 cost nothing. Its network code was removed 2026-12-25 in Phase 4b of the plan and is in git at `d6e3ead`. The launch path and the helper stay, because a viewer's SC2 starts the same way (section 4).
