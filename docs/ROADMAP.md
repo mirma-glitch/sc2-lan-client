@@ -9,7 +9,7 @@ One pair of players has played over the internet with the current networking (ab
 - **Two PCs on one network, both without internet:** find the lobby, map transfer, a full match. Never tested.
 - **Two PCs over the internet:** connect, Guest 3D input, turn agreement at medium and high ping, a full-length match, replay saved on both.
 - **Three PCs:** live view in a LAN lobby and, with real hole punching to the lobby host, in a relay lobby; a full-length match, a viewer who drops out, a Caster whose camera another viewer follows, and the match end.
-- **Result screen** (checked live on one PC: AI, two players, Rehost, spectators, immediate rematches): still to do on two PCs. Open: whether a spectator who is behind should see the end before a new match closes the view, a replay for spectators in the app's own folder, Ready after a match ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
+- **Result screen** (checked live on one PC: AI, two players, Rehost, spectators, immediate rematches): still to do on two PCs ([rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)).
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
 
 ### 2. Turn pacing at 150 ms
@@ -46,6 +46,7 @@ The public `/api/lobbies` list shows each host's public IP to anyone. Option: le
 ### Referee tools and disconnect recovery
 - Bo1 / Bo3 / Bo5 / Bo7 series score, map changes between games, and replays grouped by series.
 - Referee announcements in the game chat, coordinated abort, and pause if a clean method exists.
+- **Late joining:** join a running match as a spectator without delaying anybody, and let a spectator who is behind finish the last match before the next view opens.
 - **Auto-Reconnect:** heal short network drops without restarting SC2; after a crash, resume from the saved replay by itself. Not started.
 
 ### Connection quality
@@ -57,6 +58,7 @@ The public `/api/lobbies` list shows each host's public IP to anyone. Option: le
 - A script that finds the addresses for a new SC2 build. New values still need review before they go into `profiles.json`.
 
 ### Integrity and fair play
+- Warn both players when a debug command is in the match traffic. SC2 allows them between two people ([tested](ARCHITECTURE_AND_SAFETY.md#fair-play)).
 - Signed release manifest, checked at startup; lobby members compare app versions by hash.
 - Automated check for global input hooks, new dependencies and unexpected network calls.
 - Replay analysis that flags possible maphack or automation signs, as advice for a human reviewer.

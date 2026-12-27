@@ -123,7 +123,7 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 - **No clear answer** (not seen on build 98745): it closes 3 s after the clock and the match connection have stopped; 5 s after the clock alone if there is no tunnel; 15 s after the end without a clock; after 60 s of a standing clock while SC2 still sends turns.
 - In any case it closes when SC2 has not answered for 10 s, and after 10 minutes.
 
-Measured on one PC, 2026-12-27: from the click until the process is gone 3.1 to 3.7 s, for both players, against the AI and after a Rehost (6.5 s before the replay question). About 1.4 s is SC2's own exit, in which it writes its settings, so it is not cut short. Stop on the result: 1.5 to 1.6 s. A replay request took 24 to 66 ms from 1.5 to 14 minutes of game time.
+Measured on one PC, 2026-12-27: from the click until the process is gone 3.1 to 3.7 s, for both players, against the AI and after a Rehost (6.5 s before the replay question; once 4.5 s). About 1.4 s is SC2's own exit, in which it writes its settings, so it is not cut short. Stop on the result: 1.5 to 1.6 s. A replay request took 24 to 66 ms from 1.5 to 14 minutes of game time.
 
 **What each screen offers** (build 98745):
 
@@ -134,9 +134,13 @@ Measured on one PC, 2026-12-27: from the click until the process is gone 3.1 to 
 | Player, lost | Options, Score Screen (after a Rehost: Quit) | |
 | Spectator, Lead Observer too | Score Screen, Return to Game | The result comes when the first player leaves, not when the match is decided. In a normal match the game runs on after both players have left; after a Rehost the picture stands still. Pause does nothing. SC2 closes itself about 2 s after Score Screen |
 
-The app saves no replay for a spectator; SC2 itself saves one in its settings folder (`Replays\Multiplayer`), except after a Rehost.
+**A spectator's replay:** their SC2 answers no replay request, but saves the match by itself when they leave it (`Replays\Multiplayer` in its settings folder), also if they leave early. [viewerReplay.js](../src/sc2/viewerReplay.js) compares that folder before SC2 starts and after it has gone, and copies the one new file into the app's `replays` folder if it is complete and not there yet. Nothing is copied after a Rehost, when SC2 was closed by a new match or by Stop, when automatic saving is off, or while SC2 uses Battle.net's own folder.
+
+**The end of a Rehost, for a spectator:** the picture stands still only after both players have gone, when no more turns come; SC2's reason was not looked for. Everything up to the result is shown. Checked with a spectator who began after both players had closed SC2.
 
 **Still open:** the lobby shows `STILL ON RESULT` next to a player and `STILL WATCHING` next to a spectator (`stillOpen` in the lobby state; players with an older app, which sends no `tellsClosed`, get no label). It only informs. A launch waits for nobody, so a spectator who is behind loses the end of the match.
+
+**Ready** is cleared when a match between two people was played, also if the host stopped it. A launch that failed keeps it. Against the AI it stays: nobody else would be pulled off a result.
 
 **The same ports again:** the last match's Guest SC2 dials the observer's port once more when its observer is gone. A Virtual Observer that has not begun yet therefore forgets a Guest connection that closes, and takes the next one.
 
@@ -320,7 +324,10 @@ Data only: `.data` and heap. No code patches, no `VirtualProtectEx`, no DLLs, no
 - The writes do not touch fog of war, vision, units, resources or random numbers.
 - Both players must use the same turn length. It changes input delay equally for both.
 - A viewer's SC2 has the input unlock, so command buttons are visible. Its turns are dropped on that PC, so no order can reach the players. Only a Caster's camera leaves it, as position, zoom, pitch and rotation. The lobby host decodes it, accepts only plain camera events and builds a new one from the values. SC2 also dropped every order of the earlier native Observer in the tests ([details](OBSERVER_AND_REFEREE_GUIDE.md#observer-orders)). A modified client was not tested.
-- Players join with `raw: false`: no bot-style observation data.
+- Players join with `raw: false`: no bot-style observation data. Fog of war is on in every match; only a resumed match's spectator turns it off, in their own SC2.
+- **Typed cheats** (tested on build 98745, 2026-12-27: `SpectralTiger`, `RealMenDrillDeep`, `TookTheRedPill`, `TerribleTerribleDamage`): they work against the AI. Between two people, also after a Rehost, SC2 treats them as chat: resources did not change on either PC, and fog of war stayed on.
+- **Debug commands of SC2's API are not blocked by SC2 in a match between two people.** The app cannot send any, but a modified app could. "Give resources" gave them to both players and showed `CHEAT <name>` on both screens. Not tested: whether every debug command shows that line.
+- SC2 takes one API connection at a time. While the app has it, others are refused, web pages included. SC2 does not check the `Origin`, so in the second or so before the app connects, something else on the PC could take the connection; the match would then not start.
 
 ### Network exposure
 - The UI (7777), SC2's API and SC2's match ports are bound to `127.0.0.1`.

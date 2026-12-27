@@ -35,7 +35,7 @@
 | Your own graphics, sound, gameplay settings and hotkeys | ✅ | Copied from Battle.net at the first launch, then kept separately. Battle.net's files are only read |
 | Hotkey profiles and display mode | ✅ | Choose a `.SC2Hotkeys` profile, and fullscreen, windowed fullscreen or windowed |
 | Result screen stays open | 🧪 | Look at Victory or Defeat as long as you like (up to 10 minutes); the lobby is open again meanwhile. SC2 closes when you leave, press Stop, or the next match starts. First contributed by [Nish07](https://github.com/Nish07) |
-| Automatic replay saving | ✅ | In the app's `replays` folder, with a match history in the app. Not for resumed matches |
+| Automatic replay saving | ✅ | In the app's `replays` folder, with a match history in the app. Spectators get one too when they leave StarCraft II. Not for resumed matches |
 | Automatic turn length | 🧪 | Keeps the game near full speed at high ping ([details](#turn-length-speed-against-input-delay)) |
 | Resuming a match from a replay | 🧪 | Both PCs are checked for the same game state before play goes on ([guide](#resume-a-match-from-a-replay)) |
 
@@ -118,6 +118,7 @@ A match with both PCs fully offline has no recorded test yet.
    - **Global Internet:** listed for everyone. This **publishes your public IP address**.
 3. Choose a map and, if you like, a password and an observer mod. Click **Create LAN Lobby** or **Create Global Lobby**.
 4. Wait for your friend, choose races, and both click **Ready**.
+   After a match, both click **Ready** again for a rematch.
 5. Click **Launch Match**. If the button is grey, the text beside it says what is missing.
 
 Lobbies can have up to 8 slots, but a match starts with two human players at most. Move others to the spectators. Start positions cannot be chosen in the app.
