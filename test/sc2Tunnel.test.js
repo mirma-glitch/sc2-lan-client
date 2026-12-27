@@ -73,6 +73,24 @@ async function createUdpImpairmentProxy({ oneWayDelayMs = 125, dropEveryN = 0 })
   };
 }
 
+test('the port search skips the ports a WebSocket cannot be opened to', async (t) => {
+  assert.equal(await findFreePort(5060, '127.0.0.1') > 5061, true, 'chosen at random');
+
+  // The port before them is taken: the search goes on past them.
+  const taken = net.createServer();
+  await new Promise((resolve) => { taken.once('error', resolve).listen(5059, '127.0.0.1', resolve); }); // taken by someone else is as good
+  t.after(() => taken.close());
+  assert.equal(await findFreePort(5059, '127.0.0.1') > 5061, true, 'after a taken port');
+
+  // Every port that Node refuses is skipped, whatever its version thinks of it.
+  for (const port of [1720, 2049, 3659, 4045, 4190, 6000, 6566, 6665, 6697, 10080]) {
+    await assert.rejects(fetch(`http://127.0.0.1:${port}/`), (err) => err.cause?.message === 'bad port', String(port));
+    const found = await findFreePort(port, '127.0.0.1');
+    assert.equal(found > port, true, String(port));
+    await fetch(`http://127.0.0.1:${found}/`).catch((err) => assert.notEqual(err.cause?.message, 'bad port', String(found)));
+  }
+});
+
 test('SC2Tunnel SC2T/SC2F/SC2K maintains 16+ Hz pipelined throughput under 250ms RTT + 1%+ packet loss with zero stop-and-wait throttling', async () => {
   assert.ok(RUDP_WINDOW >= 32, 'RUDP sliding window must support 32+ frames in flight');
   assert.ok(RUDP_FEC_DEPTH >= 2, 'SC2T FEC depth must be >= 2x');

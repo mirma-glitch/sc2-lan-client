@@ -28,7 +28,15 @@ const RESULT_PING_MS = 3000;
 const API_LOST_MS = 5000; // SC2 closes its API shortly before it exits
 const FORCE_CLOSE_MS = 20000; // a second request within this time kills SC2
 
+// Ports that Node's fetch and WebSocket, like every browser, refuse to connect to ("bad port", see
+// https://fetch.spec.whatwg.org/#port-blocking). Only those a search can reach.
+const BLOCKED_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+/** The first free port from `startPort` on that a WebSocket can be opened to. */
 function findFreePort(startPort = 5000, host = '0.0.0.0') {
+  if (BLOCKED_PORTS.has(startPort)) return findFreePort(startPort + 1, host);
   return new Promise((resolve) => {
     const server = net.createServer();
     server.unref();
