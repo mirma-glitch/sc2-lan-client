@@ -397,8 +397,12 @@ function formatPingBadge(pingMs, isHost = false) {
   return `<span class="ping-pill ${cls}">${Math.round(pingMs)} ms</span>`;
 }
 
-function buildObserverInterfaceOptionsHtml() {
-  const mods = state.env?.observerInterfaces || [];
+/** Replays and observer mods to choose from: those on the host's PC, also for a Referee elsewhere. */
+function roomLibrary() {
+  return state.room?.role === 'guest' ? state.room.library : state.env;
+}
+
+function buildObserverInterfaceOptionsHtml(mods = state.env?.observerInterfaces || []) {
   return '<option value="">SC2 Default Observer UI</option>' +
     mods
       .map((m) => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} [${escapeHtml(m.source)}]</option>`)
@@ -620,7 +624,9 @@ function renderRoom() {
   if (!state.room || !state.room.state) return;
   const { role, myPeerId, mySlotIndex, mySpectatorRole, isAdmin, state: lobby } = state.room;
   const isHost = role === 'host';
-  const canAssignRoles = Boolean(isAdmin || isHost);
+  const canControl = Boolean(state.room.canControl); // the Referee, or the host without one
+  const canAssignRoles = Boolean(isAdmin);
+  const library = roomLibrary();
 
   document.getElementById('room-title').textContent = `${lobby.hasPassword ? '🔒 ' : ''}${lobby.name}`;
   const modNote = lobby.observerInterface ? ` • Obs Mod: ${lobby.observerInterface.name}` : '';
@@ -630,23 +636,27 @@ function renderRoom() {
 
   // Host controls
   const hostBar = document.getElementById('room-host-controls');
-  hostBar.classList.toggle('hidden', !isHost);
-  if (isHost && state.env?.maps) {
+  hostBar.classList.toggle('hidden', !canControl);
+  if (canControl && state.env?.maps) {
     const mapSel = document.getElementById('room-map-select');
-    mapSel.innerHTML = state.env.maps
+    const maps = state.env.maps; // always this PC's own; the others get the file
+    // The present map can be listed here under another folder, or have come from someone else
+    const present = maps.find((m) => m.relativePath === lobby.map?.relativePath) || maps.find((m) => m.fileName === lobby.map?.fileName)
+      || (lobby.map && { relativePath: '', name: lobby.map.name });
+    mapSel.innerHTML = (maps.includes(present) || !present ? maps : [present, ...maps])
       .map((m) => `<option value="${escapeHtml(m.relativePath)}">${escapeHtml(m.name)}</option>`)
       .join('');
-    if (lobby.map?.relativePath) mapSel.value = lobby.map.relativePath;
+    if (present) mapSel.value = present.relativePath;
   }
-  if (isHost) {
+  if (canControl) {
     const modSel = document.getElementById('room-interface-select');
     if (modSel) {
-      modSel.innerHTML = buildObserverInterfaceOptionsHtml();
+      modSel.innerHTML = buildObserverInterfaceOptionsHtml(library?.observerInterfaces);
       modSel.value = lobby.observerInterface?.name || '';
     }
   }
 
-  renderResume(lobby, isHost);
+  renderResume(lobby, canControl);
 
   const bothBlockedEl = document.getElementById('room-sac-both-banner');
   if (bothBlockedEl) {
@@ -674,7 +684,7 @@ function renderRoom() {
   slotsEl.innerHTML = lobby.slots
     .map((slot) => {
       const isMe = slot.peerId && slot.peerId === myPeerId;
-      const canChangeRace = isMe || (isHost && slot.type === 'ai');
+      const canChangeRace = isMe || (canControl && slot.type === 'ai');
       const raceOptions = ['Random', 'Terran', 'Zerg', 'Protoss']
         .map((r) => `<option value="${r}" ${slot.race === r ? 'selected' : ''}>${r}</option>`)
         .join('');
@@ -685,7 +695,7 @@ function renderRoom() {
           <select class="peer-role-sel" data-peer-id="${escapeHtml(slot.peerId)}" title="Assign role or move slot">
             ${buildRoleAssignOptionsHtml(lobby.slots, `player:${slot.index}`, !slot.isHost)}
           </select>`;
-      } else if (isHost && !slot.isHost) {
+      } else if (canControl && !slot.isHost) {
         slotTypeControl = `
           <select class="slot-type-sel" data-slot="${slot.index}">
             <option value="open" ${slot.type === 'open' ? 'selected' : ''}>Open</option>
@@ -726,6 +736,7 @@ function renderRoom() {
       if (slot.type === 'human') badges.push(formatPathBadgeHtml(slot.connectionPath));
       if (slot.type === 'human') badges.push(formatStillOpenBadgeHtml(slot.stillOpen));
       if (slot.type === 'human' && slot.ready) badges.push('<span class="mini-tag ready">READY</span>');
+      if (slot.isHost && lobby.map?.hostStatus) badges.push(formatFileBadgeHtml('MAP', false, lobby.map.hostStatus));
       if (slot.type === 'human' && !slot.isHost) {
         badges.push(formatFileBadgeHtml('MAP', slot.mapSynced, lobby.fileChecks?.[slot.peerId]?.map));
       }
@@ -747,7 +758,7 @@ function renderRoom() {
           <div>
             ${slot.type === 'human'
               ? formatPingBadge(slot.pingMs, slot.isHost)
-              : isHost && slot.type === 'ai'
+              : canControl && slot.type === 'ai'
                 ? `<select class="slot-diff-sel" data-slot="${slot.index}">
                     ${['VeryEasy', 'Easy', 'Medium', 'Hard', 'VeryHard', 'CheatInsane']
                       .map((d) => `<option value="${d}" ${slot.difficulty === d ? 'selected' : ''}>${d}</option>`)
@@ -874,7 +885,8 @@ function renderRoom() {
 
   const launchBtn = document.getElementById('btn-launch-match');
   const blockerEl = document.getElementById('room-launch-blocker');
-  launchBtn.classList.toggle('hidden', !isHost);
+  const mayLaunch = lobby.launchers ? lobby.launchers.includes(myPeerId) : isHost;
+  launchBtn.classList.toggle('hidden', !mayLaunch);
 
   const readiness = lobby.launchReadiness || (() => {
     const allMapsSynced =
@@ -890,7 +902,7 @@ function renderRoom() {
   launchBtn.disabled = !readiness.canLaunch;
   renderTurnBadge(document.getElementById('room-turn-badge'), true);
   if (blockerEl) {
-    blockerEl.textContent = isHost && !readiness.canLaunch && readiness.blocker ? readiness.blocker : '';
+    blockerEl.textContent = mayLaunch && !readiness.canLaunch && readiness.blocker ? readiness.blocker : '';
   }
 
   const humans = lobby.slots.filter((s) => s.type === 'human');
@@ -924,16 +936,16 @@ function formatGameTime(loops) {
 }
 
 /** The replay the next match resumes: the host's controls, and what everyone sees. */
-function renderResume(lobby, isHost) {
+function renderResume(lobby, canControl) {
   const { resume } = lobby;
-  document.getElementById('room-resume-controls').classList.toggle('hidden', !isHost);
+  document.getElementById('room-resume-controls').classList.toggle('hidden', !canControl);
   document.getElementById('btn-resume-clear').classList.toggle('hidden', !resume);
-  if (isHost) {
+  if (canControl) {
     const replaySel = document.getElementById('room-resume-replay');
     const timeEl = document.getElementById('room-resume-time');
     const countdownSel = document.getElementById('room-resume-countdown');
     const chosen = replaySel.value || resume?.fileName || '';
-    const options = '<option value="">None</option>' + (state.env?.replays || [])
+    const options = '<option value="">None</option>' + (roomLibrary()?.replays || [])
       .map((r) => `<option value="${escapeHtml(r.name)}">${escapeHtml(r.name.replace(/\.SC2Replay$/i, ''))}</option>`)
       .join('');
     if (replaySel.dataset.options !== options) { // keeps an open list open
@@ -1320,8 +1332,10 @@ document.getElementById('btn-remove-slot').addEventListener('click', () => {
 document.getElementById('btn-toggle-ready').addEventListener('click', async () => {
   const myPeerId = state.room?.myPeerId;
   const mySlot = state.room?.state?.slots?.find((s) => s.type === 'human' && s.peerId === myPeerId);
+  const mayHost = Boolean(state.room?.askToHost) && !mySlot?.ready;
+  if (mayHost && !window.confirm("You are Player 1, so this Global lobby moves to your PC once you are Ready, and the match runs on it. As for every Global lobby, your public IP address becomes visible in the list. Host the lobby?")) return;
   try {
-    await api('/api/lobby/action', { action: 'set_ready', ready: !mySlot?.ready });
+    await api('/api/lobby/action', { action: 'set_ready', ready: !mySlot?.ready, mayHost });
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -1581,7 +1595,8 @@ function findFileProblems() {
     { file: lobby.observerInterface, kind: 'mod', folders: mods },
   ].filter((w) => w.file);
   if (role === 'host') {
-    return wanted.filter((w) => !w.file.sha256).map((w) => ({ file: w.file.fileName, status: 'unreadable', folders: w.folders }));
+    return wanted.filter((w) => !w.file.sha256 || w.file.hostStatus)
+      .map((w) => ({ file: w.file.fileName, status: w.file.hostStatus || 'unreadable', folders: w.folders }));
   }
   const me = (lobby.spectators || []).find((sp) => sp.peerId === myPeerId);
   if (me?.view?.mode === 'unavailable') return []; // cannot watch, so needs no files
@@ -1603,7 +1618,7 @@ function renderFilesBanner() {
   document.getElementById('room-files-title').textContent = problems.map((p) => what[p.status](p.file)).join('. ');
   const where = problems.map((p) => `${p.file} in ${p.folders.join(' or ')}`).join('; ');
   document.getElementById('room-files-help').textContent = state.room.role === 'host'
-    ? `Put ${where}. Then click Check again.`
+    ? `Put ${problems.some((p) => p.status !== 'unreadable') ? 'the exact file, ' : ''}${where}. Then click Check again.`
     : `Global lobbies do not send files. Get the exact file from the host and put ${where}. Then click Check again.`;
 }
 

@@ -22,6 +22,7 @@ One pair of players has played over the internet with the current networking (ab
 - **A crash during a match** (checked live on one PC by ending SC2: Host, Guest and both, normal and resumed, with a live spectator; [rules](ARCHITECTURE_AND_SAFETY.md#after-the-match)): on two PCs still to do, also a PC that loses power, an app that is closed, and a network that breaks between the players, where each side may record a Victory.
 - Also cover packet loss, a relay lobby whose hole punch fails (`Relayed (TURN)`, also with UDP blocked), IPv6, port mapping on both routers, and a relay connection cut during a match.
 - **A connection that breaks** ([notice](ARCHITECTURE_AND_SAFETY.md#when-a-match-stands-still)): pull the cable or turn off the Wi-Fi on one PC, for 5, 15 and 60 s. Does the right side read that its own network is gone, does play go on, and when does the lobby connection give up?
+- **Moving the lobby to Player 1:** between real PCs, with Windows Firewall on Player 1's, and over the internet.
 - **Even motion at 150 ms turns:** built and measured on one PC ([data](LATENCY_OPTIMIZATION_NOTES.md#even-motion-at-150-ms-built)). Left: motion, speed and input delay by hand at 170-275 ms RTT.
 - **Timing reports** from one normal and one resumed match, then one with a spectator (step 1 of the [plan](LATENCY_OPTIMIZATION_NOTES.md#plan-adaptive-timing-for-players-not-active)).
 - **A 20-minute match with spectators:** the last open point of the [Virtual Observer plan](VIRTUAL_OBSERVER_PLAN.md), whose phases 1 to 4 are built.
@@ -134,6 +135,13 @@ Today there is no comprehensive anti-cheat ([what was tested](ARCHITECTURE_AND_S
 **Uncertain:** the app is open source and runs on the player's own PC. It can make cheating harder and easier to notice; it cannot rule it out.
 
 ## Other planned work
+
+### Moving the host after Player 1 disappears
+**Planned only.** The [lobby move](ARCHITECTURE_AND_SAFETY.md#moving-the-lobby-to-player-1) needs everybody present. If the PC that hosts the lobby is lost, everybody loses the lobby today.
+- The others agree on a new host among themselves, without the lost PC, and keep the Referee, map, seats and chat.
+- Only one new lobby may come out of it, also if the lost PC comes back or the group is split.
+- In a Global lobby the new host has to agree first.
+- A match that was running is a matter for automatic reconnect (Milestone C), which decides who still has the game.
 
 ### Major UI overhaul (before the public release)
 The current UI is experimental and temporary.

@@ -190,6 +190,20 @@ SC2 runs in lockstep: if one side is silent, the other stands still until SC2's 
 
 Checked live on one PC through real tunnels, 2026-12-27, in a normal and a resumed match: connection cut with both games responsive, one game frozen, one game ended by force. The lost network was simulated.
 
+### Moving the lobby to Player 1
+
+For an owner who organizes but does not play: once Player 1 clicks Ready, the lobby moves to Player 1's PC, which has to host the match anyway. The owner becomes the Referee there and keeps control, the map included. [lobbyMove.js](../src/net/lobbyMove.js), in LAN and Global lobbies.
+
+1. Player 1's app opens the new lobby, closed to others. Everybody connects to it **next to** the old one, with a ticket each.
+2. Only when all are connected does the old host tell Player 1 to open it. That is the one moment that decides. Before it, any failure leaves the old lobby as it was, with the reason in the chat.
+3. The new lobby tells everybody itself, over the connection they hold to it; the old host passes it on too. Either is enough. The old host repeats the order there every second until it knows.
+
+- **One lobby at any time.** Until it knows, the old lobby cannot launch. It comes back only after Player 1 has given up, or is out of reach on both connections. Player 1 does not open after its time limit, so a late order does nothing. A second lobby or connection that nobody mentions again closes by itself.
+- Messages of another move, or repeated ones, change nothing.
+- **Remaining gap:** if the old host loses Player 1 on *both* connections in the very moment of opening, it keeps an empty lobby while the others are in the new one. Neither can start twice: a match needs both players, and each is in one lobby only.
+- **Global:** Player 1 is asked first (the match then runs over their connection, and their public IP is listed). Player 1's own app checks that; the consent ends with that lobby. Needs the Cloudflare relay.
+- An app version that cannot follow, or a missing or different map, stops the move with the reason.
+
 ### Resuming a replay
 
 The host chooses a replay and a moment. Player 1 takes over the replay's player 1, Player 2 the other. Needed: two people (the lobby host is one of them), the replay's map in the lobby, the same replay file on both PCs (LAN lobbies send it, Global ones do not), a working helper on both, and a replay of build 98745. The moment is at least 20 s into the replay and 5 s before its end.

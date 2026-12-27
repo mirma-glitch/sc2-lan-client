@@ -52,6 +52,7 @@
 | `STILL ON RESULT` and `STILL WATCHING` | 🧪 | Labels for people who still have the last match open. They only inform |
 | Map check by content | ✅ | LAN lobbies send the map to whoever needs it; Global lobbies only compare ([rules](#maps-and-observer-mods)) |
 | Spectator roles | ✅ | Observer, Caster, Referee; up to 6 spectators. The host or a Referee can move people between playing and watching from match to match |
+| Organizing without playing | 🧪 | Put two others in Player 1 and 2: when Player 1 clicks Ready, the lobby moves to that PC, so that the players are connected directly. You stay in charge as Referee. In a Global lobby Player 1 is asked first. Not yet played between real PCs |
 | Clean exit | ✅ | Closing the app leaves or unlists a waiting lobby. You cannot join your own lobby by mistake |
 | Discord login for the hosted relay | 📌 | Against abuse. LAN and direct play will not need a login |
 | Bo3 / Bo5 / Bo7 series and referee tools | 📌 | |
