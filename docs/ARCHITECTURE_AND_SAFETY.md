@@ -101,17 +101,27 @@ Five things end separately, so that none of them holds up another (`SC2MatchRunn
 |---|---|
 | Result, match history (`decided`) | At once. Written before the replay, and completed by it |
 | Lobby | Open again as soon as the match is decided on the lobby host's PC, whoever still looks at the result |
-| Replay (`replay`) | Up to 10 s; after Stop, a new launch or quitting up to 3 s more. A failure is shown and logged; a half-written file never gets the replay's name |
+| Replay (`replay`) | Up to 10 s; after Stop, a new launch or quitting up to 3 s more. A failure is shown and logged; a half-written file never gets the replay's name, and no replay replaces another (`_2`, `_3`, ...) |
 | SC2 (`ended`) | Below. Once the player has left or pressed Stop: `RequestQuit`, and ended by force. Never more than 5 s, saving included |
 | Players' connection, Virtual Observer | Stay until both SC2s are closed (the guest's app sends `sc2_closed`), because an SC2 that loses them stops, also on the result screen. A new launch, an abort or closing the lobby ends them at once; without news, 11 minutes |
 
-**When has the player left?** SC2's API does not say, and started through the API SC2 has no menus: what remains is a black screen. [resultScreen.js](../src/sc2/resultScreen.js) looks every half second:
+**When has the player left?** SC2's API status says `ended` before and after, and started through the API SC2 has no menus: what remains is a black screen. [resultScreen.js](../src/sc2/resultScreen.js) looks every half second:
 
-- **Game clock** (SC2's local status page, `127.0.0.1:6119`): runs on behind the result screen and stops when the player leaves. Every SC2 wants this port and only one gets it, so the page is read only while Windows (`netstat`) names our own SC2 process as the only listener.
-- **Match connection:** an SC2 that still sends turns has not left. That tells a pause from leaving.
-- It closes 3 s after both have stopped; 5 s after the clock alone if there is no tunnel (AI, two players on one PC); 15 s after the end without a clock to trust; after 60 s of a standing clock in a pause or a rewound match; when SC2 has not answered for 10 s; and after 10 minutes in any case.
-- **Limit:** a pause of more than 5 s after a match against the AI looks like leaving and closes SC2.
-- **Not confirmed with a real SC2:** `SC2LAN_OWN_CLOCK_PORT=1` in the environment starts SC2 with `-clientapi 127.0.0.1:<port>`, for a status page of its own. The name is in the program file next to the default address; what it accepts is not known. Off by default, and the check of the process applies to it too.
+- **Asking for the replay** (`RequestSaveReplay`) tells, on build 98745:
+
+  | The player | SC2 answers |
+  |---|---|
+  | Looks at the result, plays on ("Return to game"), paused, opened the menu | The replay, in about 30 ms |
+  | Rewound the match | `SaveReplay not supported for replays` |
+  | Left (Score Screen, or Quit Replay) | `Game not initialized.`, from about 1.2 s after the click |
+
+  0.7 s of the last answer close SC2. It counts only after another answer from the same SC2. Never ask for the game info or an observation at that point: `RequestGameInfo` crashed an SC2 that had left.
+- **Game clock** (SC2's local status page, `127.0.0.1:6119`): while it runs, nothing is asked. It stops when the player leaves, and in a pause, a rewound match or, against the AI, the open menu. The page is read only while Windows (`netstat`) names our own SC2 process as the only listener; checked every 5 s and at once when the clock does not simply go on, and never for a process that has ended.
+- **Two SC2s on one PC:** if the usual port is taken, SC2 is started with `-clientapi 127.0.0.1:<port>` and has a status page of its own. An SC2 that started without a port does not take a free one later.
+- **No clear answer** (expected for resumed matches, of which SC2 saves no replay): it closes 3 s after the clock and the match connection have stopped; 5 s after the clock alone if there is no tunnel; 15 s after the end without a clock; after 60 s of a standing clock while SC2 still sends turns.
+- In any case it closes when SC2 has not answered for 10 s, and after 10 minutes.
+
+Measured with one SC2 against the AI, 2026-12-27: from the click on Score Screen until the process is gone 3.8 s (6.5 s before the replay question), about 2.4 s of it black; about 1.3 s is SC2's own exit. Stop on the result: 1.5 to 1.6 s.
 
 **A new match** first closes an SC2 that is still open on this PC (`_closeOldSc2` in `server.js`) and waits for it; so does a live view. What an older match still reports only reaches the history: its events count only while its runner is the current one, and in the lobby only with the current `launchId`. Closing the console or Ctrl+C on the result screen saves the replay and closes SC2 first.
 
