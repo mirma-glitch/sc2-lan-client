@@ -1,6 +1,6 @@
-# SC2 LAN Relay — Cloudflare Worker (Free Tier)
+# DirectLock Relay — Cloudflare Worker (Free Tier)
 
-Self-hosted Global Lobby Browser + Zero-Port-Forward NAT Signaling for **SC2 LAN Client**.
+Self-hosted Global Lobby Browser + Zero-Port-Forward NAT Signaling for **DirectLock**.
 
 - **100% Cloudflare Workers Free Plan compatible** — uses **SQLite-backed Durable Objects** (`new_sqlite_classes`) + **WebSocket Hibernation API** (idle connected Lobby Browsers do not burn GB-s duration).
 - **Zero external runtime dependencies** — end users never install Wrangler or `npm`. Only the developer runs `npx wrangler deploy` once.

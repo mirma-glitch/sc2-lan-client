@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SC2 LAN Client</title>
+  <title>DirectLock</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,9 +11,8 @@
     <!-- Left Navigation Rail (ShieldBattery-inspired) -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-emblem">SC2</div>
         <div class="brand-text">
-          <div class="brand-title">SC2 LAN</div>
+          <div class="brand-title">DirectLock</div>
           <div class="brand-sub">LOCAL MULTIPLAYER</div>
         </div>
       </div>
@@ -56,7 +55,7 @@
             <div class="profile-ip" id="profile-ip">Local: Detecting...</div>
           </div>
         </div>
-        <button id="btn-quit-app" class="btn btn-ghost btn-xs btn-quit" title="Stop the SC2 LAN server on this PC">Quit App</button>
+        <button id="btn-quit-app" class="btn btn-ghost btn-xs btn-quit" title="Stop the DirectLock server on this PC">Quit App</button>
       </div>
     </aside>
 
@@ -482,9 +481,9 @@
               • <strong>TCP &amp; UDP 5677–5695</strong> (SC2 Direct Match)<br/>
               <strong>Option B — Zero Port Forwarding:</strong> Install <strong>ZeroTier</strong>, <strong>Tailscale</strong>, or <strong>Radmin VPN</strong> with your friends, switch Host Mode to <em>Local LAN / VPN</em>, and pick that adapter above.
             </p>
-            <pre class="code-box">netsh advfirewall firewall add rule name="SC2 LAN Client" dir=in action=allow protocol=TCP localport=5677-7900
-netsh advfirewall firewall add rule name="SC2 LAN Match UDP" dir=in action=allow protocol=UDP localport=5677-5695
-netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow protocol=UDP localport=41234</pre>
+            <pre class="code-box">netsh advfirewall firewall add rule name="DirectLock" dir=in action=allow protocol=TCP localport=5677-7900
+netsh advfirewall firewall add rule name="DirectLock Match UDP" dir=in action=allow protocol=UDP localport=5677-5695
+netsh advfirewall firewall add rule name="DirectLock Discovery" dir=in action=allow protocol=UDP localport=41234</pre>
           </div>
         </div>
       </section>

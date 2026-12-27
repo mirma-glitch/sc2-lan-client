@@ -1,4 +1,4 @@
-"""SC2 LAN memory helper. Run by the bundled, PSF-signed portable Python only.
+"""DirectLock memory helper. Run by the bundled, PSF-signed portable Python only.
 
     python.exe -I -S -B main.py <subcommand> [options]
 

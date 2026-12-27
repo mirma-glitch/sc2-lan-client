@@ -44,7 +44,7 @@ test('an old Node: both versions are shown, and winget runs only after a yes', (
   const yes = check({ 'where.exe': 0, 'choice.exe': 1, winget: 0 });
   assert.equal(yes.ok, false, 'the running Node is still the old one');
   assert.equal(yes.ran.at(-1), 'winget install -e --id OpenJS.NodeJS.LTS');
-  assert.match(yes.text, /20\.11\.1[\s\S]*22\.2\.0[\s\S]*was updated.*start SC2 LAN Client again/);
+  assert.match(yes.text, /20\.11\.1[\s\S]*22\.2\.0[\s\S]*was updated.*start DirectLock again/);
 
   for (const answer of [2, 0, 255, null]) { // no, Ctrl+C, error, no choice.exe
     const no = check({ 'where.exe': 0, 'choice.exe': answer });
@@ -70,7 +70,7 @@ test('the guard comes first everywhere, and stays readable for old Node versions
   for (const name of ['src/server.js', 'scripts/launch.js']) {
     assert.match(read(name).split('\n').find((l) => l.includes('require(')), /nodeGuard/, name);
   }
-  const bat = read('Launch-SC2-LAN.bat');
+  const bat = read('Launch-DirectLock.bat');
   assert.ok(bat.indexOf('node src\\nodeGuard.js') > 0 && bat.indexOf('node src\\nodeGuard.js') < bat.indexOf('node scripts\\launch.js'));
   assert.doesNotMatch(read('src/nodeGuard.js').replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, ''), /=>|`|\b(let|const|class|async)\b|\?\.|\?\?|\.\.\./);
 });

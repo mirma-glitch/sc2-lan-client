@@ -3,7 +3,7 @@
 const http = require('http');
 
 /**
- * Zero-dependency Global Lobby Directory ("Master Server") for SC2 LAN Client.
+ * Zero-dependency Global Lobby Directory ("Master Server") for DirectLock.
  * Deploy anywhere Node.js runs (Render, Railway, Fly.io, VPS, or self-hosted).
  *
  * Endpoints:
@@ -144,7 +144,7 @@ function createDirectoryServer() {
 if (require.main === module) {
   const server = createDirectoryServer();
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[SC2 LAN Global Directory] Listening on http://0.0.0.0:${PORT}`);
+    console.log(`[DirectLock Global Directory] Listening on http://0.0.0.0:${PORT}`);
   });
 }
 

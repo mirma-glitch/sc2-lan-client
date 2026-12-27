@@ -61,7 +61,7 @@ class WaitingWindow {
       const res = await this._run(pythonExe, ['--restore', String(value)]);
       if (res.ok) return res;
     }
-    if (this._alive()) console.error('[SC2 LAN Client] SC2 keeps a changed -listen value: the end of this match may not be noticed. Close SC2 after the match.');
+    if (this._alive()) console.error('[DirectLock] SC2 keeps a changed -listen value: the end of this match may not be noticed. Close SC2 after the match.');
     return null;
   }
 

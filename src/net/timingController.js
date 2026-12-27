@@ -182,7 +182,7 @@ class TimingController {
       this.shadow = null;
       this.shadowError = String(err?.message ?? err);
       this._stopWatch();
-      console.warn(`[SC2 LAN Client] Timing report stopped, the match is not affected: ${this.shadowError}`);
+      console.warn(`[DirectLock] Timing report stopped, the match is not affected: ${this.shadowError}`);
       return null;
     }
   }

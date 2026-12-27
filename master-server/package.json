@@ -1,7 +1,7 @@
 {
-  "name": "sc2-lan-directory",
+  "name": "directlock-directory",
   "version": "1.0.0",
-  "description": "Zero-dependency Global Lobby Directory server for SC2 LAN Client",
+  "description": "Zero-dependency Global Lobby Directory server for DirectLock",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

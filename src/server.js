@@ -228,10 +228,10 @@ class LocalAppDaemon {
       .then((status) => {
         this.guestHelperStatus = { ...status, checked: true };
         console.log(
-          `[SC2 LAN Client] Helper probe: helperState=${status.helperState}, canRunHelper=${status.canRunHelper}, blockedBySac=${status.blockedBySac}, sacState=${status.sacState}, signed=${Boolean(status.signature?.signed)}, errorCode=${status.errorCode || 'none'}, errno=${status.errno ?? 'none'}`
+          `[DirectLock] Helper probe: helperState=${status.helperState}, canRunHelper=${status.canRunHelper}, blockedBySac=${status.blockedBySac}, sacState=${status.sacState}, signed=${Boolean(status.signature?.signed)}, errorCode=${status.errorCode || 'none'}, errno=${status.errno ?? 'none'}`
         );
         if (!status.canRunHelper) {
-          console.warn(`[SC2 LAN Client] Guest unlock helper unavailable: ${status.error || 'unknown'}`);
+          console.warn(`[DirectLock] Guest unlock helper unavailable: ${status.error || 'unknown'}`);
         }
         // Propagate late probe completion into any active lobby so Auto-Swap is never missed
         if (this.role === 'host' && this.lobbyHost) {
@@ -261,7 +261,7 @@ class LocalAppDaemon {
       this.httpServer.listen(UI_PORT, '127.0.0.1', () => resolve());
     });
 
-    console.log(`[SC2 LAN Client] Running at http://127.0.0.1:${UI_PORT}`);
+    console.log(`[DirectLock] Running at http://127.0.0.1:${UI_PORT}`);
     return UI_PORT;
   }
 
@@ -481,7 +481,7 @@ class LocalAppDaemon {
     const pathname = urlObj.pathname;
 
     if (this._shutdownPromise && pathname !== '/api/shutdown') {
-      return this._sendJson(res, 503, { error: 'SC2 LAN Client is shutting down.' });
+      return this._sendJson(res, 503, { error: 'DirectLock is shutting down.' });
     }
 
     if (pathname.startsWith('/api/')) {
@@ -1282,7 +1282,7 @@ class LocalAppDaemon {
           throw directErr;
         }
         // Direct port blocked by host router/CGNAT — fall back seamlessly to Zero-Port-Forward Relay!
-        console.log(`[SC2 LAN] Direct join to ${ip}:${port} failed; falling back to Zero-Port-Forward Relay (${resolvedLobbyId})...`);
+        console.log(`[DirectLock] Direct join to ${ip}:${port} failed; falling back to Zero-Port-Forward Relay (${resolvedLobbyId})...`);
       }
     }
 
@@ -1565,13 +1565,13 @@ class LocalAppDaemon {
   /** Gets the lobby's files ready: LAN lobbies download what is missing, Global ones only check. */
   _syncGuestFiles({ map = true, mod = true, replay = true } = {}) {
     const state = this.guestLobbyState;
-    if (replay) this._syncGuestReplay(state.resume).catch((err) => console.warn(`[SC2 LAN Client] Could not get the replay: ${err.message}`));
+    if (replay) this._syncGuestReplay(state.resume).catch((err) => console.warn(`[DirectLock] Could not get the replay: ${err.message}`));
     if (!map && !mod) return;
     if (this._checksOwnFiles()) {
       try {
         this._checkGuestFiles(state);
       } catch (err) {
-        console.warn(`[SC2 LAN Client] Could not check the map files: ${err.message}`);
+        console.warn(`[DirectLock] Could not check the map files: ${err.message}`);
       }
       return;
     }
@@ -2174,7 +2174,7 @@ class LocalAppDaemon {
       measureRtt: async () => summarizeRtt((await tunnel.measureRtt()) || []),
       onMark: (mark) => lobby.addResumeMark(mark),
       onRetry: () => lobby.restartResumeView(),
-      log: (line) => console.log(`[SC2 LAN Client] ${line}`),
+      log: (line) => console.log(`[DirectLock] ${line}`),
     });
     player.on('lost', (err) => coordinator.cancel(err));
     player.on('cancelled', (err) => coordinator.cancel(err));
@@ -2350,7 +2350,7 @@ class LocalAppDaemon {
       kind: resume ? 'rehost' : 'normal',
       shadow: this.configStore.get().timingShadow,
       policy: Object.keys(TURN_POLICIES).find((name) => TURN_POLICIES[name].label === label),
-      onReport: (text) => console.log(`[SC2 LAN Client] Timing: ${text}`),
+      onReport: (text) => console.log(`[DirectLock] Timing: ${text}`),
     });
   }
 
@@ -2617,7 +2617,7 @@ class LocalAppDaemon {
     try {
       if (save()) this._broadcastUi(this._getFullSnapshot());
     } catch (err) {
-      console.warn(`[SC2 LAN Client] The replay of the live view was not saved: ${err.message}`);
+      console.warn(`[DirectLock] The replay of the live view was not saved: ${err.message}`);
       this._broadcastUi({ type: 'toast', level: 'warn', message: `The replay could not be saved: ${err.message}` });
     }
   }
@@ -2659,7 +2659,7 @@ class LocalAppDaemon {
     });
     runner.on('replay', ({ replayPath, error }) => {
       if (error) {
-        console.warn(`[SC2 LAN Client] The replay was not saved: ${error}`);
+        console.warn(`[DirectLock] The replay was not saved: ${error}`);
         this._broadcastUi({ type: 'toast', level: 'warn', message: `The replay could not be saved: ${error}` });
         return;
       }
@@ -2721,7 +2721,7 @@ class LocalAppDaemon {
     try {
       write();
     } catch (err) {
-      console.error('[SC2 LAN Client] The match history was not written:', err);
+      console.error('[DirectLock] The match history was not written:', err);
       this._broadcastUi({ type: 'toast', level: 'warn', message: `The match history could not be saved: ${err.message}` });
     }
   }
@@ -2751,7 +2751,7 @@ class LocalAppDaemon {
   }
 
   async _shutdown() {
-    console.log('[SC2 LAN Client] Shutting down...');
+    console.log('[DirectLock] Shutting down...');
     try {
       const runner = this.matchRunner;
       if (runner) {
@@ -2763,7 +2763,7 @@ class LocalAppDaemon {
       await settleWithin(this._closingOld, RUNNER_STOP_LIMIT_MS); // it may still be saving a replay
       await this._leaveLobbyForExit();
     } catch (err) {
-      console.error('[SC2 LAN Client] Shutdown cleanup failed:', err); // the app must still quit
+      console.error('[DirectLock] Shutdown cleanup failed:', err); // the app must still quit
     }
     this._broadcastUi({ type: 'server_stopped' }); // also lifts the page's own "leave?" question
     await this.appWindow.close();
@@ -2787,7 +2787,7 @@ class LocalAppDaemon {
    */
   exitOnSignal(signal) {
     if (this._shutdownPromise) return this._shutdownPromise; // Quit App, or a second Ctrl+C
-    console.log(`[SC2 LAN Client] ${signal}: shutting down...`);
+    console.log(`[DirectLock] ${signal}: shutting down...`);
     const { matchRunner: runner } = this;
     // A result screen is closed first, because its replay may still be being saved.
     const finishing = runner?.matchOver ? runner.stop() : this._closingOld;
@@ -2799,7 +2799,7 @@ class LocalAppDaemon {
         this._broadcastUi({ type: 'server_stopped' });
         this.stop({ dropped });
       } catch (err) {
-        console.error('[SC2 LAN Client] Shutdown cleanup failed:', err); // the app must still quit
+        console.error('[DirectLock] Shutdown cleanup failed:', err); // the app must still quit
       }
       this._exitProcess(0);
     })();
@@ -2818,7 +2818,7 @@ class LocalAppDaemon {
    * no page has been connected for `graceMs`. So a page that reloads, or the UI in another tab, keeps it.
    */
   async _onAppWindowClosed(graceMs = UI_GONE_GRACE_MS, pollMs = Math.min(graceMs, UI_GONE_POLL_MS)) {
-    if (this._inMatchHere()) console.log('[SC2 LAN Client] App window closed during a match: the server runs until it is over.');
+    if (this._inMatchHere()) console.log('[DirectLock] App window closed during a match: the server runs until it is over.');
     const mayStop = () => !this.uiWs.clients.size && !this._inMatchHere();
     let uiSeenAt = performance.now();
     for (;;) {
@@ -2829,7 +2829,7 @@ class LocalAppDaemon {
       if (await this.appWindow.refresh() || this._shutdownPromise) return;
       if (mayStop()) break; // the search for the window takes a moment
     }
-    console.log('[SC2 LAN Client] App window closed and no match running.');
+    console.log('[DirectLock] App window closed and no match running.');
     await this.shutdown();
     this.stop();
     this._exitProcess(0);
@@ -2869,7 +2869,7 @@ class LocalAppDaemon {
 if (require.main === module) {
   const daemon = new LocalAppDaemon();
   daemon.start().catch((err) => {
-    console.error('[SC2 LAN Client] Fatal startup error:', err);
+    console.error('[DirectLock] Fatal startup error:', err);
     process.exit(1);
   });
 

@@ -1,4 +1,4 @@
-"""`guest-unlock`: restores native 3D world input on an SC2 LAN Guest.
+"""`guest-unlock`: restores native 3D world input on a DirectLock Guest.
 
 Data-only (.data, PAGE_READWRITE), 16 bytes at most, with SC2 suspended:
 1. Clears Bit 10 (0x0400) in both copies of the world-input lock.

@@ -124,7 +124,7 @@ async function soapCall(service, action, bodyXml) {
   }
 }
 
-async function addPortMapping(service, { port, externalPort = port, protocol, internalClient, description = 'SC2 LAN Client', leaseSeconds = 3600 }) {
+async function addPortMapping(service, { port, externalPort = port, protocol, internalClient, description = 'DirectLock', leaseSeconds = 3600 }) {
   const body =
     '<NewRemoteHost></NewRemoteHost>' +
     `<NewExternalPort>${externalPort}</NewExternalPort>` +
@@ -159,7 +159,7 @@ async function getExternalIp(service) {
 }
 
 /**
- * Attempts to automatically forward SC2 LAN Client ports via UPnP on the local router:
+ * Attempts to automatically forward DirectLock ports via UPnP on the local router:
  * - TCP lobbyPort (7780)
  * - TCP & UDP game ports (baseGamePort .. baseGamePort + 9, i.e., 5677-5686)
  */
@@ -178,11 +178,11 @@ async function autoForwardPorts({ localIp, lobbyPort = 7780, baseGamePort = 5677
     return { ok: false, reason: 'Router found, but WANIPConnection UPnP service was not exposed', location, mapped: [] };
   }
 
-  const wanted = [{ port: lobbyPort, protocol: 'TCP', desc: 'SC2 LAN Lobby' }];
+  const wanted = [{ port: lobbyPort, protocol: 'TCP', desc: 'DirectLock Lobby' }];
   for (let i = 0; i < gamePortCount; i++) {
     const p = baseGamePort + i;
-    wanted.push({ port: p, protocol: 'TCP', desc: `SC2 LAN Match ${p}` });
-    wanted.push({ port: p, protocol: 'UDP', desc: `SC2 LAN Match ${p}` });
+    wanted.push({ port: p, protocol: 'TCP', desc: `DirectLock Match ${p}` });
+    wanted.push({ port: p, protocol: 'UDP', desc: `DirectLock Match ${p}` });
   }
 
   const mapped = [];

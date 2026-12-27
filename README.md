@@ -1,4 +1,6 @@
-# SC2 LAN Client
+# DirectLock
+
+DirectLock — an unofficial local/P2P lobby and network utility for StarCraft II. Not affiliated with or endorsed by Blizzard Entertainment.
 
 **Play StarCraft II 1v1 with a friend, on your own network or over the internet, without logging in to Battle.net.** Create a lobby, let your friend join, click Ready and play. Friends can watch live in their own StarCraft II, and a match that broke off can go on from its saved replay.
 
@@ -93,12 +95,12 @@
 |---|---|
 | **Windows x64** and **StarCraft II** | Free through Battle.net. Every special feature needs build `5.0.17.98745` (`Base98745`): mouse control for the joining player, longer turns, live view and resuming |
 | **Node.js 22.2 or later** | From [nodejs.org](https://nodejs.org/). With an older one the app offers to update it |
-| **A map** | One is included: **At Eternity's Edge LE** by **depressed1** ([credits](maps/README.md)). [Add more](#maps-and-observer-mods) |
+| **A map** | To host, add your own [melee map](maps/README.md) to the app’s `maps` folder. No maps are bundled. |
 
 ### Install and start
 
 1. On this project's GitHub page, choose **Code > Download ZIP** and extract it to a folder of your own.
-2. Double-click `Launch-SC2-LAN.bat`. The app opens in its own window and looks for StarCraft II.
+2. Double-click `Launch-DirectLock.bat`. The app opens in its own window and looks for StarCraft II.
 3. Open **Settings**: check the StarCraft II folder and version, and under **Local LAN / VPN Adapter IP** choose the network you play on. Both players need the same version.
 
 On the first start the app downloads a small, signed copy of Python (about 12 MB) for its helper ([why](#the-helper)).
@@ -237,7 +239,7 @@ Put `.SC2Map` files in either folder. Subfolders are scanned too.
 | Folder | Notes |
 |---|---|
 | `<StarCraft II>\Maps\` | Usually `C:\Program Files (x86)\StarCraft II\Maps\`. Uses the SC2 folder chosen in **Settings**. |
-| `<this app>\maps\` | Next to `Launch-SC2-LAN.bat`. |
+| `<this app>\maps\` | Next to `Launch-DirectLock.bat`. |
 
 Create the folder if it does not exist. If two files have the same name, only one is listed for hosting, and the app's `maps\` folder wins. When joining, the app checks all of them. The app keeps its own working copies in `<StarCraft II>\Maps\SC2LAN\`.
 
@@ -376,7 +378,7 @@ You can run your own lobby relay on Cloudflare: [Relay deployment](cloudflare-re
 To see the log live, start the app from a terminal:
 
 ```powershell
-.\Launch-SC2-LAN.bat --console
+.\Launch-DirectLock.bat --console
 ```
 
 With a match running, this checks the SC2 build and the mouse control of the joining player:
@@ -397,15 +399,15 @@ node scripts\unlock-diag.js
 If another PC cannot see or join your lobby, run these once in an **administrator** PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="SC2 LAN Client" dir=in action=allow protocol=TCP localport=5677-7900
+netsh advfirewall firewall add rule name="DirectLock" dir=in action=allow protocol=TCP localport=5677-7900
 ```
 
 ```powershell
-netsh advfirewall firewall add rule name="SC2 LAN Match UDP" dir=in action=allow protocol=UDP localport=5677-5695
+netsh advfirewall firewall add rule name="DirectLock Match UDP" dir=in action=allow protocol=UDP localport=5677-5695
 ```
 
 ```powershell
-netsh advfirewall firewall add rule name="SC2 LAN Discovery" dir=in action=allow protocol=UDP localport=41234
+netsh advfirewall firewall add rule name="DirectLock Discovery" dir=in action=allow protocol=UDP localport=41234
 ```
 
 ## Security and privacy

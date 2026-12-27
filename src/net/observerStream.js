@@ -246,7 +246,7 @@ class ViewerStream {
     try {
       this._onDone(reason);
     } catch (err) {
-      console.warn(`[SC2 LAN Client] Viewer stream: ${err.message}`);
+      console.warn(`[DirectLock] Viewer stream: ${err.message}`);
     }
   }
 

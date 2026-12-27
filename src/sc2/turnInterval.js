@@ -96,7 +96,7 @@ function startWatchingHelper({
       ...(res.smoothing ? { smoothing: res.smoothing } : {}), // 150 ms turns only; optional
     };
     if (ok && res.smoothing && !res.smoothing.ok) {
-      console.warn(`[SC2 LAN Client] Motion smoothing for ${turnMs} ms turns was not applied; the match continues: ${res.smoothing.error}`);
+      console.warn(`[DirectLock] Motion smoothing for ${turnMs} ms turns was not applied; the match continues: ${res.smoothing.error}`);
     }
     appendUnlockLog({
       ts, command, pid, baseBuild, args, events,

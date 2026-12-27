@@ -88,7 +88,7 @@ test('waitForApp: true once the UI answers, false early on a fatal startup error
   assert.equal(await waitForApp({ port: await serve(t, (req, res) => res.end(PAGE)), logPath: null }), true);
   const log = tempLog(t);
   rotateLog(log);
-  fs.writeFileSync(log, '[SC2 LAN Client] Fatal startup error: EADDRINUSE');
+  fs.writeFileSync(log, '[DirectLock] Fatal startup error: EADDRINUSE');
   const started = Date.now();
   assert.equal(await waitForApp({ port: await freePort(), logPath: log, limitMs: 20000 }), false);
   assert.ok(Date.now() - started < 5000);

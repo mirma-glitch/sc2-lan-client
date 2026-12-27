@@ -270,7 +270,7 @@ class SC2Tunnel {
       try {
         this.extraTcpServers.push(await this._listenTcp(bind, `${EXTRA_CONNS[i]}${this.role[0]}`));
       } catch (err) { // the players' own link works without it
-        console.warn(`[SC2 LAN Client] TCP port ${bind} for live observing is not available: ${err.message}`);
+        console.warn(`[DirectLock] TCP port ${bind} for live observing is not available: ${err.message}`);
       }
     }
   }
@@ -975,7 +975,7 @@ class SC2Tunnel {
     if (becameReady) this._later(FAN_KEEP_MS, () => this._closeFan());
     if (this._shownPath !== this.pathKind) {
       this._shownPath = this.pathKind;
-      console.log(`[SC2 LAN Client] Connection to the other PC: ${this.pathLabel}`);
+      console.log(`[DirectLock] Connection to the other PC: ${this.pathLabel}`);
       this._emitStats();
     }
     if (becameReady) this._flushRudp();
@@ -1141,7 +1141,7 @@ class SC2Tunnel {
     } catch (err) {
       if (this.closed) return;
       this._turnFailures += 1;
-      console.warn(`[SC2 LAN Client] No TURN relay: ${err.message}`);
+      console.warn(`[DirectLock] No TURN relay: ${err.message}`);
       // Trying again within seconds cannot help once the day's credentials are used up.
       if (credentials?.reason !== 'daily_limit' && this._turnFailures < TURN_MAX_FAILURES) {
         this._later(replace ? 4 * TURN_RETRY_MS : TURN_RETRY_MS, () => this._startTurn({ replace }));
@@ -1158,7 +1158,7 @@ class SC2Tunnel {
     turn.on('message', (packet, { address, port }) => this._receive(packet, { address, port, via: 'turn', turn }));
     turn.on('close', (err) => {
       if (this.closed || this.turn !== turn) return;
-      console.warn(`[SC2 LAN Client] TURN relay lost: ${err.message}`);
+      console.warn(`[DirectLock] TURN relay lost: ${err.message}`);
       this.turn = null;
       const inUse = this.remoteUdpPeer?.turn === turn;
       this._later(TURN_RETRY_MS / 3, () => this._startTurn({ replace: inUse }));

@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Helper for Launch-SC2-LAN.bat, which itself starts the server.
+ * Helper for Launch-DirectLock.bat, which itself starts the server.
  *   prepare  Is the app already running? Exit 0: start the server, 10: running and now shown, 1: error.
  *   open     Waits for the server, then shows the UI. Exit 0, or 1 after printing the end of the log.
  * With --console the server logs to its terminal, so data/server.log is left alone.
@@ -32,7 +32,7 @@ function probePort(port, timeoutMs = 1500) {
       res.setEncoding('utf8');
       res.on('data', (chunk) => { if (body.length < 65536) body += chunk; });
       res.on('end', () => {
-        resolve(res.statusCode === 200 && body.includes('<title>SC2 LAN Client</title>') ? 'app' : 'other');
+        resolve(res.statusCode === 200 && body.includes('<title>DirectLock</title>') ? 'app' : 'other');
       });
       res.on('error', () => resolve('other'));
     });
@@ -138,8 +138,8 @@ async function main([command, ...flags]) {
       return EXIT.alreadyRunning;
     }
     console.error(result === 'port-busy'
-      ? `[ERROR] Port ${port} is in use by another program, or by an SC2 LAN server that does not respond.`
-      : `[ERROR] ${LOG_PATH} cannot be replaced. Another SC2 LAN server may still be using it.`);
+      ? `[ERROR] Port ${port} is in use by another program, or by a DirectLock server that does not respond.`
+      : `[ERROR] ${LOG_PATH} cannot be replaced. Another DirectLock server may still be using it.`);
     return EXIT.error;
   }
 
@@ -149,7 +149,7 @@ async function main([command, ...flags]) {
       openUi(port);
       return EXIT.ok;
     }
-    console.error('[ERROR] The SC2 LAN server did not start.');
+    console.error('[ERROR] The DirectLock server did not start.');
     if (logPath) console.error(`Log: ${logPath}\n${readLog(logPath).trimEnd().split(/\r?\n/).slice(-15).join('\n')}`);
     return EXIT.error;
   }

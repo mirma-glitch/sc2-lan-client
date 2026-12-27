@@ -19,9 +19,8 @@ replays/*.SC2Replay
 maps/*
 *.SC2Map
 *.zip
-# ...except the bundled default map and its credits
+# Keep only the map setup instructions
 !maps/README.md
-!maps/At Eternitys Edge LE.SC2Map
 
 # OS & editor files
 .DS_Store

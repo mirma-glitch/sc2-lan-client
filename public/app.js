@@ -67,7 +67,7 @@ const VIEW_TITLES = {
 
 function switchView(viewName) {
   state.activeView = viewName;
-  document.getElementById('view-title').textContent = VIEW_TITLES[viewName] || 'SC2 LAN';
+  document.getElementById('view-title').textContent = VIEW_TITLES[viewName] || 'DirectLock';
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === viewName);
   });
@@ -543,9 +543,9 @@ function renderHostForm() {
   const maps = state.env.maps || [];
 
   if (!maps.length) {
-    select.innerHTML = '<option value="">No .SC2Map files found in StarCraft II/Maps</option>';
+    select.innerHTML = '<option value="">No .SC2Map files found</option>';
     hint.dataset.found = '';
-    hint.textContent = 'Tip: Download Melee maps into C:\\Program Files (x86)\\StarCraft II\\Maps\\ to host matches.';
+    hint.textContent = 'Add a .SC2Map file to the maps folder next to Launch-DirectLock.bat, then press F5.';
   } else {
     const prev = select.value;
     select.innerHTML = maps
@@ -973,7 +973,7 @@ function renderMaps() {
   );
 
   if (!maps.length) {
-    el.innerHTML = '<div class="empty-state"><div class="empty-title">No maps found</div><p>Place .SC2Map files inside your StarCraft II\\Maps folder.</p></div>';
+    el.innerHTML = '<div class="empty-state"><div class="empty-title">No maps found</div><p>Place a .SC2Map file in the DirectLock maps folder or your StarCraft II Maps folder, then press F5.</p></div>';
     return;
   }
 
@@ -1377,12 +1377,12 @@ function showServerStopped() {
 
 /** Replaces the whole page: nothing on it works without the server. */
 function renderServerStopped() {
-  document.title = 'SC2 LAN Client (stopped)';
+  document.title = 'DirectLock (stopped)';
   document.body.innerHTML = `
     <div class="stopped-screen">
       <h1>Server stopped</h1>
       <p>You can close this tab.</p>
-      <p class="muted">To play again, start <strong>Launch-SC2-LAN.bat</strong>.</p>
+      <p class="muted">To play again, start <strong>Launch-DirectLock.bat</strong>.</p>
     </div>`;
 }
 

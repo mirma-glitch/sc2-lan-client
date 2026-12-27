@@ -1,16 +1,16 @@
 @echo off
 setlocal
-title SC2 LAN Client
+title DirectLock
 cd /d "%~dp0"
 
 :: Double-click: the server runs hidden and logs to data\server.log. Stop it with Quit App in the UI.
-:: Launch-SC2-LAN.bat --console: the server runs in this window. Stop it with Ctrl+C.
+:: Launch-DirectLock.bat --console: the server runs in this window. Stop it with Ctrl+C.
 set "MODE="
 if /i "%~1"=="--console" set "MODE=--console"
 
 where node >nul 2>nul
 if not %errorlevel%==0 (
-  echo [ERROR] Node.js 22.2 or newer is required to run SC2 LAN Client.
+  echo [ERROR] Node.js 22.2 or newer is required to run DirectLock.
   echo Download it from https://nodejs.org/
   pause
   exit /b 1
@@ -23,7 +23,7 @@ if not %errorlevel%==0 (
   exit /b 1
 )
 
-echo Starting SC2 LAN Client...
+echo Starting DirectLock...
 node scripts\launch.js prepare %MODE%
 if %errorlevel%==10 exit /b 0
 if not %errorlevel%==0 (
@@ -41,7 +41,7 @@ if defined MODE (
 :: cmd.exe is the hidden process so that stdout and stderr can share one log; Start-Process needs two files.
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c node src\server.js >data\server.log 2>&1' -WindowStyle Hidden -ErrorAction Stop"
 if not %errorlevel%==0 (
-  echo [ERROR] Windows did not start the hidden server. Try: Launch-SC2-LAN.bat --console
+  echo [ERROR] Windows did not start the hidden server. Try: Launch-DirectLock.bat --console
   pause
   exit /b 1
 )

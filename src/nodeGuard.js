@@ -56,10 +56,10 @@ function checkNode(opts) {
   var print = o.print || function (line) { console.error(line); };
   if (isSupported(version)) return true;
 
-  print('[ERROR] This Node.js is too old for SC2 LAN Client.');
+  print('[ERROR] This Node.js is too old for DirectLock.');
   print('  Found:    ' + version);
   print('  Required: ' + REQUIRED + ' or newer');
-  var byHand = 'Get the current LTS version from ' + DOWNLOAD_URL + ' and start SC2 LAN Client again.';
+  var byHand = 'Get the current LTS version from ' + DOWNLOAD_URL + ' and start DirectLock again.';
   if (platform !== 'win32' || !interactive) {
     print(byHand);
     return false;
@@ -73,7 +73,7 @@ function checkNode(opts) {
     return false;
   }
   if (run('winget', WINGET_ARGS) === 0) {
-    print('Node.js was updated. Close this window and start SC2 LAN Client again.');
+    print('Node.js was updated. Close this window and start DirectLock again.');
   } else {
     print('winget did not finish the update. ' + byHand);
   }

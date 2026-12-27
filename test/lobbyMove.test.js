@@ -44,10 +44,19 @@ function pc(t, playerName, preferredIp = '127.0.0.1') {
   return app;
 }
 
+// Use a small fixture on the organizer's test PC, independent of installed maps.
+function hostLan(app, name, password = '') {
+  const dir = path.join(app.configStore.get().sc2Root, 'Maps');
+  fs.mkdirSync(dir, { recursive: true });
+  const mapRelativePath = 'DirectLockLobbyFixture.SC2Map';
+  fs.writeFileSync(path.join(dir, mapRelativePath), 'test map');
+  return app._hostLobby({ name, hostMode: 'lan', password, mapRelativePath });
+}
+
 /** Olga organizes, Ann is Player 1, Ben is Player 2, Vic watches. */
 async function lobby(t, { password = '', watcher = true } = {}) {
   const [olga, ann, ben] = ['Olga', 'Ann', 'Ben'].map((n) => pc(t, n));
-  await olga._hostLobby({ name: 'Cup', hostMode: 'lan', password });
+  await hostLan(olga, 'Cup', password);
   const host = olga.lobbyHost;
   const join = (app, preferRole) => app._joinLobby({ hostIp: '127.0.0.1', lobbyPort: host.port, password, preferRole });
   await olga._handleLobbyAction({ action: 'assign_role', targetPeerId: 'host', targetRole: 'referee' });
@@ -468,7 +477,7 @@ test('Rehost: the replay and its moment come along, and Player 1 and 2 stay who 
 
 test('apps on one PC stay on 127.0.0.1, whatever address the lobby is announced with', async (t) => {
   const [olga, ann, ben] = ['Olga', 'Ann', 'Ben'].map((n) => pc(t, n, '192.0.2.1'));
-  await olga._hostLobby({ name: 'Cup', hostMode: 'lan' });
+  await hostLan(olga, 'Cup');
   await olga._handleLobbyAction({ action: 'assign_role', targetPeerId: 'host', targetRole: 'referee' });
   for (const app of [ann, ben]) await app._joinLobby({ hostIp: '127.0.0.1', lobbyPort: olga.lobbyHost.port });
   await until('maps', () => olga.lobbyHost.slots.every((s) => s.mapSynced));
@@ -533,7 +542,7 @@ test("Player 1's app closes: everyone hears that the lobby is gone, and can open
   await ann._leaveLobby();
   await until('gone', () => [olga, ben, vic].every((a) => a.role === null));
   for (const app of [olga, ben, vic]) assert.deepEqual(app.toasts, ['Host closed the lobby.']);
-  await olga._hostLobby({ name: 'Cup again', hostMode: 'lan' });
+  await hostLan(olga, 'Cup again');
   assert.equal(olga.lobbyHost.moved, false);
   assert.equal(olga._getRoomView().canControl, true);
 });
@@ -557,7 +566,7 @@ test('the Referee is lost during a match: the match goes on, and the role can be
 
 test('an owner who plays keeps the lobby', async (t) => {
   const [olga, ben] = [pc(t, 'Olga'), pc(t, 'Ben')];
-  await olga._hostLobby({ name: 'Cup', hostMode: 'lan' });
+  await hostLan(olga, 'Cup');
   await ben._joinLobby({ hostIp: '127.0.0.1', lobbyPort: olga.lobbyHost.port });
   await until('map', () => olga.lobbyHost.slots[1].mapSynced);
   await ready(olga);

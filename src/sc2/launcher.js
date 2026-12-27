@@ -680,7 +680,7 @@ class SC2MatchRunner extends EventEmitter {
         if (this._endedEmitted) return; // stopped meanwhile
         this._endedEmitted = true;
         this._finishing = this._finishMatch({ mapName, autoSaveReplay, myPlayerId })
-          .catch((err) => console.error('[SC2 LAN Client] The end of the match:', err));
+          .catch((err) => console.error('[DirectLock] The end of the match:', err));
       },
       onLost: () => { // 'exit' reports the end; without one, SC2 hangs
         if (!this._endedEmitted) this._waitForExitOrKill(API_LOST_MS);
@@ -694,7 +694,7 @@ class SC2MatchRunner extends EventEmitter {
     try {
       this.emit(event, info);
     } catch (err) {
-      console.error(`[SC2 LAN Client] After the match (${event}):`, err);
+      console.error(`[DirectLock] After the match (${event}):`, err);
     }
   }
 
@@ -727,7 +727,7 @@ class SC2MatchRunner extends EventEmitter {
       const outcome = results.find((r) => r.playerId === myPlayerId)?.resultName || 'Match over';
       this._tell('status', { phase: 'ended', message: `${outcome}! Leave the match in StarCraft II when you are done.` });
       const why = await this._waitUntilResultClosed(client);
-      if (why) console.log(`[SC2 LAN Client] Closing StarCraft II: ${why}`);
+      if (why) console.log(`[DirectLock] Closing StarCraft II: ${why}`);
     }
     // Started through the API, SC2 has no menus to go back to: only a black screen would remain.
     await this._quitOrKill(this._stopAt === null ? undefined : this._stopAt + STOP_END_MS - Date.now());

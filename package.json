@@ -1,7 +1,7 @@
 {
-  "name": "sc2-lan-client",
+  "name": "directlock",
   "version": "2.2.1",
-  "description": "Standalone LAN multiplayer client for StarCraft II (inspired by ShieldBattery) using Blizzard's official s2clientprotocol.",
+  "description": "DirectLock is an unofficial local/P2P lobby and network utility for StarCraft II.",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

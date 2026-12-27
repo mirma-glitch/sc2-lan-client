@@ -53,7 +53,7 @@ function buildDebugBundle({ facts, dataDir, unlockLogPath, home }) {
     return `--- ${title}${lines?.length ? `, last ${lines.length} lines` : ''} ---\n${note}`;
   };
   return redact([
-    '=== SC2 LAN Client debug bundle ===',
+    '=== DirectLock debug bundle ===',
     ...facts.map(([name, value]) => `${name}: ${value ?? 'unknown'}`),
     '',
     section('data/server.log', path.join(dataDir, 'server.log'), SERVER_LOG_LINES),

@@ -800,7 +800,7 @@ class LobbyHost extends EventEmitter {
     ws.on('drop', () => {
       const peer = this.peers.get(peerId);
       if (!peer) return;
-      console.log(`[SC2 LAN Client] ${peer.name} lost the relay connection (lobby is ${this.status})`);
+      console.log(`[DirectLock] ${peer.name} lost the relay connection (lobby is ${this.status})`);
       if (this.status !== 'in_game') this._expectPeer(peerId, this.status === 'launching' ? LAUNCH_RESUME_MS : PEER_SILENCE_MS);
       this._broadcastQuietly();
     });
@@ -1687,7 +1687,7 @@ class LobbyHost extends EventEmitter {
     if (virtual) this._settleVirtualObserver(launchPayload);
 
     const rtt = turn.rttMs === null ? 'RTT unknown' : `RTT ${turn.rttMs} ms`;
-    if (turn.peerId) console.log(`[SC2 LAN] ${describeTurn(turn.view())}`);
+    if (turn.peerId) console.log(`[DirectLock] ${describeTurn(turn.view())}`);
     if (isScaledTurn(turn.turnMs)) {
       this._addSystemChat(`Turn length ${turn.turnMs} ms agreed (${rtt}, host's choice: ${turn.policy}): ${turn.basis}.${turn.warning ? ` ${turn.warning}.` : ''}`);
     } else if (turn.reason) {
@@ -1753,7 +1753,7 @@ class LobbyHost extends EventEmitter {
       m.on('failed', (err) => {
         if (this.virtual === virtual) this._virtualObserverFailed(err.message);
       });
-      m.on('warning', (err) => console.warn(`[SC2 LAN Client] Virtual Observer (${m.name}): ${err.message}`));
+      m.on('warning', (err) => console.warn(`[DirectLock] Virtual Observer (${m.name}): ${err.message}`));
     }
     return virtual;
   }
@@ -2178,7 +2178,7 @@ class LobbyHost extends EventEmitter {
           kind: resume ? 'rehost' : 'normal',
           shadow: timingShadow,
           policy: turnPolicy,
-          onReport: (text) => console.log(`[SC2 LAN Client] Timing: ${text}`),
+          onReport: (text) => console.log(`[DirectLock] Timing: ${text}`),
         });
         const tunnel = new SC2Tunnel({
           role: 'host',

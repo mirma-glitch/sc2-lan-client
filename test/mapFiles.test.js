@@ -89,22 +89,18 @@ test('hashes are cached by path, size and time', (t) => {
   assert.notEqual(hashFileSha256(file), second, 'same time, other size');
 });
 
-test('the bundled map is the default, also next to maps that sort before it', (t) => {
-  const repo = path.join(__dirname, '..');
-  const bundled = pickDefaultMap(listMaps(null, repo));
-  assert.equal(bundled.relativePath, 'At Eternitys Edge LE.SC2Map');
-  // Everyone in a Global lobby needs the same bytes.
-  assert.equal(hashFileSha256(bundled.fullPath), 'd340aff4e6cefd97');
-
+test('hosting starts with no map and defaults to the first available local map', (t) => {
   const project = tempDir(t);
   const sc2 = tempDir(t);
   assert.equal(pickDefaultMap(listMaps(sc2, project)), null);
-  write(path.join(sc2, 'Maps', 'AcropolisLE.SC2Map'), 'own');
-  assert.equal(pickDefaultMap(listMaps(sc2, project)).fileName, 'AcropolisLE.SC2Map', 'without it, the first one');
-  const copy = write(path.join(project, 'maps', bundled.fileName), 'bundled');
-  write(path.join(sc2, 'Maps', 'Ladder', bundled.fileName), 'same name');
-  assert.equal(listMaps(sc2, project).length, 2);
-  assert.equal(pickDefaultMap(listMaps(sc2, project)).fullPath, copy);
+  write(path.join(sc2, 'Maps', 'Example.SC2Map'), 'own');
+  assert.equal(pickDefaultMap(listMaps(sc2, project)).fileName, 'Example.SC2Map');
+  const copy = write(path.join(project, 'maps', 'Example.SC2Map'), 'preferred');
+  write(path.join(sc2, 'Maps', 'Ladder', 'Other.SC2Map'), 'other');
+  const maps = listMaps(sc2, project);
+  assert.equal(maps.length, 2);
+  assert.equal(pickDefaultMap(maps), maps[0]);
+  assert.equal(maps.find(m => m.fileName === 'Example.SC2Map').fullPath, copy);
 });
 
 test('a file is found by content among all copies, also behind one with the same name', (t) => {

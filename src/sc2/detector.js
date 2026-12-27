@@ -412,11 +412,9 @@ function listMapFiles(sc2Root, projectRoot) {
 }
 
 /** The map that ships in the app's maps/ folder. */
-const DEFAULT_MAP_FILE = 'At Eternitys Edge LE.SC2Map';
-
-/** The map to start with: the bundled one, else the first in the list, else null. */
+/** Default to the first available local map. */
 function pickDefaultMap(maps) {
-  return maps.find((m) => m.fileName.toLowerCase() === DEFAULT_MAP_FILE.toLowerCase()) || maps[0] || null;
+  return maps[0] || null;
 }
 
 /** The maps to choose from: one per file name. */
@@ -603,7 +601,7 @@ function listHotkeys(projectRoot, gameDocsDir = null) {
 
   // 2. The app's own SC2 profile (edited inside its SC2), then Documents\StarCraft II
   for (const docsDir of [gameDocsDir, detectSC2DocsDir()].filter(Boolean)) {
-    const source = docsDir === gameDocsDir ? 'SC2 LAN' : 'SC2 Docs';
+    const source = docsDir === gameDocsDir ? 'DirectLock' : 'SC2 Docs';
     const scanDirs = [path.join(docsDir, 'Hotkeys')];
     const accountsDir = path.join(docsDir, 'Accounts');
     if (fs.existsSync(accountsDir)) {

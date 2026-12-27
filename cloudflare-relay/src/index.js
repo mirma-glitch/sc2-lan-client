@@ -1,4 +1,4 @@
-// SC2 LAN Client — Self-Hosted Cloudflare Worker Relay
+// DirectLock — Self-Hosted Cloudflare Worker Relay
 // Free-tier compatible: SQLite-backed Durable Objects + WebSocket Hibernation API.
 // Zero external runtime dependencies.
 

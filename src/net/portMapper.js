@@ -142,7 +142,7 @@ class PortMapper {
     const router = await this.warmUp();
     const external = router && await Promise.resolve(router.map(port)).catch(() => null);
     if (!external) return null;
-    console.log(`[SC2 LAN Client] ${router.kind}: the router forwards a UDP port to this PC`);
+    console.log(`[DirectLock] ${router.kind}: the router forwards a UDP port to this PC`);
     const mapping = {
       ip: router.ip,
       port: external,

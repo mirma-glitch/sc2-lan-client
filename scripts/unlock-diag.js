@@ -72,7 +72,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log(`=== SC2 LAN Guest Input Unlock Diagnostic (Base${baseBuild} / ${profile.version}) ===`);
+  console.log(`=== DirectLock Guest Input Unlock Diagnostic (Base${baseBuild} / ${profile.version}) ===`);
   const probe = await probeGuestInputHelper();
   console.log(
     `Helper Probe : helperState=${probe.helperState} | canRunHelper=${probe.canRunHelper} | SAC=${probe.sacState} | signed=${Boolean(probe.signature?.signed)}`
@@ -84,7 +84,7 @@ async function main() {
   const procs = await findListenSc2Processes();
   if (!procs.length) {
     console.log('\nNo running SC2_x64.exe processes with `-listen` found.');
-    console.log('Launch a match in SC2 LAN Client and re-run: node scripts/unlock-diag.js');
+    console.log('Launch a match in DirectLock and re-run: node scripts/unlock-diag.js');
     return;
   }
 
