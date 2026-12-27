@@ -29,6 +29,7 @@ For match traffic, every SC2 talks only to `127.0.0.1`. The tunnel on each PC im
 | [src/server.js](../src/server.js) | Local HTTP API and UI WebSocket; connects lobby, tunnels and match runner |
 | [src/net/lobbyHost.js](../src/net/lobbyHost.js) | Lobby state, roles, Ready gating, SC2 host assignment, launch, Virtual Observer and viewers; serves `/info` and, in LAN lobbies only, `/map`, `/interface` and `/replay` |
 | [src/net/relayLobby.js](../src/net/relayLobby.js) | Lobby messages over the relay; reconnects with the same ID; asks the Worker for TURN credentials |
+| [src/net/lobbyMove.js](../src/net/lobbyMove.js) | Moves the lobby to Player 1's PC when its owner does not play ([below](#moving-the-lobby-to-player-1)) |
 | [src/net/globalRelay.js](../src/net/globalRelay.js) | Global lobby list: publish, refresh, back off on HTTP 429 |
 | [src/net/sc2Tunnel.js](../src/net/sc2Tunnel.js) | IPv4 / IPv6 hole punching, choice of the path, TURN fallback, 3x FEC, reliable TCP-over-UDP, WebSocket fallback, ping measurement |
 | [src/net/turnClient.js](../src/net/turnClient.js) | TURN client (RFC 8656 subset): UDP or TLS to the server, relayed IPv4 UDP, permissions, channels, refresh |
@@ -214,6 +215,20 @@ SC2 runs in lockstep: if one side is silent, the other stands still until SC2's 
 Checked live on one PC through real tunnels, 2026-12-27, in a normal and a resumed match: connection cut with both games responsive, one game frozen, one game ended by force. The lost network was simulated.
 
 The window, same day, real app code: normal match, rematch and Rehost; cut and frozen opponent, several in a row; with a live spectator (normal match: window opened by hand, because two players on one PC have no tunnel then); input of host and Guest, Guest unlock, surrender, results and replays afterwards; helper killed while the value was cleared, also together with Stop and with Quit App: SC2 was told to leave only after the value was back. **Not tested:** two PCs, a real cable, sound.
+
+### Moving the lobby to Player 1
+
+For an owner who organizes but does not play: once Player 1 clicks Ready, the lobby moves to Player 1's PC, which has to host the match anyway. The owner becomes the Referee there and keeps control, the map included. [lobbyMove.js](../src/net/lobbyMove.js), in LAN and Global lobbies.
+
+1. Player 1's app opens the new lobby, closed to others. Everybody connects to it **next to** the old one, with a ticket each.
+2. Only when all are connected does the old host tell Player 1 to open it. That is the one moment that decides. Before it, any failure leaves the old lobby as it was, with the reason in the chat.
+3. The new lobby tells everybody itself, over the connection they hold to it; the old host passes it on too. Either is enough. The old host repeats the order there every second until it knows.
+
+- **One lobby at any time.** Until it knows, the old lobby cannot launch. It comes back only after Player 1 has given up, or is out of reach on both connections. Player 1 does not open after its time limit, so a late order does nothing. A second lobby or connection that nobody mentions again closes by itself.
+- Messages of another move, or repeated ones, change nothing.
+- **Remaining gap:** if the old host loses Player 1 on *both* connections in the very moment of opening, it keeps an empty lobby while the others are in the new one. Neither can start twice: a match needs both players, and each is in one lobby only.
+- **Global:** Player 1 is asked first (the match then runs over their connection, and their public IP is listed). Player 1's own app checks that; the consent ends with that lobby. Needs the Cloudflare relay.
+- An app version that cannot follow, or a missing or different map, stops the move with the reason.
 
 ### Resuming a replay
 

@@ -204,6 +204,7 @@ class RelayLobbyHost extends EventEmitter {
     this.ws = null;
     this.stopped = false;
     this.reconnectTimer = null;
+    this.opened = new Promise((resolve) => { this._setOpened = resolve; }); // the room can be joined
     this.peers = new Map(); // clientId -> RelayPeerSocket
     this.seenSeq = new Map(); // clientId -> lastSeq
     this.keepPeers = false; // set at the first launch: a guest whose connection is lost may come back
@@ -255,6 +256,7 @@ class RelayLobbyHost extends EventEmitter {
       }
       if (this._wasOpen) this.emit('reconnected');
       this._wasOpen = true;
+      this._setOpened();
     });
 
     ws.addEventListener('message', (ev) => {

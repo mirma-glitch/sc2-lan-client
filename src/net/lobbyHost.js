@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { SimpleWSServer } = require('./wsServer');
 const { RelayLobbyHost } = require('./relayLobby');
+const { LOBBY_MOVE_PROTOCOL } = require('./lobbyMove');
 const { hashFileSha256 } = require('../sc2/detector');
 const { buildPortConfig, findFreePort } = require('../sc2/launcher');
 const { describeHelperFailure } = require('../sc2/guestInputUnlock');
@@ -26,6 +27,8 @@ const { RESUME_PROTOCOL, COUNTDOWN_S, loopBlocker } = require('../sc2/resumeCoor
 const { readReplay, resumeBlocker } = require('../replay/replayFile');
 
 const MAX_SPECTATORS = 6;
+const MAX_MAP_BYTES = 200 * 1024 * 1024;
+const UPLOAD_MS = 60000;
 const NO_DELAY = { medianMs: 0, p90Ms: 0 };
 // After the match, the other player still needs the Virtual Observer's turns until their SC2 is
 // done: under a second if we left properly, about 14 s if our SC2 crashed. A new launch cuts it short.
@@ -146,6 +149,10 @@ class LobbyHost extends EventEmitter {
     this.slots = this._createInitialSlots(maxPlayers, hostName);
     this.spectators = []; // [{ peerId, name, role: 'observer'|'caster'|'referee', isHost, mapSynced, modSynced, pingMs, guestUnlockBlocked }]
     this.chat = [];
+    this.moved = false; // taken over from an owner who does not play: the Referee is in charge
+    this._moving = false;
+    this._upload = null; // the map the Referee is sending, see expectUpload()
+    this._seats = null; // ticket -> seat, while only those who move with the lobby may enter
     this.peers = new Map(); // peerId -> { ws, name, slotIndex, spectatorRole, files: { map, mod, replay } }
     this.tunnels = new Map(); // peerId -> SC2Tunnel
     this.timing = null; // this player's TimingController of the newest match; none against the AI or on one PC
@@ -210,7 +217,12 @@ class LobbyHost extends EventEmitter {
     }
   }
 
+  /** `hostStatus`: 'missing' or 'different' when a Referee chose a map that this PC does not have (Global lobbies). */
   _buildMapMeta(mapObj) {
+    if (mapObj.hostStatus) {
+      const { name, fileName, sha256, size, hostStatus } = mapObj;
+      return { name, fileName, relativePath: '', fullPath: '', sha256, size, hostStatus };
+    }
     return {
       name: mapObj.name,
       fileName: mapObj.fileName,
@@ -295,7 +307,60 @@ class LobbyHost extends EventEmitter {
     return this.port;
   }
 
+  /**
+   * Waits for one file from the Referee's PC, at PUT /upload with the ticket. Resolves to its bytes
+   * once they match the hash. A newer choice of map cancels it.
+   */
+  expectUpload({ sha256, size }) {
+    this.cancelUpload();
+    if (!/^[0-9a-f]{16,64}$/.test(sha256) || !(size > 0 && size <= MAX_MAP_BYTES)) throw new Error('This map cannot be sent.');
+    const upload = { ticket: crypto.randomBytes(16).toString('hex'), sha256, size };
+    this._upload = upload;
+    const data = new Promise((resolve, reject) => Object.assign(upload, { resolve, reject }));
+    upload.timer = setTimeout(() => this.cancelUpload('The map did not arrive in time.'), UPLOAD_MS);
+    return { ticket: upload.ticket, data };
+  }
+
+  /** Without a reason: nobody needs to hear about it. */
+  cancelUpload(reason = null) {
+    const upload = this._upload;
+    if (!upload) return;
+    this._upload = null;
+    clearTimeout(upload.timer);
+    upload.reject(Object.assign(new Error(reason || 'Another map was chosen.'), { silent: !reason }));
+  }
+
+  _receiveUpload(req, res) {
+    const upload = this._upload;
+    const answer = (code) => { res.writeHead(code, { Connection: 'close' }); res.end(); };
+    if (!upload || upload.started || req.headers['x-ticket'] !== upload.ticket || Number(req.headers['content-length']) !== upload.size) {
+      answer(403);
+      req.resume();
+      return;
+    }
+    upload.started = true;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('error', () => {});
+    req.on('close', () => {
+      if (this._upload !== upload) return answer(409);
+      const data = Buffer.concat(chunks);
+      if (data.length !== upload.size || !crypto.createHash('sha256').update(data).digest('hex').startsWith(upload.sha256)) {
+        this.cancelUpload('The map arrived damaged. Choose it again.');
+        return answer(400);
+      }
+      this._upload = null;
+      clearTimeout(upload.timer);
+      upload.resolve(data);
+      return answer(200);
+    });
+  }
+
   _handleHttp(req, res) {
+    if (req.method === 'PUT' && req.url === '/upload') {
+      this._receiveUpload(req, res);
+      return;
+    }
     res.setHeader('Access-Control-Allow-Origin', '*');
     if (req.url === '/info') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -355,9 +420,123 @@ class LobbyHost extends EventEmitter {
   }
 
   _isAdmin(peerId) {
-    if (peerId === 'host') return true;
+    if (peerId === 'host') return !this.moved || !this._referees().length;
     const spec = this.spectators.find((s) => s.peerId === peerId);
     return Boolean(spec && spec.role === 'referee');
+  }
+
+  /** Those who can start a match. Older apps cannot, so a Referee with one does not count. */
+  _referees() {
+    return this.spectators.filter((s) => s.role === 'referee' && (s.peerId === 'host' || this.peers.get(s.peerId)?.lobbyMove === LOBBY_MOVE_PROTOCOL));
+  }
+
+  /** Only the Referee starts the match. Without one, the lobby host does. */
+  mayLaunch(peerId) {
+    const referees = this._referees();
+    return referees.length ? referees.some((s) => s.peerId === peerId) : peerId === 'host';
+  }
+
+  sendTo(peerId, msg) {
+    this.peers.get(peerId)?.ws.send(msg);
+  }
+
+  // --- Moving the lobby to Player 1's PC, see src/net/lobbyMove.js ---
+
+  _twoOthersPlay() {
+    const humans = this.slots.filter((s) => s.type === 'human' && s.peerId);
+    return humans.length === 2 && humans.every((s) => s.peerId !== 'host');
+  }
+
+  /** Why the lobby cannot move, or null. */
+  _moveBlocker() {
+    if (!this.lanOnly && !this.relayHost.isCloudflare) return 'Without the Cloudflare relay, the lobby owner has to be one of the two players';
+    if (this.slots[0].type !== 'human') return 'Put someone in Player 1: the match runs on that PC';
+    if (this._sc2Open.size || this._watching.size) return 'Someone still has the last match open';
+    for (const { name, lobbyMove } of this.peers.values()) {
+      if (lobbyMove !== LOBBY_MOVE_PROTOCOL) return `${name} uses an app version that cannot follow the lobby to Player 1's PC`;
+    }
+    if (this.slots[0].ready && !this._oneMayHost()) return `${this.slots[0].name} has not agreed to host the lobby`;
+    return null;
+  }
+
+  wantsMove() {
+    return this.status === 'waiting' && !this._moving && Boolean(this.map?.sha256) && !this.map.hostStatus && this._twoOthersPlay()
+      && this.slots[0].ready && this.slots[0].mapSynced && this._oneHasReplay() && !this._moveBlocker();
+  }
+
+  /** Hosting a Global lobby shows that PC's public IP address in the list, so Player 1 is asked first. */
+  _oneMayHost() {
+    return this.lanOnly || this.peers.get(this.slots[0].peerId)?.mayHost === true;
+  }
+
+  /** The replay to resume, if any, moves with the lobby: Player 1's PC needs it first. */
+  _oneHasReplay() {
+    return !this.resume || this.peers.get(this.slots[0].peerId)?.files.replay === 'ok';
+  }
+
+  setMoving(moving, failed = null) {
+    this._moving = moving;
+    if (failed) {
+      if (this.slots[0].peerId !== 'host') this.slots[0].ready = false; // Ready again is the next try
+      this._addSystemChat(`The lobby could not move to Player 1's PC: ${failed}. Nothing has changed.`);
+    }
+    this._broadcastState();
+  }
+
+  /** Changes with everything that is handed over. */
+  rosterKey() {
+    return JSON.stringify([
+      this.slots.map((s) => [s.type, s.peerId, s.race, s.difficulty, s.ready]),
+      this.spectators.map((s) => [s.peerId, s.role]),
+      this.map?.sha256, this.observerInterface?.sha256, this.resume?.sha256, this.resume?.loop, this.resume?.countdownSeconds,
+    ]);
+  }
+
+  /** `seats`: peer ID -> ticket, for everyone but Player 1. */
+  snapshot() {
+    const seats = new Map();
+    const ticket = (peerId) => {
+      seats.set(peerId, crypto.randomBytes(16).toString('hex'));
+      return seats.get(peerId);
+    };
+    const { map, observerInterface: mod, resume } = this;
+    const snapshot = {
+      name: this.name,
+      realtime: this.realtime,
+      password: { salt: this._passwordSalt, hash: this._passwordHash },
+      map: { name: map.name, fileName: map.fileName, sha256: map.sha256 },
+      mod: mod && { name: mod.name, fileName: mod.fileName, sha256: mod.sha256 },
+      resume: resume && { fileName: resume.fileName, sha256: resume.sha256, loop: resume.loop, countdownSeconds: resume.countdownSeconds },
+      slots: this.slots.map((s, i) => ({ type: s.type, race: s.race, difficulty: s.difficulty, name: s.name, ready: s.ready, ticket: i && s.type === 'human' && s.peerId ? ticket(s.peerId) : null })),
+      // The owner stays in charge, whatever kind of spectator they were, unless someone else already is
+      spectators: this.spectators.map((s) => ({ name: s.name, role: s.peerId === 'host' && this.mayLaunch('host') ? 'referee' : s.role, ticket: ticket(s.peerId) })),
+      chat: this.chat,
+    };
+    return { snapshot, seats };
+  }
+
+  /** On Player 1's PC, before start(): the new lobby with everyone's place kept for them. */
+  takeOver(snapshot) {
+    this.moved = true;
+    this._passwordSalt = String(snapshot.password.salt || '');
+    this._passwordHash = String(snapshot.password.hash || '');
+    this._seats = new Map();
+    snapshot.slots.forEach((from, i) => {
+      const slot = this.slots[i];
+      if (!slot) return;
+      if (i === 0) Object.assign(slot, { race: from.race, ready: Boolean(from.ready) });
+      else if (from.type === 'human') this._seats.set(from.ticket, { name: from.name, index: i, race: from.race, ready: from.ready });
+      else Object.assign(slot, { type: from.type, name: from.name, race: from.race, difficulty: from.difficulty, ready: Boolean(from.ready) });
+    });
+    for (const { name, role, ticket } of snapshot.spectators) this._seats.set(ticket, { name, role });
+  }
+
+  /** Ends the move. If someone is missing: their names, and it does not end. */
+  openToAll() {
+    const here = new Set([...this.peers.values()].map((p) => p.ws));
+    const missing = [...this._seats.values()].filter((s) => !here.has(s.taken)).map((s) => s.name);
+    if (!missing.length) this._seats = null;
+    return missing;
   }
 
   _handleWsConnection(ws) {
@@ -386,7 +565,17 @@ class LobbyHost extends EventEmitter {
       }
 
       if (msg.type === 'hello') {
-        if (!this.verifyPassword(msg.password)) {
+        const seat = this._seats?.get(msg.ticket);
+        if (this._seats && (!seat || seat.taken)) {
+          ws.send({ type: 'error', message: 'This lobby is still being moved.' });
+          ws.close();
+          return;
+        }
+        if (seat) {
+          seat.taken = ws;
+          msg.preferRole = seat.role || '';
+        }
+        if (!seat && !this.verifyPassword(msg.password)) {
           ws.send({ type: 'auth_error', message: 'Incorrect lobby password.' });
           ws.close();
           return;
@@ -394,7 +583,7 @@ class LobbyHost extends EventEmitter {
 
         const playerName = (msg.name || 'Guest').slice(0, 24);
         const wantSpectator = SPECTATOR_ROLES.has(msg.preferRole);
-        const openSlot = wantSpectator ? null : this.slots.find((s) => s.type === 'open');
+        const openSlot = wantSpectator ? null : seat ? this.slots[seat.index] : this.slots.find((s) => s.type === 'open');
 
         if (openSlot) {
           const hState = normalizeHelperState(msg.guestHelperStatus, msg.guestUnlockBlocked);
@@ -403,8 +592,8 @@ class LobbyHost extends EventEmitter {
           openSlot.type = 'human';
           openSlot.peerId = peerId;
           openSlot.name = playerName;
-          openSlot.race = msg.race || 'Random';
-          openSlot.ready = false;
+          openSlot.race = seat?.race || msg.race || 'Random';
+          openSlot.ready = Boolean(seat?.ready);
           openSlot.mapSynced = Boolean(msg.hasMap);
           openSlot.helperState = hState;
           openSlot.sacState = sState;
@@ -413,9 +602,9 @@ class LobbyHost extends EventEmitter {
           openSlot.lastUnlockResult = null;
           openSlot.pingMs = null;
 
-          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, tellsClosed: msg.tellsClosed === true, leadObserver: msg.leadObserver, resume: msg.resume, resumeViewer: msg.resumeViewer, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+          this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: openSlot.index, spectatorRole: null, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, tellsClosed: msg.tellsClosed === true, leadObserver: msg.leadObserver, resume: msg.resume, resumeViewer: msg.resumeViewer, lobbyMove: msg.lobbyMove, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
           ws.send({ type: 'welcome', peerId, slotIndex: openSlot.index, spectatorRole: null, state: this.getState() });
-          this._addSystemChat(`${playerName} joined the lobby.`);
+          if (!seat) this._addSystemChat(`${playerName} joined the lobby.`);
           this._logPlayerHelperStates('join');
           const assign = this.computeSc2MatchHost();
           if (assign.autoSwapped) {
@@ -450,9 +639,9 @@ class LobbyHost extends EventEmitter {
           guestUnlockBlocked: isHelperStateBlocked(specHelperState),
         };
         this.spectators.push(spec);
-        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, tellsClosed: msg.tellsClosed === true, leadObserver: msg.leadObserver, resume: msg.resume, resumeViewer: msg.resumeViewer, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
+        this.peers.set(peerId, { ws, name: playerName, files: { map: msg.hasMap ? 'ok' : null, mod: null }, slotIndex: null, spectatorRole: role, turnScaling: msg.turnScaling, nativeObserver: msg.nativeObserver, viewerStream: msg.viewerStream, tellsClosed: msg.tellsClosed === true, leadObserver: msg.leadObserver, resume: msg.resume, resumeViewer: msg.resumeViewer, lobbyMove: msg.lobbyMove, helperFailure: describeHelperFailure(msg.guestHelperStatus) });
         ws.send({ type: 'welcome', peerId, slotIndex: null, spectatorRole: role, state: this.getState() });
-        this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
+        if (!seat) this._addSystemChat(`${playerName} joined as ${role[0].toUpperCase() + role.slice(1)}.`);
         this._syncViewers();
         this._broadcastState();
         return;
@@ -537,7 +726,16 @@ class LobbyHost extends EventEmitter {
         } else {
           found.entry.ready = Boolean(msg.ready);
         }
+        if (msg.mayHost === true) this.peers.get(peerId).mayHost = true;
         this._broadcastState();
+      } else if (msg.type === 'lobby_control' && typeof msg.action === 'string') {
+        if (this._isAdmin(peerId)) this.emit('control', { peerId, msg });
+        else ws.send({ type: 'notice', level: 'error', message: 'Only the Referee can change this.' });
+      } else if (msg.type === 'start_match') {
+        if (this.mayLaunch(peerId)) this.emit('start_match', { peerId });
+        else ws.send({ type: 'notice', level: 'error', message: 'Only the Referee can start the match.' });
+      } else if (typeof msg.type === 'string' && msg.type.startsWith('lobby_move_')) {
+        this.emit('move_message', { peerId, msg });
       } else if (msg.type === 'files_checked') {
         this._filesChecked(peerId, msg);
       } else if (msg.type === 'map_synced') {
@@ -765,6 +963,9 @@ class LobbyHost extends EventEmitter {
     if (!this.map.sha256) {
       return { canLaunch: false, blocker: `Cannot read ${this.map.fileName} on ${this.hostName}'s PC` };
     }
+    if (this.map.hostStatus) {
+      return { canLaunch: false, blocker: this.map.hostStatus === 'different' ? `${this.hostName} has a different version of ${this.map.fileName}` : `${this.hostName} is missing ${this.map.fileName}` };
+    }
     const activePlayerSlots = this.slots.filter((s) => s.type === 'human' || s.type === 'ai');
     if (activePlayerSlots.length < 2) {
       return { canLaunch: false, blocker: 'At least 2 players (Human or AI) are required.' };
@@ -772,6 +973,13 @@ class LobbyHost extends EventEmitter {
     const humanPlayerSlots = this.slots.filter((s) => s.type === 'human' && s.peerId);
     if (humanPlayerSlots.length > 2) {
       return { canLaunch: false, blocker: '1v1 max (2 human players) — move extra peers to Spectators.' };
+    }
+    if (this._twoOthersPlay()) {
+      // Guests are connected to the lobby host only, so the host has to be one of the two players
+      const why = this._moving ? "Moving the lobby to Player 1's PC..." : this._moveBlocker();
+      if (why) return { canLaunch: false, blocker: why };
+      if (this.slots[0].mapSynced && !this._oneHasReplay()) return { canLaunch: false, blocker: this._fileBlocker(this.slots[0], 'replay') };
+      if (this.slots[0].mapSynced) return { canLaunch: false, blocker: `Waiting for ${this.slots[0].name} to click Ready` };
     }
     for (const s of humanPlayerSlots) {
       if (this.peers.get(s.peerId)?.ws.dropped) {
@@ -1019,6 +1227,12 @@ class LobbyHost extends EventEmitter {
     if (SPECTATOR_ROLES.has(targetRole)) {
       if (found.kind === 'spectator') {
         found.entry.role = targetRole;
+        // One Referee in charge: naming another one hands the role over
+        if (this.moved && targetRole === 'referee' && actorPeerId !== targetPeerId && actorEntry?.entry.role === 'referee') {
+          actorEntry.entry.role = 'observer';
+          const actor = this.peers.get(actorPeerId);
+          if (actor) actor.spectatorRole = 'observer';
+        }
       } else {
         if (this.spectators.length >= MAX_SPECTATORS) return;
         const s = found.entry;
@@ -1186,6 +1400,7 @@ class LobbyHost extends EventEmitter {
   removeSlot() {
     if (this.slots.length <= 2) return;
     const last = this.slots[this.slots.length - 1];
+    if (last.isHost) return;
     if (last.type === 'human' && last.peerId) {
       const peer = this.peers.get(last.peerId);
       if (peer) {
@@ -1199,6 +1414,7 @@ class LobbyHost extends EventEmitter {
   }
 
   setMap(mapObj) {
+    this.cancelUpload();
     const before = this.map?.sha256;
     this.map = this._buildMapMeta(mapObj);
     // The same content again: guests see no new hash, so they would not report it a second time.
@@ -2121,6 +2337,7 @@ class LobbyHost extends EventEmitter {
       lobbyPort: this.port,
       sc2Version: this.sc2Version,
       realtime: this.realtime,
+      launchers: ['host', ...this.peers.keys()].filter((id) => this.mayLaunch(id)), // who may start the match
       status: this.status,
       hasPassword: this.hasPassword,
       lanOnly: this.lanOnly, // true: guests download files from the host; false: they check their own
@@ -2153,6 +2370,7 @@ class LobbyHost extends EventEmitter {
             relativePath: this.map.relativePath,
             size: this.map.size,
             sha256: this.map.sha256,
+            hostStatus: this.map.hostStatus, // not on the lobby host's PC
           }
         : null,
       observerInterface: this.observerInterface
@@ -2198,6 +2416,7 @@ class LobbyHost extends EventEmitter {
 
   /** @returns {Promise} settles once the relayed guests have been told */
   close() {
+    this.cancelUpload();
     this.turn?.cancel('Host closed the lobby');
     for (const peer of this.peers.values()) clearTimeout(peer.silenceTimer);
     this._stopAllViewers();

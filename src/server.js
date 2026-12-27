@@ -19,6 +19,7 @@ const { TurnBarrier } = require('./net/turnBarrier');
 const { TimingController } = require('./net/timingController');
 const { RemoteResumePlayer, answerResumeCall } = require('./net/resumeLink');
 const { LobbyHost } = require('./net/lobbyHost');
+const { LobbyMove, LOBBY_MOVE_PROTOCOL } = require('./net/lobbyMove');
 const { VIEWER_STREAM_PROTOCOL, LEAD_OBSERVER_PROTOCOL, streamBytes } = require('./net/observerStream');
 const { LiveViewer } = require('./liveViewer');
 const { describeProfile, getProfile, importBattleNetSettings } = require('./sc2/settingsProfile');
@@ -35,6 +36,7 @@ const {
   listMapFiles,
   pickDefaultMap,
   findFileByHash,
+  hashFileSha256,
   getLocalNetworkInterfaces,
   detectPublicIp,
   listReplays,
@@ -108,6 +110,14 @@ const LOBBY_PING_MS = 2000;
 const RELAY_LOBBY_PING_MS = 15000;
 // A relayed lobby whose host stays silent for this long after a match is left. Never during a match.
 const HOST_SILENCE_MS = 60000;
+const PUBLIC_IP_WAIT_MS = 4000;
+const RELAY_OPEN_MS = 8000;
+
+/** The promise's value, or undefined once `ms` have passed. */
+function inTime(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+}
 
 function matchRunning(lobbyState) {
   return Boolean(lobbyState?.status) && lobbyState.status !== 'waiting';
@@ -117,6 +127,9 @@ function matchRunning(lobbyState) {
 function relayIsQuiet(ws, lobbyState) {
   return Boolean(ws?.isRelay) && matchRunning(lobbyState);
 }
+
+/** What whoever is in charge of the lobby decides: the Referee, or the lobby host. */
+const CONTROL_ACTIONS = new Set(['configure_slot', 'add_slot', 'remove_slot', 'set_map', 'set_resume', 'set_interface']);
 
 class LocalAppDaemon {
   constructor() {
@@ -137,6 +150,7 @@ class LocalAppDaemon {
     // Active lobby state (either hosting OR joined as guest)
     this.role = null; // 'host' | 'guest' | null
     this.lobbyHost = null;
+    this.lobbyMove = new LobbyMove(this);
     this.guestWs = null;
     this.guestPeerId = null;
     this.guestSlotIndex = null;
@@ -147,6 +161,8 @@ class LocalAppDaemon {
     this.guestSyncedModPath = null;
     this.guestTunnel = null;
     this.guestPendingTunnelMsgs = [];
+    this.guestLibrary = null; // for a Referee: the replays and observer mods on the host's PC
+    this._chosenMap = null; // the Referee's last choice, in case the host needs the file
     this.guestPingTimer = null;
     this.guestPingMs = null;
     this._hostSilenceTimer = null;
@@ -162,6 +178,7 @@ class LocalAppDaemon {
     this._online = null; // null: not started; else see _syncOnline()
     this._showGlobal = false; // LAN mode, but the user asked for the Global games; until the app stops
     this._hostsGlobal = false;
+    this.mayHostGlobal = false; // this user agreed to host the Global lobby they are in, if it moves here
     this._publicIpSearch = null;
     this._guestTurn = null; // this PC's part of the lobby host's launch: { launchId, prepareMsg, turnMs, aborted, native }
     this.guestHelperStatus = { allowed: false, canRunHelper: false, helperState: 'probing', sacState: 'unknown', checked: false };
@@ -361,7 +378,8 @@ class LocalAppDaemon {
         myPeerId: 'host',
         mySlotIndex: hostSlot ? hostSlot.index : null,
         mySpectatorRole: hostSpec ? hostSpec.role : null,
-        isAdmin: true,
+        isAdmin: this.lobbyHost._isAdmin('host'),
+        canControl: this.lobbyHost._isAdmin('host'),
         state,
       };
     }
@@ -379,6 +397,10 @@ class LocalAppDaemon {
         mySlotIndex,
         mySpectatorRole,
         isAdmin: mySpectatorRole === 'referee',
+        // Player 1 would become the host of this Global lobby: ask before Ready
+        askToHost: mySlotIndex === 0 && state.lanOnly === false && !this.mayHostGlobal && state.slots.filter((s) => s.type === 'human' && s.peerId && !s.isHost).length === 2,
+        canControl: mySpectatorRole === 'referee' && Boolean(state.launchers?.includes(this.guestPeerId)), // not with an older host
+        library: this.guestLibrary, // what the host's PC can offer
         state,
       };
     }
@@ -741,7 +763,7 @@ class LocalAppDaemon {
       }
 
       if (req.method === 'POST' && pathname === '/api/lobby/launch') {
-        await this._hostLaunchMatch();
+        await this._startMatch();
         return this._sendJson(res, 200, { ok: true });
       }
 
@@ -863,17 +885,18 @@ class LocalAppDaemon {
     this.role = 'host';
     this.lobbyHost = host;
 
-    host.on('state', () => {
-      this._syncMatchTraffic();
-      this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
-    });
-    host.on('tunnel_stats', (st) => this._showTunnelStats(st));
+    this._followLobby(host);
+    this._announceLobby(host);
+  }
 
-    this._advertiseLobby(host, { mode, localIp, region: config.region || 'Global' });
+  _announceLobby(host) {
+    const config = this.configStore.get();
+    const { localIp } = host;
+    this._advertiseLobby(host, { mode: host.lanOnly ? 'lan' : 'public', localIp, region: config.region || 'Global' });
     this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
 
     // Automatically forward ports on the host's router via UPnP when hosting globally
-    if (mode === 'public' && localIp && localIp !== '127.0.0.1') {
+    if (!host.lanOnly && localIp && localIp !== '127.0.0.1') {
       this._openPortMapper(localIp);
       autoForwardPorts({
         localIp,
@@ -896,7 +919,249 @@ class LocalAppDaemon {
     }
   }
 
+  _followLobby(host) {
+    host.on('state', () => {
+      this._syncMatchTraffic();
+      this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+      this.lobbyMove.check(host);
+    });
+    host.on('tunnel_stats', (st) => this._showTunnelStats(st));
+    host.on('move_message', ({ peerId, msg }) => this.lobbyMove.fromMember(host, peerId, msg));
+    host.on('control', ({ peerId, msg }) => {
+      if (this.lobbyHost !== host) return;
+      try {
+        if (msg.action === 'library') host.sendTo(peerId, { type: 'lobby_library', library: this._library() });
+        else if (msg.action === 'set_map') {
+          this._refereesMap(host, peerId, msg.file).catch((err) => {
+            if (!err.silent) host.sendTo(peerId, { type: 'notice', level: 'error', message: err.message });
+          });
+        }
+        else if (CONTROL_ACTIONS.has(msg.action)) this._controlLobby(msg, { remote: true });
+      } catch (err) {
+        host.sendTo(peerId, { type: 'notice', level: 'error', message: err.message });
+      }
+    });
+    host.on('start_match', ({ peerId }) => {
+      if (this.lobbyHost !== host) return;
+      this._hostLaunchMatch().catch((err) => host.sendTo(peerId, { type: 'notice', level: 'error', message: err.message }));
+    });
+  }
+
+  /** What a Referee on another PC can choose from besides their own maps. Names only. */
+  _library() {
+    const { sc2Root: configured } = this.configStore.get();
+    const sc2Root = configured || detectSC2Root();
+    return {
+      observerInterfaces: listObserverInterfaces(PROJECT_ROOT, sc2Root).map(({ name, source }) => ({ name, source })),
+      replays: listReplays(PROJECT_ROOT).map(({ name }) => ({ name })),
+    };
+  }
+
+  /** The Referee chose one of their own maps. This PC uses its own copy, or gets it from them (LAN lobbies). */
+  async _refereesMap(host, peerId, file) {
+    const wanted = { fileName: path.basename(String(file?.fileName || '')), sha256: String(file?.sha256 || ''), size: Number(file?.size) };
+    if (!/\.SC2Map$/i.test(wanted.fileName) || !wanted.sha256) throw new Error('Selected map not found.');
+    if (host.status !== 'waiting') throw new Error('A match is running.');
+    const { sc2Root: configured } = this.configStore.get();
+    const sc2Root = configured || detectSC2Root();
+    const own = () => findFileByHash(listMaps(sc2Root, PROJECT_ROOT), wanted);
+    let { file: found, status } = own();
+    if (!found) {
+      if (!host.lanOnly) { // no files are sent; everyone, this PC too, has to have the map
+        if (!/^[0-9a-f]{16,64}$/.test(wanted.sha256)) throw new Error('Selected map not found.');
+        host.setMap({ ...wanted, name: path.parse(wanted.fileName).name, hostStatus: status });
+        return;
+      }
+      const { ticket, data } = host.expectUpload(wanted);
+      host.sendTo(peerId, { type: 'lobby_upload', ticket, sha256: wanted.sha256 });
+      const bytes = await data;
+      if (this.lobbyHost !== host || host.status !== 'waiting' || !host._isAdmin(peerId)) return;
+      const dir = path.join(sc2Root || PROJECT_ROOT, sc2Root ? 'Maps' : 'maps', 'SC2LAN');
+      fs.mkdirSync(dir, { recursive: true });
+      let target = path.join(dir, wanted.fileName);
+      // Another map with this name stays as it is
+      if (fs.existsSync(target)) target = path.join(dir, `${path.parse(wanted.fileName).name} ${wanted.sha256.slice(0, 8)}.SC2Map`);
+      fs.writeFileSync(target, bytes);
+      found = own().file || { name: path.parse(target).name, fileName: path.basename(target), relativePath: `SC2LAN/${path.basename(target)}`, fullPath: target };
+    }
+    host.setMap(found);
+  }
+
+  /** Check again on the host's PC, for a map the Referee chose and this PC did not have. */
+  _recheckMap() {
+    const { map } = this.lobbyHost;
+    if (!map?.hostStatus) return;
+    const { sc2Root } = this.configStore.get();
+    const { file, status } = findFileByHash(listMaps(sc2Root || detectSC2Root(), PROJECT_ROOT), map);
+    if (file) this.lobbyHost.setMap(file);
+    else if (status !== map.hostStatus) this.lobbyHost.setMap({ ...map, hostStatus: status });
+  }
+
+  /** On the Referee's PC: the lobby host does not have the map just chosen here. */
+  async _sendMap({ ticket, sha256 }) {
+    if (!this.guestRemoteBaseUrl || this._chosenMap?.sha256 !== sha256) return;
+    const res = await fetch(`${this.guestRemoteBaseUrl}/upload`, {
+      method: 'PUT', headers: { 'X-Ticket': ticket }, body: fs.readFileSync(this._chosenMap.fullPath), signal: AbortSignal.timeout(60000),
+    });
+    if (!res.ok && res.status !== 409) throw new Error(`HTTP ${res.status}`);
+  }
+
+  /** The Launch button. Only the Referee has it, or the lobby host if there is none. */
+  async _startMatch() {
+    if (this.role === 'guest') {
+      if (!this.guestLobbyState?.launchers?.includes(this.guestPeerId)) throw new Error('Only the Referee or the lobby host can start the match.');
+      this._sendToHost({ type: 'start_match' });
+      return;
+    }
+    if (this.lobbyHost && !this.lobbyHost.mayLaunch('host')) throw new Error('Only the Referee can start the match.');
+    await this._hostLaunchMatch();
+  }
+
+  // --- Moving a lobby to Player 1's PC, see src/net/lobbyMove.js ---
+
+  /** On Player 1's PC: the lobby as it was, on this PC's own files, not open to anyone else yet. */
+  async openMovedLobby(snapshot) {
+    if (this.role !== 'guest' || this.matchRunner?.running || this.liveViewer.active) throw new Error('a match is still open');
+    const isGlobal = this.guestLobbyState.lanOnly === false;
+    if (isGlobal && !this.mayHostGlobal) throw new Error('this has not been agreed to');
+    if (isGlobal) await inTime(this._findPublicIp(), PUBLIC_IP_WAIT_MS);
+    const config = this.configStore.get();
+    const localIp = config.preferredIp || '127.0.0.1';
+    const own = (meta, fullPath, what) => {
+      if (!meta) return null;
+      if (!fullPath) throw new Error(`it does not have the ${what}`);
+      return { name: meta.name, fileName: path.basename(String(meta.fileName)), relativePath: `SC2LAN/${path.basename(String(meta.fileName))}`, fullPath };
+    };
+    // As this PC lists it, so that the map picker shows it as chosen
+    const listed = findFileByHash(listMaps(config.sc2Root || detectSC2Root(), PROJECT_ROOT), snapshot.map).file;
+    const host = new LobbyHost({
+      name: snapshot.name,
+      hostName: config.playerName || 'Commander',
+      hostIp: (isGlobal && (config.customPublicIp || this.publicIp)) || localIp,
+      localIp,
+      lobbyPort: config.lobbyPort || 7780,
+      baseGamePort: config.baseGamePort || 5677,
+      map: listed || own(snapshot.map, this.guestSyncedMapPath, 'map'),
+      observerInterface: own(snapshot.mod, this.guestSyncedModPath, 'observer interface'),
+      sc2Version: config.sc2Version || listBaseVersions(config.sc2Root || detectSC2Root())[0]?.name || '',
+      maxPlayers: snapshot.slots.length,
+      realtime: snapshot.realtime,
+      hostUnlockBlocked: this.guestHelperStatus?.canRunHelper === false,
+      hostHelperStatus: this.guestHelperStatus,
+      relayUrl: config.relayUrl || '',
+      lanOnly: !isGlobal,
+      mapPort: isGlobal ? (port) => this._mapHostPort(port) : null,
+    });
+    if (host.map.sha256 !== snapshot.map.sha256) throw new Error('its map is a different version');
+    if (snapshot.resume) host.setResume({ ...snapshot.resume, ...own(snapshot.resume, this.guestSyncedReplayPath, 'replay') });
+    host.takeOver(snapshot);
+    await host.start();
+    host.chat = [...snapshot.chat].slice(-90);
+    if (isGlobal && !(await inTime(host.relayHost.opened.then(() => true), RELAY_OPEN_MS))) {
+      host.close();
+      throw new Error('it cannot reach the relay');
+    }
+    return host;
+  }
+
+  /** On Player 1's PC: everyone is connected to the new lobby. */
+  becomeLobbyHost(host) {
+    const old = this.guestWs;
+    old.left = true;
+    setTimeout(() => { try { old.close(); } catch { /* ignore */ } }, 2000).unref?.(); // the old host closes it first
+    this._forgetGuestLobby();
+    this.role = 'host';
+    this.lobbyHost = host;
+    this._followLobby(host);
+    this._hostsGlobal = !host.lanOnly;
+    this._syncOnline();
+    this._announceLobby(host);
+    host._addSystemChat(`The lobby moved to ${host.hostName}'s PC, so that the players are connected directly.`);
+    host._broadcastState();
+  }
+
+  /** On the PC that hosted the lobby until now. Everyone has been told to switch. */
+  leaveMovedLobby(host) {
+    this._stopAdvertisingLobby(host);
+    this.lobbyHost = null;
+    host.close();
+    if (this.upnpState) {
+      const { service, mapped } = this.upnpState;
+      this.upnpState = null;
+      removeForwardedPorts(service, mapped);
+    }
+    this.globalPublishStatus = null;
+    this._broadcastUi({ type: 'global_publish_status', status: null });
+    this._hostsGlobal = false;
+    this._syncOnline();
+  }
+
+  /** The lobby moved. Its last match is over on every PC, or it would not have. */
+  _forgetGuestLobby() {
+    this._stopGuestTunnels();
+    this._guestTurn = null; // else leaving the new lobby could abort a match that is not from this launch
+    clearInterval(this.guestPingTimer);
+    this.guestPingTimer = null;
+    this._heardFromHost();
+    this.guestWs = null;
+    this.guestPeerId = null;
+    this.guestSlotIndex = null;
+    this.guestSpectatorRole = null;
+    this.guestLobbyState = null;
+    this.guestRemoteBaseUrl = null;
+    this.guestSyncedMapPath = null;
+    this.guestSyncedModPath = null;
+    this.guestSyncedReplayPath = null;
+    this.guestPingMs = null;
+    this.guestLibrary = null;
+    this.mayHostGlobal = false;
+  }
+
+  /** Joins a lobby next to the present one. adoptGuestLobby() makes it the present one. */
+  connectHeld({ ip, port, room }, ticket, timeoutMs) {
+    const config = this.configStore.get();
+    return this._connectGuestTransport(() => {
+      if (room) return new RelayLobbyClient(room, { relayUrl: config.relayUrl || '' });
+      const ws = new WebSocket(`ws://${ip}:${port}`);
+      ws.binaryType = 'arraybuffer';
+      return ws;
+    }, config, timeoutMs, ip || 'relay', port || 0, { ticket, hold: true });
+  }
+
+  adoptGuestLobby(ws, { ip, port, room }) {
+    const old = this.guestWs;
+    if (old) {
+      old.left = true;
+      try { old.close(); } catch { /* ignore */ }
+    }
+    this._forgetGuestLobby();
+    if (ws.readyState !== 1) {
+      this._broadcastUi({ type: 'toast', level: 'warn', message: "Lost the connection to Player 1's PC." });
+      this._leaveLobby();
+      return;
+    }
+    this.guestRemoteBaseUrl = room ? null : `http://${ip}:${port}`;
+    const { held } = ws;
+    ws.held = null;
+    this._enterGuestLobby(ws, held, this.configStore.get());
+  }
+
+  _enterGuestLobby(ws, msg, config) {
+    this.role = 'guest';
+    this.guestWs = ws;
+    this.guestPeerId = msg.peerId;
+    this.guestSlotIndex = msg.slotIndex ?? null;
+    this.guestSpectatorRole = msg.spectatorRole || null;
+    this._setGuestLobbyState(ws, msg.state);
+    this.guestPingMs = null;
+    this._startGuestLobbyPing(ws);
+    if (!msg.state.lanOnly && config.preferredIp && config.preferredIp !== '127.0.0.1') this._openPortMapper(config.preferredIp);
+    this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+    this._syncGuestFiles();
+  }
+
   _openPortMapper(localIp) {
+    if (this.portMapper) return; // from before the lobby moved
     this.portMapper = new PortMapper({ localIp });
     this.portMapper.warmUp();
   }
@@ -1055,6 +1320,8 @@ class LocalAppDaemon {
           race: config.defaultRace || 'Random',
           password: joinOpts.password || '',
           preferRole: joinOpts.preferRole || '',
+          ticket: joinOpts.ticket,
+          lobbyMove: LOBBY_MOVE_PROTOCOL,
           hasMap: false,
           turnScaling: TURN_PROTOCOL,
           nativeObserver: NATIVE_OBSERVER_PROTOCOL,
@@ -1070,6 +1337,7 @@ class LocalAppDaemon {
       });
 
       ws.addEventListener('message', async (ev) => {
+        if (ws.left) return; // the lobby moved to another PC
         if (this.guestWs === ws) this._heardFromHost();
         if (ev.data instanceof ArrayBuffer || Buffer.isBuffer(ev.data)) {
           const bytes = Buffer.from(ev.data);
@@ -1091,6 +1359,21 @@ class LocalAppDaemon {
         } catch {
           return;
         }
+
+        if (joinOpts.hold && !settled && msg.type === 'lobby_closed') { // the move was given up meanwhile
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('The lobby was not moved.'));
+          return;
+        }
+        if (ws.held) { // joined, but still in the other lobby
+          if (msg.type === 'state') ws.held.state = msg.state;
+          else if (msg.type === 'lobby_move_open') this.lobbyMove.opened(ws, msg.id);
+          else if (msg.type === 'chat_message') ws.held.state.chat = [...(ws.held.state.chat || []), msg.entry];
+          return;
+        }
+
+        if (joinOpts.hold && this.guestWs !== ws && !['welcome', 'auth_error', 'error'].includes(msg.type)) return; // came before the welcome
 
         if (msg.type && msg.type.startsWith('tunnel_')) {
           if (this.guestTunnel) {
@@ -1114,18 +1397,9 @@ class LocalAppDaemon {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          this.role = 'guest';
-          this.guestWs = ws;
-          this.guestPeerId = msg.peerId;
-          this.guestSlotIndex = msg.slotIndex ?? null;
-          this.guestSpectatorRole = msg.spectatorRole || null;
-          this._setGuestLobbyState(ws, msg.state);
-          this.guestPingMs = null;
-          this._startGuestLobbyPing(ws);
-          if (!msg.state.lanOnly && config.preferredIp && config.preferredIp !== '127.0.0.1') this._openPortMapper(config.preferredIp);
-          this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
-          this._syncGuestFiles();
-          resolve();
+          if (joinOpts.hold) ws.held = msg;
+          else this._enterGuestLobby(ws, msg, config);
+          resolve(ws);
         } else if (msg.type === 'state') {
           const prevSha = this.guestLobbyState?.map?.sha256;
           const prevModSha = this.guestLobbyState?.observerInterface?.sha256;
@@ -1150,6 +1424,15 @@ class LocalAppDaemon {
             this.guestLobbyState.chat = [...(this.guestLobbyState.chat || []), msg.entry];
             this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
           }
+        } else if (msg.type === 'lobby_upload') {
+          this._sendMap(msg).catch((err) => this._broadcastUi({ type: 'toast', level: 'error', message: `Could not send the map: ${err.message}` }));
+        } else if (msg.type === 'lobby_library') {
+          this.guestLibrary = msg.library;
+          this._broadcastUi({ type: 'room_update', room: this._getRoomView() });
+        } else if (msg.type === 'notice') {
+          this._broadcastUi({ type: 'toast', level: msg.level === 'error' ? 'error' : 'info', message: String(msg.message).slice(0, 300) });
+        } else if (msg.type?.startsWith('lobby_move_')) {
+          this.lobbyMove.fromHost(ws, msg);
         } else if (msg.type === 'turn_propose') {
           this._guestAnswerTurnProposal(msg);
         } else if (msg.type === 'turn_commit') {
@@ -1234,7 +1517,13 @@ class LocalAppDaemon {
   }
 
   _setGuestLobbyState(ws, state) {
+    const before = this.guestLobbyState;
     this.guestLobbyState = state;
+    // A Referee needs the host's lists; after a match there are new replays
+    const inCharge = (s) => Boolean(s?.launchers?.includes(this.guestPeerId));
+    if (inCharge(state) && (!inCharge(before) || (state.status === 'waiting' && before.status !== 'waiting'))) {
+      ws.send(JSON.stringify({ type: 'lobby_control', action: 'library' }));
+    }
     // From the first launch on, a lost relay connection must not end anything by itself.
     if (ws.isRelay && matchRunning(state)) ws.persistent = true;
     this._syncMatchTraffic();
@@ -1460,6 +1749,7 @@ class LocalAppDaemon {
    */
   _leaveLobby({ keepWatching = false, dropped = false } = {}) {
     const cleanup = [];
+    this.lobbyMove.reset();
     if (keepWatching) this.liveViewer.disconnected();
     else this.liveViewer.close();
     if (this.matchRunner?.live === false) { // a ResumePlayer: needs the lobby until its match is live
@@ -1503,6 +1793,8 @@ class LocalAppDaemon {
     this.guestSlotIndex = null;
     this.guestSpectatorRole = null;
     this.guestLobbyState = null;
+    this.guestLibrary = null;
+    this.mayHostGlobal = false;
     this._syncMatchTraffic();
     this._hostsGlobal = false;
     this._syncOnline();
@@ -1523,41 +1815,20 @@ class LocalAppDaemon {
   async _handleLobbyAction(body) {
     if (this.role === 'host' && this.lobbyHost) {
       const { action } = body;
-      if (action === 'set_race') {
+      if ((CONTROL_ACTIONS.has(action) || action === 'assign_role') && !this.lobbyHost._isAdmin('host')) throw new Error('Only the Referee can change this.');
+      if (CONTROL_ACTIONS.has(action)) {
+        this._controlLobby(body);
+      } else if (action === 'set_race') {
         this.lobbyHost.updateHostSlot({ race: body.race });
       } else if (action === 'set_ready' || action === 'player_ready' || action === 'toggle_ready') {
         const hostSlot = this.lobbyHost.slots.find((s) => s.peerId === 'host');
         const nextReady = action === 'toggle_ready' || body.ready === undefined ? !hostSlot?.ready : Boolean(body.ready);
         this.lobbyHost.updateHostSlot({ ready: nextReady });
-      } else if (action === 'configure_slot') {
-        this.lobbyHost.configureSlot(body.index, body);
       } else if (action === 'assign_role') {
         this.lobbyHost.assignPeerRole('host', body.targetPeerId, body.targetRole);
-      } else if (action === 'add_slot') {
-        this.lobbyHost.addSlot();
-      } else if (action === 'remove_slot') {
-        this.lobbyHost.removeSlot();
       } else if (action === 'check_files') {
+        this._recheckMap();
         this.lobbyHost.recheckFiles();
-      } else if (action === 'set_map') {
-        const config = this.configStore.get();
-        const maps = listMaps(config.sc2Root || detectSC2Root(), PROJECT_ROOT);
-        const found = maps.find((m) => m.relativePath === body.mapRelativePath);
-        if (!found) throw new Error('Selected map not found.');
-        this.lobbyHost.setMap(found);
-      } else if (action === 'set_resume') {
-        this._setResume(body);
-      } else if (action === 'set_interface') {
-        const name = String(body.observerInterfaceName || '').trim();
-        if (!name) {
-          this.lobbyHost.setObserverInterface(null);
-        } else {
-          const cfg = this.configStore.get();
-          const mods = listObserverInterfaces(PROJECT_ROOT, cfg.sc2Root || detectSC2Root());
-          const found = mods.find((m) => m.name.toLowerCase() === name.toLowerCase());
-          if (!found) throw new Error('Selected observer interface mod not found.');
-          this.lobbyHost.setObserverInterface(found);
-        }
       } else if (action === 'chat' && body.text) {
         const hostName = this.configStore.get().playerName || 'Host';
         this.lobbyHost.addChat(hostName, String(body.text).slice(0, 300));
@@ -1573,7 +1844,23 @@ class LocalAppDaemon {
         if (action === 'toggle_ready' || body.ready === undefined) {
           this.guestWs.send(JSON.stringify({ type: 'toggle_ready' }));
         } else {
-          this.guestWs.send(JSON.stringify({ type: 'set_ready', ready: Boolean(body.ready) }));
+          if (body.mayHost === true) {
+            this.mayHostGlobal = true;
+            this._findPublicIp();
+          }
+          this.guestWs.send(JSON.stringify({ type: 'set_ready', ready: Boolean(body.ready), mayHost: this.mayHostGlobal || undefined }));
+        }
+      } else if (CONTROL_ACTIONS.has(action)) {
+        if (!this._getRoomView().canControl) throw new Error('Only the Referee or the lobby host can change this.');
+        if (action === 'set_map') {
+          const { sc2Root } = this.configStore.get();
+          const map = listMaps(sc2Root || detectSC2Root(), PROJECT_ROOT).find((m) => m.relativePath === body.mapRelativePath);
+          if (!map) throw new Error('Selected map not found.');
+          this._chosenMap = { fileName: map.fileName, fullPath: map.fullPath, sha256: hashFileSha256(map.fullPath), size: fs.statSync(map.fullPath).size };
+          const { fileName, sha256, size } = this._chosenMap;
+          this._sendToHost({ type: 'lobby_control', action, file: { fileName, sha256, size } });
+        } else {
+          this._sendToHost({ ...body, type: 'lobby_control', slotType: body.type });
         }
       } else if (action === 'check_files') {
         this._syncGuestFiles();
@@ -1592,8 +1879,39 @@ class LocalAppDaemon {
     throw new Error('Not currently in a lobby.');
   }
 
+  /** `remote`: asked for by the Referee's app, already checked. */
+  _controlLobby(body, { remote = false } = {}) {
+    const { action } = body;
+    if (action === 'configure_slot') {
+      this.lobbyHost.configureSlot(body.index, remote ? { ...body, type: body.slotType } : body);
+    } else if (action === 'add_slot') {
+      this.lobbyHost.addSlot();
+    } else if (action === 'remove_slot') {
+      this.lobbyHost.removeSlot();
+    } else if (action === 'set_map') {
+      const config = this.configStore.get();
+      const maps = listMaps(config.sc2Root || detectSC2Root(), PROJECT_ROOT);
+      const found = maps.find((m) => m.relativePath === body.mapRelativePath);
+      if (!found) throw new Error('Selected map not found.');
+      this.lobbyHost.setMap(found);
+    } else if (action === 'set_resume') {
+      this._setResume(body, { remote });
+    } else if (action === 'set_interface') {
+      const name = String(body.observerInterfaceName || '').trim();
+      if (!name) {
+        this.lobbyHost.setObserverInterface(null);
+      } else {
+        const cfg = this.configStore.get();
+        const mods = listObserverInterfaces(PROJECT_ROOT, cfg.sc2Root || detectSC2Root());
+        const found = mods.find((m) => m.name.toLowerCase() === name.toLowerCase());
+        if (!found) throw new Error('Selected observer interface mod not found.');
+        this.lobbyHost.setObserverInterface(found);
+      }
+    }
+  }
+
   /** The replay and the moment the next match starts from. No replay name: a new match again. */
-  _setResume({ replayName, seconds, countdownSeconds }) {
+  _setResume({ replayName, seconds, countdownSeconds }, { remote = false } = {}) {
     if (!replayName) {
       this.lobbyHost.setResume(null);
       return;
@@ -1608,7 +1926,7 @@ class LocalAppDaemon {
       loop: Math.round(Number(seconds) * LOOPS_PER_SECOND),
       countdownSeconds: countdown,
     });
-    if (countdown !== config.resumeCountdownSeconds) this.configStore.update({ resumeCountdownSeconds: this.lobbyHost.resume.countdownSeconds });
+    if (!remote && countdown !== config.resumeCountdownSeconds) this.configStore.update({ resumeCountdownSeconds: this.lobbyHost.resume.countdownSeconds });
   }
 
   // --- Match Launch Orchestration ---
