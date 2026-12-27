@@ -2069,6 +2069,8 @@ class LobbyHost extends EventEmitter {
     this._syncViewers({ retryPaths: true });
     if (!launched || !this._lingerAfterMatch(played)) this.stopTunnels();
     if (!launched || !played) this._sc2Open.clear(); // there is no result to look at
+    // Against the AI nobody else is pulled off their result: there, launching again is enough.
+    else if (this.slots.filter((s) => s.type === 'human' && s.peerId).length > 1) this._resetAllHumanReady();
     for (const s of this.slots) {
       s.lastUnlockResult = null;
     }

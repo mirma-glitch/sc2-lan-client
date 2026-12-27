@@ -438,6 +438,47 @@ test('lobby: shows who still has the last match open, and never waits for them',
   assert.deepEqual(shown(), [null, null, null]);
 });
 
+test('lobby: a played match between two people clears Ready, nothing else does', (t) => {
+  const { host, start } = playedLobby(t);
+  const ready = () => host.slots.map((s) => s.ready);
+  const two = () => {
+    Object.assign(host.slots[0], { ready: true });
+    Object.assign(host.slots[1], { type: 'human', peerId: 'p1', name: 'Guest', ready: true, mapSynced: true });
+  };
+  host.map = { name: 'M', fileName: 'M.SC2Map', sha256: 'x' };
+  host.peers.set('p1', { ws: { send() {} }, name: 'Guest', files: {} });
+  two();
+  start('m1');
+  host.endMatch('m1', 'Match finished');
+  assert.deepEqual(ready(), [false, false]);
+  assert.match(host.getLaunchReadiness().blocker, /to click Ready/);
+
+  // Late news of the last match does not undo the Ready for the next one.
+  two();
+  host.endMatch('m1', 'Match finished');
+  host.sc2Closed('p1', 'm1');
+  assert.deepEqual(ready(), [true, true]);
+
+  // Not played: both still want this match.
+  start('m2');
+  host.status = 'launching';
+  host.resetToWaiting('Launch stopped');
+  assert.deepEqual(ready(), [true, true]);
+
+  // Stopped by the host in the middle of the match.
+  start('m3');
+  host.resetToWaiting('Match ended by host.', { played: true });
+  assert.deepEqual(ready(), [false, false]);
+
+  // Against the AI the host just launches again.
+  Object.assign(host.slots[0], { ready: true });
+  Object.assign(host.slots[1], { type: 'ai', peerId: null, name: 'AI', ready: true });
+  start('m4');
+  host.endMatch('m4', 'Match finished');
+  assert.deepEqual(ready(), [true, true]);
+  assert.equal(host.getLaunchReadiness().canLaunch, true);
+});
+
 test('lobby: late news and timers of an older match do not touch the next one', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { host, start } = playedLobby(t);
