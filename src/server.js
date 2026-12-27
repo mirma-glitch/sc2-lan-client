@@ -1651,6 +1651,7 @@ class LocalAppDaemon {
       await this._endRunner(runner);
       if (this.matchRunner === runner) this.matchRunner = null;
       if (turn?.launchId) this._sendToHost({ type: 'sc2_closed', launchId: turn.launchId });
+      if (turn && this._guestTurn === turn) this._drainGuestTunnel(this.guestTunnel); // else it is a new launch's
       if (this.matchRunner || (this._guestTurn && this._guestTurn !== turn)) return; // a new launch is not ours to end
       if (this.liveViewer.active) this.liveViewer.leave();
     }
@@ -2350,9 +2351,14 @@ class LocalAppDaemon {
     const tunnel = this.guestTunnel;
     runner.on('ended', () => {
       this._sendToHost({ type: 'sc2_closed', launchId });
-      tunnel?.drain(TUNNEL_DRAIN_MS).then(() => {
-        if (this.guestTunnel === tunnel) this._stopGuestTunnels(); // else a new launch has replaced it already
-      });
+      this._drainGuestTunnel(tunnel);
+    });
+  }
+
+  /** Closes it once what our SC2 sent last has arrived. */
+  _drainGuestTunnel(tunnel) {
+    tunnel?.drain(TUNNEL_DRAIN_MS).then(() => {
+      if (this.guestTunnel === tunnel) this._stopGuestTunnels(); // else a new launch has replaced it already
     });
   }
 
